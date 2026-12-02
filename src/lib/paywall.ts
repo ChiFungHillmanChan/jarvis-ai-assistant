@@ -4,11 +4,16 @@
 import type { AccountStatus } from './types';
 import type { PaymentState } from './account-monitor';
 import type { UiLocale } from '../i18n/catalog';
+import { spendableBalance } from './jarvis-ai-service.ts';
 
 export type GateScreen = 'checking' | 'sign-in' | 'offer' | 'waiting' | 'unconfirmed' | 'offline' | 'open';
 
-/** Which full-screen step a billing build shows; 'open' lets the app through. */
-export function gateScreen(status: AccountStatus | null, payment: PaymentState): GateScreen {
+/**
+ * Which full-screen step a billing build shows; 'open' lets the app through.
+ * `topUps` is whether this build offers the managed AI service that top-up
+ * credit pays for: only then does credit count.
+ */
+export function gateScreen(status: AccountStatus | null, payment: PaymentState, topUps = false): GateScreen {
   if (!status) return 'checking';
   // Free and dev builds carry no account settings and never show the gate.
   if (!status.available) return 'open';
@@ -17,6 +22,10 @@ export function gateScreen(status: AccountStatus | null, payment: PaymentState):
   if (status.accounts_only === true) return 'open';
   if (!status.signed_in) return 'sign-in';
   if (status.tier === 'pro' || status.tier === 'team') return 'open';
+  // Top-up credit the account can spend now lets it in without a plan, for
+  // as long as there is some: the gate is back once the balance is at zero,
+  // expired, or an amount is owing.
+  if (topUps && spendableBalance(status.jarvis_ai)) return 'open';
   if (payment === 'waiting') return 'waiting';
   if (payment === 'unconfirmed') return 'unconfirmed';
   // No tier and nothing saved: the server could not be reached.

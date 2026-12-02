@@ -23,6 +23,8 @@ const messages = {
   codeHave: ['I have a code', '我有優惠碼'], codeLabel: ['Code', '優惠碼'], codeApply: ['Apply code', '使用優惠碼'], codeInvalid: ['Code not recognised. Check the spelling, or ask the person who gave it to you.', '無法識別此優惠碼。請檢查拼寫，或向提供優惠碼的人查詢。'],
   gateOfflineTitle: ['Cannot confirm your plan', '未能確認你的方案'], gateOfflineBody: ['JARVIS could not reach its server and has no recent confirmation of your plan. Check your connection and try again.', 'JARVIS 未能連接伺服器，亦沒有近期的方案確認紀錄。請檢查網絡連線後再試。'],
   gateWaitingTitle: ['Finish checkout in your browser', '請在瀏覽器完成付款程序'], gateBack: ['Back', '返回'],
+  topUpTerms: ['Or use JARVIS AI, JARVIS\'s own AI service, with no subscription and no API key: top up below. JARVIS stays open for as long as you have top-up credit. Top-up credit is valid for 12 months from purchase.', '或無須訂閱及 API 密鑰，使用 JARVIS 自家的 AI 服務 JARVIS AI：在下方增值即可。只要帳戶仍有增值餘額，便可繼續使用 JARVIS。增值額度由購買日起計 12 個月內有效。'],
+  topUpPack: ['Top up {amount}', '增值 {amount}'], topUpDebt: ['This account has an amount owing. A top-up pays it off first.', '這個帳戶有欠款，增值會先用於償還欠款。'], topUpChecking: ['Checking for your top-up for up to two minutes…', '正在檢查增值是否到帳，最多等候兩分鐘…'],
   planTrialEnds: ['Trial ends {date}', '試用期於 {date} 結束'], planRenews: ['Renews {date}', '將於 {date} 續期'], planEnds: ['Ends {date}', '將於 {date} 結束'],
   googleGmailOff: ['Gmail is not connected. The Assistant’s mail tools and inbox sync stay off until you connect it. Calendar works either way.', '尚未連接 Gmail。連接前，助手的郵件工具及收件匣同步不會啟用；日曆不受影響。'],
   googleGmailOn: ['Gmail is connected. The Assistant can search, read, draft and archive mail in this account. Disconnecting the main account removes this access.', '已連接 Gmail。助手可以搜尋、閱讀、起草及封存此帳戶的郵件。中斷主帳戶連接會一併移除此存取權限。'],
