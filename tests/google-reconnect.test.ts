@@ -18,6 +18,7 @@ Object.assign(globalThis, {
   },
 });
 const { useMailboxConnect } = await import('../src/hooks/useMailboxConnect.ts');
+const { useGoogleConnection } = await import('../src/settings/hooks/useGoogleConnection.ts');
 
 // A Google connection that died (Google refuses a Testing app's grant every
 // week) or that the user disconnected is brought back in one click, from the
@@ -27,11 +28,14 @@ const en = (a: string, _b: string) => a;
 const zh = (_a: string, b: string) => b;
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
-const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+/** Wait until `check` holds: a fixed pause is not enough for React on a busy machine. */
+async function until(check: () => boolean) {
+  for (let i = 0; i < 300 && !check(); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+}
 const sent = (command: string) => calls.filter(call => call.command === command);
 const box = (connected: boolean): MailAccount => ({ id: 'box-1', email: 'work@example.com', connected, last_synced: null, next_page_token: null, message_count: 12, calendar: connected });
 
-/** The hook on a page, with the latest value it returned. */
+/** The mailbox hook on a page, with the latest value it returned. */
 function mounted() {
   calls.length = 0;
   const state = { hook: null as unknown as ReturnType<typeof useMailboxConnect>, changed: 0 };
@@ -44,13 +48,13 @@ function mounted() {
 test('Reconnect signs that mailbox in again, then syncs it', async () => {
   const page = mounted();
   const running = page.hook.connect(box(false));
-  await settle();
+  await until(() => page.hook.connecting && sent('mail_connect_account').length > 0);
   assert.deepEqual(sent('mail_connect_account').map(call => call.args), [{ accountId: 'box-1' }], 'one sign-in, for this mailbox');
   assert.equal(page.hook.connecting, true);
 
   sent('mail_connect_account')[0].resolve(box(true));
   await running;
-  await settle();
+  await until(() => !page.hook.connecting && sent('mail_sync_account').length > 0);
   assert.deepEqual(sent('mail_sync_account').map(call => call.args), [{ accountId: 'box-1', older: false }], 'it catches up without another click');
   assert.match(page.hook.notice ?? '', /work@example\.com reconnected/);
   assert.equal(page.hook.error, null);
@@ -61,10 +65,10 @@ test('Reconnect signs that mailbox in again, then syncs it', async () => {
 test('another account chosen in the browser changes nothing and says which account to choose', async () => {
   const page = mounted();
   const running = page.hook.connect(box(false));
-  await settle();
+  await until(() => sent('mail_connect_account').length > 0);
   sent('mail_connect_account')[0].reject(GOOGLE_WRONG_ACCOUNT);
   await running;
-  await settle();
+  await until(() => page.hook.error !== null && !page.hook.connecting);
   assert.match(page.hook.error ?? '', /work@example\.com was not reconnected and nothing was changed/);
   assert.equal(sent('mail_sync_account').length, 0);
   assert.equal(page.hook.connecting, false);
@@ -73,12 +77,12 @@ test('another account chosen in the browser changes nothing and says which accou
 test('cancel stops a reconnect as it stops a new connection, and is not an error', async () => {
   const page = mounted();
   const running = page.hook.connect(box(false));
-  await settle();
+  await until(() => sent('mail_connect_account').length > 0);
   page.hook.cancel();
   assert.equal(sent('mail_cancel_connect').length, 1);
   sent('mail_connect_account')[0].reject('Google 登入未完成或已取消，請重試。');
   await running;
-  await settle();
+  await until(() => page.hook.notice !== null);
   assert.equal(page.hook.error, null);
   assert.equal(page.hook.notice, 'Google sign-in cancelled.');
 });
@@ -86,12 +90,61 @@ test('cancel stops a reconnect as it stops a new connection, and is not an error
 test('adding an account names no mailbox, so Google shows its account chooser', async () => {
   const page = mounted();
   const running = page.hook.connect();
-  await settle();
+  await until(() => sent('mail_connect_account').length > 0);
   assert.deepEqual(sent('mail_connect_account').map(call => call.args), [{ accountId: undefined }]);
   sent('mail_connect_account')[0].resolve({ ...box(true), id: 'box-2', email: 'new@example.com' });
   await running;
-  await settle();
+  await until(() => page.hook.notice !== null);
   assert.match(page.hook.notice ?? '', /new@example\.com added/);
+});
+
+const dead = { main: { state: 'reconnect', name: 'Alex', email: 'me@example.com', gmail: true, calendar: true }, others: [] };
+
+/** The main account's hook on a page whose account Google has refused. */
+async function mainAccount() {
+  calls.length = 0;
+  const state = { hook: null as unknown as ReturnType<typeof useGoogleConnection> };
+  function Probe() { state.hook = useGoogleConnection(en, key => key); return null; }
+  const root = createRoot(document.createElement('div') as unknown as HTMLElement);
+  flushSync(() => root.render(createElement(Probe)));
+  await until(() => sent('google_accounts').length === 1);
+  sent('google_accounts')[0].resolve(dead);
+  await until(() => state.hook.google !== null);
+  return state;
+}
+/** Answer the status read that follows every action. */
+async function reread() {
+  await until(() => sent('google_accounts').length === 2);
+  sent('google_accounts')[1].resolve(dead);
+}
+
+test('the main account reconnects without switching account, and another account is explained', async () => {
+  const page = await mainAccount();
+  // The row shows the rejection; caught here at once so it is never unhandled.
+  const failure = page.hook.connect(false).then(() => null, (e: Error) => e.message);
+  await until(() => page.hook.busy === 'connect' && sent('google_connect').length > 0);
+  assert.deepEqual(sent('google_connect').map(call => call.args), [{ force: false }], 'a reconnect, never a switch');
+  assert.equal(page.hook.busy, 'connect');
+  sent('google_connect')[0].reject(GOOGLE_WRONG_ACCOUNT);
+  await reread();
+  const message = await failure;
+  assert.match(message ?? '', /me@example\.com was not reconnected and nothing was changed/);
+  assert.match(message ?? '', /Switch account/);
+  await until(() => page.hook.busy === null);
+  assert.equal(page.hook.busy, null);
+});
+
+test('cancelling the main account sign-in is a notice, not a failure', async () => {
+  const page = await mainAccount();
+  const running = page.hook.connect(false);
+  await until(() => sent('google_connect').length > 0);
+  page.hook.cancel();
+  assert.equal(sent('google_cancel_connect').length, 1);
+  sent('google_connect')[0].reject('Google sign-in cancelled');
+  await reread();
+  await running;
+  await until(() => page.hook.notice !== null);
+  assert.equal(page.hook.notice, 'Google sign-in cancelled.');
 });
 
 test('the sentinels match the Rust constants word for word', () => {
@@ -159,10 +212,12 @@ test('the main account is reconnected in one click wherever a page says it died'
   assert.ok(read('src/settings/hooks/useGoogleConnection.ts').includes('reconnectErrorText('));
 });
 
-test('the new files have no emojis and no colloquial Cantonese', () => {
+test('the files with reconnect text have no emojis and no colloquial Cantonese', () => {
   const COLLOQUIAL = /[嘅咗唔係冇啲喺嚟]/;
   const EMOJI = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
-  for (const file of ['src/lib/google-reconnect.ts', 'src/components/ReconnectGoogle.tsx', 'src/hooks/useMailboxConnect.ts']) {
+  const files = ['src/lib/google-reconnect.ts', 'src/components/ReconnectGoogle.tsx', 'src/hooks/useMailboxConnect.ts', 'src/components/OtherGoogleAccounts.tsx',
+    'src/pages/EmailPage.tsx', 'src/pages/CalendarPage.tsx', 'src/workspace/ConnectionsPage.tsx', 'src/workspace/home/HomeSetupCard.tsx', 'src/settings/hooks/useGoogleConnection.ts'];
+  for (const file of files) {
     const src = read(file);
     assert.doesNotMatch(src, COLLOQUIAL, file);
     assert.doesNotMatch(src, EMOJI, file);

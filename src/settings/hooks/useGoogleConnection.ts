@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { googleAccounts, googleCancelConnect, googleConnect, googleConnectGmail, googleDisconnect, type GoogleAccounts } from '../../lib/commands';
-import { GOOGLE_ALREADY_CONNECTED, GOOGLE_CALENDAR_NOT_ALLOWED } from '../../lib/types';
-import { gmailConnectErrorKey } from '../../lib/google-gmail';
-import { reconnectErrorText } from '../../lib/google-reconnect';
+import { googleAccounts, googleCancelConnect, googleConnect, googleConnectGmail, googleDisconnect, type GoogleAccounts } from '../../lib/commands.ts';
+import { GOOGLE_ALREADY_CONNECTED, GOOGLE_CALENDAR_NOT_ALLOWED } from '../../lib/types.ts';
+import { gmailConnectErrorKey } from '../../lib/google-gmail.ts';
+import { reconnectErrorText } from '../../lib/google-reconnect.ts';
 import type { Text } from '../../lib/bedrock-models';
 import type { MessageKey } from '../../i18n/catalog';
 
