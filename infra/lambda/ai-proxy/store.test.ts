@@ -305,3 +305,21 @@ test('the allowance meter as wired fixes a period\'s HK$ rate at its first reque
   await assert.rejects(later.meter(record('r2', 1_090)), { name: 'TransactionCanceledException' });
   assert.equal(db.item('period', { userId: 'u1', periodKey: 'm2026-11' }).requests, 2);
 });
+
+test('a ledger write the database refuses is logged by the proxy as wired with kinds and reason codes only: no user, request, lot or amount', async (t) => {
+  const { db, deps } = wired(t);
+  db.seed('credits', { pk: 'user#u1', sk: 'a#acct', userId: 'u1', version: 1, debtMicros: 0, disputes: [] });
+  db.seed('credits', lotRow('cs_a', 6_410_256));
+  await deps.credits.reserve('u1', hold('r1'), AT);
+  // The usage row of this request exists already, so the settlement cannot be written.
+  db.seed('usage', { userId: 'u1', sk: `${AT.toISOString()}#r1` });
+  const log = t.mock.method(console, 'log', () => {});
+  await assert.rejects(deps.credits.settle(record('r1', 1_090), 78_000, AT), { name: 'CreditWriteRejectedError', message: 'credit_write_rejected' });
+  const lines = log.mock.calls.map(call => call.arguments[0] as string);
+  log.mock.restore();
+  assert.deepEqual(lines.map(line => JSON.parse(line)), [{ event: 'credit_write_rejected', items: [{ index: 3, op: 'Put', table: 'usage', code: 'ConditionalCheckFailed' }] }]);
+  assert.ok(!/u1|r1|cs_a|1090|6410256|2026/.test(lines.join()));
+  // Nothing was debited and the hold is still there for the sweep.
+  const state = await deps.credits.load('u1');
+  assert.deepEqual([state.lots[0].remainingMicros, state.reservations.length], [6_410_256, 1]);
+});
