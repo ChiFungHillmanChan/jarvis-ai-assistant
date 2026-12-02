@@ -1,4 +1,5 @@
 import type { AiConfig } from './config';
+import { userHash, writeTrialLog } from './log';
 
 export interface Grant {
   grantId: string;
@@ -60,7 +61,10 @@ export function resolvePlan(meta: Record<string, unknown> | undefined, grants: G
   const override = Number.isSafeInteger(meta?.aiCapMicros) && (meta!.aiCapMicros as number) > 0 ? (meta!.aiCapMicros as number) : null;
 
   const grant = activeGrant(grants, now);
-  if (grant) {
+  const subscription = subscriptionPlan(meta, config, now, override);
+  // A subscription outranks a trial grant, so someone who starts paying is never held to what is left of a trial.
+  // A complimentary grant still outranks the subscription.
+  if (grant && !(grant.type === 'trial' && subscription)) {
     // A trial is one credit for the grant's whole life, so it is counted per grant and never refills.
     // Every other grant is a monthly allowance counted per Hong Kong month.
     const trial = grant.type === 'trial';
@@ -73,27 +77,29 @@ export function resolvePlan(meta: Record<string, unknown> | undefined, grants: G
     };
   }
 
+  return subscription ?? { ...NONE };
+}
+
+/** The plan a Stripe subscription gives, or null when it gives none. */
+function subscriptionPlan(meta: Record<string, unknown> | undefined, config: AiConfig, now: Date, override: number | null): Plan | null {
   // Until subscriptionAccess is on, access is approved by hand: a subscription is treated as no subscription.
   const status = meta?.subscriptionStatus;
-  if (config.subscriptionAccess && meta?.tier === 'pro' && (status === 'active' || status === 'trialing')) {
-    const { periodStartsAt, periodEndsAt } = meta;
-    const month = hkMonth(now);
-    const stripePeriod = typeof periodStartsAt === 'string' && typeof periodEndsAt === 'string';
-    const periodKey = stripePeriod ? `s${periodStartsAt}` : month.key;
-    const periodEnd = stripePeriod ? periodEndsAt : month.endsAt;
-    if (status === 'trialing') {
-      return {
-        entitled: true, source: 'subscription', state: 'trial', periodKey, periodEndsAt: periodEnd,
-        includedMicros: config.trialCreditMicros, capMicros: override ?? config.trialCreditMicros, hardStop: true, meterToStripe: false,
-      };
-    }
+  if (!(config.subscriptionAccess && meta?.tier === 'pro' && (status === 'active' || status === 'trialing'))) return null;
+  const { periodStartsAt, periodEndsAt } = meta;
+  const month = hkMonth(now);
+  const stripePeriod = typeof periodStartsAt === 'string' && typeof periodEndsAt === 'string';
+  const periodKey = stripePeriod ? `s${periodStartsAt}` : month.key;
+  const periodEnd = stripePeriod ? periodEndsAt : month.endsAt;
+  if (status === 'trialing') {
     return {
-      entitled: true, source: 'subscription', state: 'pro', periodKey, periodEndsAt: periodEnd,
-      includedMicros: config.includedMicros, capMicros: override ?? config.defaultCapMicros, hardStop: false, meterToStripe: true,
+      entitled: true, source: 'subscription', state: 'trial', periodKey, periodEndsAt: periodEnd,
+      includedMicros: config.trialCreditMicros, capMicros: override ?? config.trialCreditMicros, hardStop: true, meterToStripe: false,
     };
   }
-
-  return { ...NONE };
+  return {
+    entitled: true, source: 'subscription', state: 'pro', periodKey, periodEndsAt: periodEnd,
+    includedMicros: config.includedMicros, capMicros: override ?? config.defaultCapMicros, hardStop: false, meterToStripe: true,
+  };
 }
 
 /** Why a request must be refused, in priority order, or null when it may proceed. */
@@ -107,13 +113,20 @@ export function denial(plan: Plan, usedMicros: number, paused: boolean): Denial 
 
 export const AUTO_TRIAL_GRANT_ID = 'auto-trial';
 const AUTO_TRIAL_CLOCK_MARGIN_MS = 60_000;
+/**
+ * Partition of the grants table that holds one counter row per Hong Kong day (the day is the sort key). It is
+ * never a Cognito user id, so no user's grants query can return a counter row.
+ */
+export const AUTO_TRIAL_COUNTER_USER = '#auto-trial-day';
+
+const hkDay = (now: Date): string => new Date(now.getTime() + HK_OFFSET_MS).toISOString().slice(0, 10);
 
 /** A row of the grants table. It holds grant facts only: never an email, a name or any content. */
 export type GrantItem = Grant & { userId: string };
 
 /** The one automatic trial a user can ever have, or null when automatic trials are off. */
 export function autoTrialGrant(userId: string, config: AiConfig, now: Date): GrantItem | null {
-  if (!(config.autoTrialCreditMicros > 0)) return null;
+  if (!(config.autoTrialCreditMicros > 0) || !(config.autoTrialMaxPerDay > 0)) return null;
   const at = now.getTime();
   return {
     userId, grantId: AUTO_TRIAL_GRANT_ID, type: 'trial', creditMicros: config.autoTrialCreditMicros,
@@ -129,9 +142,27 @@ export function autoTrialPut(table: string, item: GrantItem): { TableName: strin
   return { TableName: table, Item: item, ConditionExpression: 'attribute_not_exists(userId)' };
 }
 
+/**
+ * UpdateCommand input that takes one of a Hong Kong day's automatic trials for a user. The counter row holds the
+ * set of user ids counted that day: a user already in it passes again without being counted twice (a parallel
+ * first request, or a retry after a failed write), and a new user is refused once the set holds `max` users.
+ */
+export function autoTrialSlotUpdate(table: string, userId: string, day: string, max: number) {
+  return {
+    TableName: table,
+    Key: { userId: AUTO_TRIAL_COUNTER_USER, grantId: day },
+    UpdateExpression: 'ADD #u :user',
+    ConditionExpression: 'attribute_not_exists(#u) OR contains(#u, :id) OR size(#u) < :max',
+    ExpressionAttributeNames: { '#u': 'userIds' },
+    ExpressionAttributeValues: { ':user': new Set([userId]), ':id': userId, ':max': max },
+  };
+}
+
 export interface TrialIo {
   /** Every grant of the user, read with strong consistency. */
   reload(): Promise<Grant[]>;
+  /** Runs autoTrialSlotUpdate for the user; false when the conditional update found the day full. */
+  reserve(day: string, max: number): Promise<boolean>;
   /** Writes the trial row; false when the conditional write found the row already there. */
   create(item: GrantItem): Promise<boolean>;
 }
@@ -140,7 +171,8 @@ export interface TrialIo {
  * Gives a signed-in user who has no grant of any kind (none ever, revoked and expired ones included) their one
  * automatic trial, and returns the grants to resolve the plan from. Nothing is written while trials are off,
  * the service is paused (which includes an invalid config row), the user is suspended, or a subscription
- * already gives them access.
+ * already gives them access. At most config.autoTrialMaxPerDay trials are created per Hong Kong day: past that
+ * a new user gets none that day and stays not entitled.
  */
 export async function ensureTrial(userId: string, meta: Record<string, unknown> | undefined, grants: Grant[], config: AiConfig, now: Date, io: TrialIo): Promise<Grant[]> {
   // Only for a user who has no access at all: a suspended user gets nothing, and a subscriber keeps their allowance.
@@ -150,8 +182,16 @@ export async function ensureTrial(userId: string, meta: Record<string, unknown> 
   // The first read may be eventually consistent: a grant written a moment ago must not be missed.
   const fresh = await io.reload();
   if (fresh.length > 0) return fresh;
+  // Only now, with no grant row of any kind, does the user count towards the day's limit.
+  const day = hkDay(now);
+  if (!(await io.reserve(day, config.autoTrialMaxPerDay))) {
+    writeTrialLog({ event: 'auto_trial_refused', reason: 'daily_limit', userHash: userHash(userId), hkDay: day });
+    return fresh;
+  }
   // Losing the conditional write means a parallel request created the trial: use that row.
-  return (await io.create(item)) ? [item] : io.reload();
+  if (!(await io.create(item))) return io.reload();
+  writeTrialLog({ event: 'auto_trial_created', userHash: userHash(userId), hkDay: day });
+  return [item];
 }
 
 export interface JarvisAiStatus {

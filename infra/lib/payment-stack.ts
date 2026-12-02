@@ -152,6 +152,12 @@ export class PaymentStack extends cdk.Stack {
       meFn.addEnvironment('AI_AUTO_TRIAL', 'on');
       // The one write is the conditional put of the trial row; the read grant above carries no encrypt permission.
       props.aiTables.grants.grant(meFn, 'dynamodb:PutItem');
+      // The day's counter of automatic trials: UpdateItem on its reserved partition only, never on a user's grant.
+      meFn.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['dynamodb:UpdateItem'],
+        resources: [props.aiTables.grants.tableArn],
+        conditions: { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['#auto-trial-day'] } },
+      }));
       props.aiTables.grants.encryptionKey?.grant(meFn, 'kms:Encrypt', 'kms:GenerateDataKey*');
     }
     props.aiTables.period.grantReadData(meFn);

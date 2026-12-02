@@ -5,7 +5,7 @@ import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCom
 import { clientInfo, meBody } from './body';
 import { readTrialDays } from '../stripe-checkout/trial';
 import { effectiveConfig } from '../ai-proxy/config';
-import { autoTrialPut, ensureTrial, jarvisAiStatus, resolvePlan } from '../ai-proxy/entitlement';
+import { autoTrialPut, autoTrialSlotUpdate, ensureTrial, jarvisAiStatus, resolvePlan } from '../ai-proxy/entitlement';
 import type { Grant, GrantItem, JarvisAiStatus } from '../ai-proxy/entitlement';
 
 const cognito = new CognitoIdentityProviderClient({});
@@ -37,16 +37,24 @@ async function grantsFor(userId: string, consistent = false): Promise<Grant[]> {
   return items;
 }
 
-/** Same conditional write as the proxy's: false when the trial row already exists. */
-async function createTrial(item: GrantItem): Promise<boolean> {
+/** Runs a conditional write: false when its condition failed, any other failure rethrown. */
+async function conditional(write: () => Promise<unknown>): Promise<boolean> {
   try {
-    await ddb.send(new PutCommand(autoTrialPut(process.env.AI_GRANTS_TABLE!, item)));
+    await write();
     return true;
   } catch (error) {
     if ((error as { name?: unknown } | null)?.name === 'ConditionalCheckFailedException') return false;
     throw error;
   }
 }
+
+/** Same conditional write as the proxy's: false when the trial row already exists. */
+const createTrial = (item: GrantItem): Promise<boolean> =>
+  conditional(() => ddb.send(new PutCommand(autoTrialPut(process.env.AI_GRANTS_TABLE!, item))));
+
+/** Same day counter as the proxy's: false when the day's automatic trials are all given. */
+const reserveTrial = (userId: string, day: string, max: number): Promise<boolean> =>
+  conditional(() => ddb.send(new UpdateCommand(autoTrialSlotUpdate(process.env.AI_GRANTS_TABLE!, userId, day, max))));
 
 /** Record that the user was seen. The write may create the user-meta row; meBody treats a row with no tier as free. */
 async function touch(sub: string, headers: Record<string, string | undefined>, now: Date): Promise<void> {
@@ -92,7 +100,7 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
     const { config } = effectiveConfig(configRow.Item);
     // Only where the stack runs the AI proxy: elsewhere a trial would run out before anyone could use it.
     const grants = process.env.AI_AUTO_TRIAL === 'on'
-      ? await ensureTrial(sub, row.Item, stored, config, now, { reload: () => grantsFor(sub, true), create: createTrial })
+      ? await ensureTrial(sub, row.Item, stored, config, now, { reload: () => grantsFor(sub, true), reserve: (day, max) => reserveTrial(sub, day, max), create: createTrial })
       : stored;
     // The period key comes only from resolvePlan, so /me and the proxy always count the same month.
     const plan = resolvePlan(row.Item, grants, config, now);

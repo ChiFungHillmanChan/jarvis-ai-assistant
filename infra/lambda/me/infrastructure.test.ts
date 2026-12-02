@@ -44,20 +44,41 @@ test('the access-request function exists and may write user-meta', () => {
 });
 
 const meFunction = (template: any) => ofType(template, 'AWS::Lambda::Function').find((f: any) => f.Properties.FunctionName === 'jarvis-sandbox-me');
-const grantsWrites = (template: any): string[] => {
+const meStatements = (template: any, table: string): any[] => {
   const role = meFunction(template).Properties.Role['Fn::GetAtt'][0];
   return ofType(template, 'AWS::IAM::Policy')
     .filter((p: any) => p.Properties.Roles.some((r: any) => r.Ref === role))
     .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
-    .filter((s: any) => JSON.stringify(s.Resource).includes('fixture-ai-grants'))
-    .flatMap((s: any) => (Array.isArray(s.Action) ? s.Action : [s.Action]))
-    .filter((a: string) => !/^dynamodb:(BatchGet|Get|Query|Scan|ConditionCheck|Describe)/.test(a));
+    .filter((s: any) => JSON.stringify(s.Resource).includes(table));
 };
+const READS = /^dynamodb:(BatchGet|Get|Query|Scan|ConditionCheck|Describe)/;
+/** Every action on the table that is not a read, each with the condition its statement carries. */
+const writes = (template: any, table: string): [string, unknown][] =>
+  meStatements(template, table)
+    .flatMap((s: any) => (Array.isArray(s.Action) ? s.Action : [s.Action]).map((a: string): [string, unknown] => [a, s.Condition ?? null]))
+    .filter(([a]) => !READS.test(a));
 
-test('with automatic trials on, the me function may put a grant and nothing else on the grants table', () => {
+test('with automatic trials on, the me function may put a grant and update only the day counter row of the grants table', () => {
   const template = paymentTemplate({}, { aiAutoTrial: true });
   assert.equal(meFunction(template).Properties.Environment.Variables.AI_AUTO_TRIAL, 'on');
-  assert.deepEqual(grantsWrites(template), ['dynamodb:PutItem']);
+  assert.deepEqual(writes(template, 'fixture-ai-grants'), [
+    ['dynamodb:PutItem', null],
+    // UpdateItem reaches no user's grant: only the reserved partition that counts a day's automatic trials.
+    ['dynamodb:UpdateItem', { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['#auto-trial-day'] } }],
+  ]);
+});
+
+test('the me function can never write the usage counters: it only reads the period table', () => {
+  // /me reports usage; only the proxy may change it. A write permission here would let a status read alter billing.
+  for (const props of [{}, { aiAutoTrial: true }]) {
+    const template = paymentTemplate({}, props);
+    const period = meStatements(template, 'fixture-ai-period');
+    assert.ok(period.length > 0, 'the read grant exists');
+    assert.deepEqual(writes(template, 'fixture-ai-period'), [], JSON.stringify(props));
+    assert.deepEqual(writes(template, 'fixture-ai-config'), [], JSON.stringify(props));
+    assert.deepEqual(meStatements(template, 'fixture-ai-usage'), [], 'and it has no access to the usage table at all');
+    for (const s of period) assert.equal(s.Effect, 'Allow');
+  }
 });
 
 test('the trial write also gets the encrypt permissions a customer-key grants table needs', () => {
@@ -86,7 +107,7 @@ test('the trial write also gets the encrypt permissions a customer-key grants ta
 test('without automatic trials the me function cannot write the grants table', () => {
   const template = paymentTemplate();
   assert.equal(meFunction(template).Properties.Environment.Variables.AI_AUTO_TRIAL, undefined);
-  assert.deepEqual(grantsWrites(template), []);
+  assert.deepEqual(writes(template, 'fixture-ai-grants'), []);
 });
 
 test('automatic trials are on only in the env that runs the AI proxy', () => {

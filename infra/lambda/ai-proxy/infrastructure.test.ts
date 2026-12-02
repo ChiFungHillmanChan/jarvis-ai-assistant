@@ -152,7 +152,8 @@ test('the proxy role gets exactly the DynamoDB actions store.ts calls, on table 
     TblConfig: ['dynamodb:GetItem'],
     TblUsers: ['dynamodb:GetItem'],
     // PutItem is the conditional write of the automatic trial, the only grant the request path may create.
-    TblGrants: ['dynamodb:PutItem', 'dynamodb:Query'],
+    // UpdateItem is the day's counter of automatic trials, limited to its reserved row below.
+    TblGrants: ['dynamodb:PutItem', 'dynamodb:Query', 'dynamodb:UpdateItem'],
     TblPeriod: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
     TblUsage: ['dynamodb:PutItem'],
     AiLimitsTable: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],
@@ -172,6 +173,11 @@ test('the proxy role gets exactly the DynamoDB actions store.ts calls, on table 
   for (const [name, actions] of Object.entries(expected)) {
     assert.deepEqual([...granted[name]].sort(), actions, name);
   }
+  // On the grants table UpdateItem reaches only the reserved counter partition, never a user's grant.
+  const grantUpdates = ddbStatements.filter((s: any) => JSON.stringify(s.Resource).includes('TblGrants') && asList(s.Action).includes('dynamodb:UpdateItem'));
+  assert.equal(grantUpdates.length, 1);
+  assert.deepEqual(asList(grantUpdates[0].Action), ['dynamodb:UpdateItem']);
+  assert.deepEqual(grantUpdates[0].Condition, { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['#auto-trial-day'] } });
 });
 
 test('the proxy role keeps its data key permissions', () => {

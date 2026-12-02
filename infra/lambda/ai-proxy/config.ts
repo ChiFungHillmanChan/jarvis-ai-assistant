@@ -16,6 +16,8 @@ export interface AiConfig {
   autoTrialCreditMicros: number;
   /** Days the automatic trial is valid for, from the moment it is created. */
   autoTrialDays: number;
+  /** Most automatic trials created per Hong Kong day, across all users. 0 turns automatic trials off. */
+  autoTrialMaxPerDay: number;
   globalPause: boolean;
   /** False: a Stripe subscription alone never gives JARVIS AI; only an admin grant does. */
   subscriptionAccess: boolean;
@@ -33,6 +35,11 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
 const MAX_AUTO_TRIAL_DAYS = 366;
+/** US$20 billed. More credit than this for every new account is never intended, so a larger value is a mistake. */
+const MAX_AUTO_TRIAL_CREDIT_MICROS = 20_000_000;
+/** The day's counter row holds one user id per trial, so the limit also bounds the size of that row. */
+const MAX_AUTO_TRIALS_PER_DAY = 1000;
+const wholeUpTo = (value: unknown, max: number): value is number => Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= max;
 
 function parsePrice(value: unknown): ModelPrice | null {
   if (!isObject(value) || !positive(value.inputMicrosPerMTok) || !positive(value.outputMicrosPerMTok)) return null;
@@ -53,11 +60,12 @@ export function parseConfig(value: unknown): AiConfig | null {
   // A row written before this field existed gets the shipped ceiling, never no ceiling.
   const globalDailyCapMicros = value.globalDailyCapMicros === undefined ? DEFAULT_CONFIG.globalDailyCapMicros : value.globalDailyCapMicros;
   if (!positive(globalDailyCapMicros)) return null;
-  // A row written before automatic trials existed gets the shipped trial; 0 is the explicit way to turn them off.
-  const autoTrialCreditMicros = value.autoTrialCreditMicros === undefined ? DEFAULT_CONFIG.autoTrialCreditMicros : value.autoTrialCreditMicros;
-  if (!Number.isSafeInteger(autoTrialCreditMicros) || (autoTrialCreditMicros as number) < 0) return null;
-  const autoTrialDays = value.autoTrialDays === undefined ? DEFAULT_CONFIG.autoTrialDays : value.autoTrialDays;
+  // Automatic trials give credit away, so a stored row has them only when it states all three fields. A row that
+  // lacks any of them (written before they existed, or with one left out) means off, never the shipped trial.
+  const { autoTrialCreditMicros: credit = 0, autoTrialDays = DEFAULT_CONFIG.autoTrialDays, autoTrialMaxPerDay = 0 } = value;
+  if (!wholeUpTo(credit, MAX_AUTO_TRIAL_CREDIT_MICROS) || !wholeUpTo(autoTrialMaxPerDay, MAX_AUTO_TRIALS_PER_DAY)) return null;
   if (!positive(autoTrialDays) || autoTrialDays > MAX_AUTO_TRIAL_DAYS) return null;
+  const autoTrialCreditMicros = value.autoTrialDays === undefined || value.autoTrialMaxPerDay === undefined ? 0 : credit;
   if (typeof pricesCheckedOn !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(pricesCheckedOn)) return null;
 
   if (!isObject(value.models) || !isObject(value.prices)) return null;
@@ -84,8 +92,9 @@ export function parseConfig(value: unknown): AiConfig | null {
     includedMicros,
     defaultCapMicros,
     trialCreditMicros,
-    autoTrialCreditMicros: autoTrialCreditMicros as number,
+    autoTrialCreditMicros,
     autoTrialDays,
+    autoTrialMaxPerDay,
     globalPause,
     subscriptionAccess,
     globalDailyCapMicros,
@@ -95,7 +104,10 @@ export function parseConfig(value: unknown): AiConfig | null {
   };
 }
 
-/** A missing row means the shipped defaults. A row that does not validate pauses JARVIS AI rather than guessing. */
+/**
+ * A missing row means the shipped defaults, automatic trials included. A stored row is taken as written: trials
+ * are on only if it says so. A row that does not validate pauses JARVIS AI rather than guessing.
+ */
 export function effectiveConfig(item: Record<string, unknown> | undefined): { config: AiConfig; invalid: boolean } {
   if (!item) return { config: DEFAULT_CONFIG, invalid: false };
   let parsed: AiConfig | null = null;

@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
-const { acquireLease, cachedConfig, usageItem, readGlobalDaily, addGlobalDailyTotal, queryGrants, putTrial } = loadTs('lambda/ai-proxy/store.ts');
+const { acquireLease, cachedConfig, usageItem, readGlobalDaily, addGlobalDailyTotal, queryGrants, putTrial, reserveTrialSlot, createDeps } = loadTs('lambda/ai-proxy/store.ts');
+const require = createRequire(import.meta.url);
 
 const ccf = () => Object.assign(new Error('c'), { name: 'ConditionalCheckFailedException' });
 const NOW = new Date(1_800_000_000_000);
@@ -151,4 +153,45 @@ test('the trial is one conditional put: true when written, false when the row ex
   assert.deepEqual(sent, [['PutCommand', { TableName: 'grants', Item: item, ConditionExpression: 'attribute_not_exists(userId)' }]]);
   assert.equal(await putTrial(async () => { throw ccf(); }, 'grants', item), false);
   await assert.rejects(putTrial(async () => { throw new Error('boom'); }, 'grants', item), /boom/);
+});
+
+test('a day\'s trial place is one conditional update on the counter row: true when taken, false when the day is full, other errors rethrown', async () => {
+  const sent: any[] = [];
+  assert.equal(await reserveTrialSlot(async (c: any) => { sent.push([c.constructor.name, c.input]); return {}; }, 'grants', 'u1', '2026-11-15', 5), true);
+  assert.deepEqual(sent, [['UpdateCommand', {
+    TableName: 'grants',
+    Key: { userId: '#auto-trial-day', grantId: '2026-11-15' },
+    UpdateExpression: 'ADD #u :user',
+    ConditionExpression: 'attribute_not_exists(#u) OR contains(#u, :id) OR size(#u) < :max',
+    ExpressionAttributeNames: { '#u': 'userIds' },
+    ExpressionAttributeValues: { ':user': new Set(['u1']), ':id': 'u1', ':max': 5 },
+  }]]);
+  assert.equal(await reserveTrialSlot(async () => { throw ccf(); }, 'grants', 'u1', '2026-11-15', 5), false);
+  await assert.rejects(reserveTrialSlot(async () => { throw new Error('boom'); }, 'grants', 'u1', '2026-11-15', 5), /boom/);
+  // The SDK sends the one-user set as a DynamoDB string set, which is what ADD and contains() need.
+  const { marshall } = require('@aws-sdk/util-dynamodb');
+  assert.deepEqual(marshall(sent[0][1].ExpressionAttributeValues), { ':user': { SS: ['u1'] }, ':id': { S: 'u1' }, ':max': { N: '5' } });
+});
+
+test('the proxy reads grants eventually consistent on every request and strongly consistent only before a trial is written', async (t) => {
+  const sent: any[] = [];
+  const { DynamoDBDocumentClient } = require('@aws-sdk/lib-dynamodb');
+  t.mock.method(DynamoDBDocumentClient, 'from', () => ({ send: async (c: any) => { sent.push([c.constructor.name, c.input]); return {}; } }));
+  const deps = createDeps({ AI_LIMITS_TABLE: 'lim', AI_USAGE_TABLE: 'usage', AI_PERIOD_TABLE: 'period', AI_GRANTS_TABLE: 'grants', AI_CONFIG_TABLE: 'config', USER_META_TABLE: 'meta', ENV: 'test' });
+  const grantReads = () => sent.filter(([name, input]) => name === 'QueryCommand' && input.TableName === 'grants').map(([, input]) => input.ConsistentRead);
+
+  await deps.loadUser('u1');
+  assert.deepEqual(grantReads(), [false]);
+  sent.length = 0;
+  // A stale read here could miss a grant written a moment ago and hand out a trial the user must not get.
+  await deps.loadGrants('u1');
+  assert.deepEqual(grantReads(), [true]);
+
+  sent.length = 0;
+  assert.equal(await deps.reserveTrial('u1', '2026-11-15', 5), true);
+  assert.equal(await deps.createTrial({ userId: 'u1', grantId: 'auto-trial' }), true);
+  assert.deepEqual(sent.map(([name, input]) => [name, input.TableName, input.Key ?? input.Item]), [
+    ['UpdateCommand', 'grants', { userId: '#auto-trial-day', grantId: '2026-11-15' }],
+    ['PutCommand', 'grants', { userId: 'u1', grantId: 'auto-trial' }],
+  ]);
 });

@@ -77,16 +77,52 @@ test('a row built from the shipped defaults with the two runbook overrides is va
   assert.deepEqual(config.models, DEFAULT_CONFIG.models);
 });
 
-test('automatic trials ship at US$1 for 30 days; a stored row may turn them off with 0 and takes the defaults when it omits them', () => {
-  assert.deepEqual([DEFAULT_CONFIG.autoTrialCreditMicros, DEFAULT_CONFIG.autoTrialDays], [1_000_000, 30]);
-  const { autoTrialCreditMicros, autoTrialDays, ...missing } = DEFAULT_CONFIG;
-  assert.deepEqual(effectiveConfig({ config: 'current', body: JSON.stringify(missing) }), { config: DEFAULT_CONFIG, invalid: false });
+test('automatic trials ship at US$1 for 30 days, at most 5 new ones per Hong Kong day', () => {
+  assert.deepEqual([DEFAULT_CONFIG.autoTrialCreditMicros, DEFAULT_CONFIG.autoTrialDays, DEFAULT_CONFIG.autoTrialMaxPerDay], [1_000_000, 30, 5]);
+  assert.deepEqual(effectiveConfig(undefined).config, DEFAULT_CONFIG, 'only a missing row uses the shipped trial');
+});
+
+test('a stored row sets the trial, and 0 turns it off', () => {
   assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 }).autoTrialCreditMicros, 0);
-  assert.deepEqual(parseConfig({ ...DEFAULT_CONFIG, autoTrialCreditMicros: 500_000, autoTrialDays: 7 }), { ...DEFAULT_CONFIG, autoTrialCreditMicros: 500_000, autoTrialDays: 7 });
-  for (const odd of [-1, 1.5, 2 ** 53, '1000000', null, true, {}]) {
-    assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialCreditMicros: odd }), null, `credit ${JSON.stringify(odd)}`);
-    assert.equal(effectiveConfig({ config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, autoTrialCreditMicros: odd }) }).config.globalPause, true);
+  assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialMaxPerDay: 0 }).autoTrialMaxPerDay, 0);
+  const custom = { ...DEFAULT_CONFIG, autoTrialCreditMicros: 500_000, autoTrialDays: 7, autoTrialMaxPerDay: 20 };
+  assert.deepEqual(parseConfig(custom), custom);
+});
+
+test('a stored row that lacks any trial field means automatic trials are off, never the shipped trial', () => {
+  // A row written before automatic trials existed, or by an operator who left a field out, must not start giving credit.
+  const { autoTrialCreditMicros, autoTrialDays, autoTrialMaxPerDay, ...old } = DEFAULT_CONFIG;
+  const rows = [
+    old,
+    { ...old, autoTrialDays, autoTrialMaxPerDay },
+    { ...old, autoTrialCreditMicros, autoTrialMaxPerDay },
+    { ...old, autoTrialCreditMicros, autoTrialDays },
+    { ...old, autoTrialCreditMicros },
+  ];
+  for (const row of rows) {
+    const { config, invalid } = effectiveConfig({ config: 'current', body: JSON.stringify(row) });
+    assert.equal(invalid, false, JSON.stringify(Object.keys(row)));
+    assert.equal(config.globalPause, false, 'the service itself keeps running');
+    assert.equal(config.autoTrialCreditMicros, 0, JSON.stringify(Object.keys(row)));
+    assert.deepEqual({ ...config, autoTrialCreditMicros, autoTrialDays, autoTrialMaxPerDay }, DEFAULT_CONFIG, 'nothing else changes');
   }
-  for (const odd of [0, -1, 1.5, 367, '30', null, true, {}]) assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialDays: odd }), null, `days ${JSON.stringify(odd)}`);
+});
+
+test('trial fields outside their bounds make the row invalid, which pauses the service', () => {
+  const bad: [string, unknown[]][] = [
+    // More than US$20 of credit per new account is never intended.
+    ['autoTrialCreditMicros', [-1, 1.5, 20_000_001, 2 ** 53, '1000000', null, true, {}]],
+    ['autoTrialDays', [0, -1, 1.5, 367, '30', null, true, {}]],
+    ['autoTrialMaxPerDay', [-1, 1.5, 1001, 2 ** 53, '5', null, true, {}]],
+  ];
+  for (const [field, values] of bad) {
+    for (const odd of values) {
+      assert.equal(parseConfig({ ...DEFAULT_CONFIG, [field]: odd }), null, `${field} ${JSON.stringify(odd)}`);
+      const row = effectiveConfig({ config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, [field]: odd }) });
+      assert.deepEqual([row.invalid, row.config.globalPause], [true, true], `${field} ${JSON.stringify(odd)}`);
+    }
+  }
+  assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialCreditMicros: 20_000_000 }).autoTrialCreditMicros, 20_000_000);
   assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialDays: 366 }).autoTrialDays, 366);
+  assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialMaxPerDay: 1000 }).autoTrialMaxPerDay, 1000);
 });

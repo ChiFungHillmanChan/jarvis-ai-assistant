@@ -76,6 +76,8 @@ export interface Deps {
   loadGrants(userId: string): Promise<Grant[]>;
   /** Conditional write of the automatic trial; false when the row already exists. */
   createTrial(item: GrantItem): Promise<boolean>;
+  /** Takes one of the Hong Kong day's automatic trials for the user; false when the day's limit is reached. */
+  reserveTrial(userId: string, day: string, max: number): Promise<boolean>;
   periodUsed(userId: string, periodKey: string): Promise<number>;
   limits: Limits;
   openStream(entry: CatalogEntry, input: BedrockInput): Promise<AsyncIterable<Record<string, any>>>;
@@ -120,6 +122,7 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
     const now = deps.now();
     const grants = await ensureTrial(caller.userId, meta, stored, config, now, {
       reload: () => deps.loadGrants(caller.userId),
+      reserve: (day, max) => deps.reserveTrial(caller.userId, day, max),
       create: deps.createTrial,
     });
     const plan = resolvePlan(meta, grants, config, now);

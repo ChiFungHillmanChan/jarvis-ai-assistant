@@ -90,6 +90,13 @@ export class AiProxyStack extends cdk.Stack {
     allow(props.userMetaTable, 'dynamodb:GetItem');
     // PutItem is the conditional write of the automatic trial; grants are otherwise written only by the founder's CLI.
     allow(props.aiTables.grants, 'dynamodb:Query', 'dynamodb:PutItem');
+    // The day's counter of automatic trials lives in the grants table. UpdateItem reaches that reserved partition
+    // only (AUTO_TRIAL_COUNTER_USER in lambda/ai-proxy/entitlement.ts), never a user's grant.
+    this.proxyRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['dynamodb:UpdateItem'],
+      resources: [props.aiTables.grants.tableArn],
+      conditions: { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['#auto-trial-day'] } },
+    }));
     allow(props.aiTables.period, 'dynamodb:GetItem', 'dynamodb:UpdateItem');
     allow(props.aiTables.usage, 'dynamodb:PutItem');
     allow(limitsTable, 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem');

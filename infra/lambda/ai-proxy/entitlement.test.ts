@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
-const { resolvePlan, activeGrant, hkMonth, denial, jarvisAiStatus, autoTrialGrant, autoTrialPut, ensureTrial, AUTO_TRIAL_GRANT_ID } = loadTs('lambda/ai-proxy/entitlement.ts');
+const { resolvePlan, activeGrant, hkMonth, denial, jarvisAiStatus, autoTrialGrant, autoTrialPut, autoTrialSlotUpdate, ensureTrial, AUTO_TRIAL_GRANT_ID, AUTO_TRIAL_COUNTER_USER } = loadTs('lambda/ai-proxy/entitlement.ts');
+const { userHash } = loadTs('lambda/ai-proxy/log.ts');
 
 const now = new Date('2026-11-15T04:00:00Z');
 const grant = (over = {}) => ({ grantId: 'g1', type: 'trial', creditMicros: 20_000_000, validFrom: '2026-11-01T00:00:00Z', validUntil: '2026-12-31T00:00:00Z', createdAt: '2026-11-01T00:00:00Z', ...over });
@@ -45,9 +46,27 @@ test('a trial grant is one credit for its whole life: it never refills at the st
   assert.equal(resolvePlan(undefined, [grant({ grantId: 'g2' })], DEFAULT_CONFIG, now).periodKey, 'gg2');
 });
 
-test('a grant wins over an active subscription', () => {
-  const p = resolvePlan(pro, [grant()], SUBS, now);
-  assert.deepEqual([p.source, p.periodKey, p.meterToStripe, p.hardStop], ['grant', 'gg1', false, true]);
+test('a complimentary grant wins over an active subscription', () => {
+  const p = resolvePlan(pro, [grant({ type: 'complimentary_pro' })], SUBS, now);
+  assert.deepEqual([p.source, p.state, p.periodKey, p.meterToStripe, p.hardStop], ['grant', 'complimentary', 'm2026-11', false, true]);
+});
+
+test('a subscription wins over a trial grant, so a paying user is never held to a trial credit', () => {
+  // Latent while subscriptionAccess is off: with it on, a subscriber who still has an active trial gets the paid plan.
+  const paid = resolvePlan(pro, [], SUBS, now);
+  assert.deepEqual(resolvePlan(pro, [grant()], SUBS, now), paid);
+  assert.deepEqual([paid.source, paid.state, paid.capMicros, paid.meterToStripe], ['subscription', 'pro', 60_000_000, true]);
+  const automatic = autoTrialGrant('u1', DEFAULT_CONFIG, new Date(now.getTime() - 1000));
+  assert.deepEqual(resolvePlan(pro, [automatic], SUBS, now), paid);
+  // A Stripe trial counts as a subscription here too.
+  const trialing = { ...pro, subscriptionStatus: 'trialing' };
+  assert.deepEqual(resolvePlan(trialing, [grant()], SUBS, now), resolvePlan(trialing, [], SUBS, now));
+  assert.equal(resolvePlan(trialing, [grant()], SUBS, now).source, 'subscription');
+  // A subscription that does not entitle changes nothing: the trial grant still applies.
+  for (const meta of [{ ...pro, subscriptionStatus: 'past_due' }, { ...pro, tier: 'team' }]) assert.equal(resolvePlan(meta, [grant()], SUBS, now).state, 'grant_trial');
+  assert.equal(resolvePlan(pro, [grant()], DEFAULT_CONFIG, now).state, 'grant_trial', 'subscriptionAccess off');
+  // An expired or revoked trial never blocks the subscription either.
+  assert.deepEqual(resolvePlan(pro, [grant({ validUntil: '2026-11-02T00:00:00Z' })], SUBS, now), paid);
 });
 
 test('aiCapMicros overrides the cap for Pro and grants; grants stay a hard stop', () => {
@@ -130,19 +149,36 @@ test('the automatic trial is US$1 of billed usage for 30 days, marked as made by
   assert.deepEqual([custom.creditMicros, custom.validUntil], [250_000, '2026-11-22T04:00:00.000Z']);
 });
 
-test('a credit of 0 turns automatic trials off', () =>
-  assert.equal(autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 }, now), null));
+test('a credit of 0, or a daily limit of 0, turns automatic trials off', () => {
+  assert.equal(autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 }, now), null);
+  assert.equal(autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialMaxPerDay: 0 }, now), null);
+});
 
 test('the trial write is conditional on the row not existing, so it can succeed once per user', () => {
   const item = autoTrialGrant('u1', DEFAULT_CONFIG, now);
   assert.deepEqual(autoTrialPut('grants', item), { TableName: 'grants', Item: item, ConditionExpression: 'attribute_not_exists(userId)' });
 });
 
-/** A grants table with DynamoDB's conditional-put behaviour: a second put of the same key is refused. */
-function fakeGrants(rows: any[] = []) {
-  const calls = { reload: 0, create: 0 };
-  const io = {
-    reload: async () => { calls.reload++; await null; return rows.filter(r => r.userId === 'u1').map(r => ({ ...r })); },
+// Every line the trial code logs in this file, parsed.
+const logged: any[] = [];
+console.log = (line: string) => { logged.push(JSON.parse(line)); };
+
+/**
+ * A grants table with DynamoDB's conditional behaviour: a second put of the same key is refused, and a day's
+ * counter row takes a user once and refuses a new user when it is full.
+ */
+function fakeGrants(rows: any[] = [], days: Record<string, Set<string>> = {}) {
+  const calls = { reload: 0, reserve: 0, create: 0 };
+  const ioFor = (userId: string) => ({
+    reload: async () => { calls.reload++; await null; return rows.filter(r => r.userId === userId).map(r => ({ ...r })); },
+    reserve: async (day: string, max: number) => {
+      calls.reserve++;
+      await null;
+      const users = (days[day] ??= new Set());
+      if (!users.has(userId) && users.size >= max) return false;
+      users.add(userId);
+      return true;
+    },
     create: async (item: any) => {
       calls.create++;
       await null;
@@ -150,8 +186,8 @@ function fakeGrants(rows: any[] = []) {
       rows.push({ ...item });
       return true;
     },
-  };
-  return { rows, calls, io };
+  });
+  return { rows, days, calls, io: ioFor('u1'), ioFor };
 }
 const stored = (over = {}) => ({ userId: 'u1', ...grant(over) });
 
@@ -174,6 +210,7 @@ test('two first requests at the same moment create one trial, and both see it', 
   ]);
   assert.equal(t.calls.create, 2, 'both tried');
   assert.equal(t.rows.length, 1, 'one row');
+  assert.deepEqual(t.days, { '2026-11-15': new Set(['u1']) }, 'and one of the day\'s trials, not two');
   assert.deepEqual(a, t.rows);
   assert.deepEqual(b, t.rows);
 });
@@ -201,7 +238,7 @@ test('any earlier grant, even revoked or expired, means no automatic trial ever'
     const t = fakeGrants([earlier]);
     const grants = await ensureTrial('u1', undefined, [earlier], DEFAULT_CONFIG, now, t.io);
     assert.deepEqual(grants, [earlier]);
-    assert.deepEqual(t.calls, { reload: 0, create: 0 }, JSON.stringify(earlier));
+    assert.deepEqual(t.calls, { reload: 0, reserve: 0, create: 0 }, JSON.stringify(earlier));
   }
 });
 
@@ -219,12 +256,14 @@ test('a grant the first read missed is found by the strongly consistent re-read,
   const founder = stored({ type: 'complimentary_pro', grantId: 'g-founder' });
   const t = fakeGrants([founder]);
   assert.deepEqual(await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io), [founder]);
-  assert.deepEqual(t.calls, { reload: 1, create: 0 });
+  assert.deepEqual(t.calls, { reload: 1, reserve: 0, create: 0 });
+  assert.deepEqual(t.days, {}, 'a user who has a grant row never takes one of the day\'s trials');
 });
 
 test('no trial is created while trials are off, the service is paused, the user is suspended or a subscription already entitles them', async () => {
   const cases: [any, any][] = [
     [undefined, { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 }],
+    [undefined, { ...DEFAULT_CONFIG, autoTrialMaxPerDay: 0 }],
     [undefined, { ...DEFAULT_CONFIG, globalPause: true }],
     [{ aiSuspended: true }, DEFAULT_CONFIG],
     // Once subscriptions give access, a subscriber keeps their allowance: a trial grant would outrank it.
@@ -233,7 +272,7 @@ test('no trial is created while trials are off, the service is paused, the user 
   for (const [meta, config] of cases) {
     const t = fakeGrants();
     assert.deepEqual(await ensureTrial('u1', meta, [], config, now, t.io), []);
-    assert.deepEqual(t.calls, { reload: 0, create: 0 });
+    assert.deepEqual(t.calls, { reload: 0, reserve: 0, create: 0 });
   }
 });
 
@@ -280,4 +319,101 @@ test('the whole-life counter belongs to the grant id: a grant re-created under t
   for (const over of [{ createdAt: '2027-01-01T00:00:00.000Z' }, { creditMicros: 9_000_000 }, { createdBy: 'founder-cli' }, { validUntil: '2027-06-01T00:00:00.000Z' }]) {
     assert.equal(resolvePlan(undefined, [{ ...first, ...over }], DEFAULT_CONFIG, at).periodKey, 'gauto-trial', JSON.stringify(over));
   }
+});
+
+// ---- daily limit on automatic trials ----
+
+const LIMIT_2 = { ...DEFAULT_CONFIG, autoTrialMaxPerDay: 2 };
+
+test('the day\'s counter is one conditional update on a reserved row of the grants table, safe to repeat for the same user', () => {
+  assert.deepEqual(autoTrialSlotUpdate('grants', 'u1', '2026-11-15', 5), {
+    TableName: 'grants',
+    Key: { userId: AUTO_TRIAL_COUNTER_USER, grantId: '2026-11-15' },
+    UpdateExpression: 'ADD #u :user',
+    // A user already counted today passes again without being counted twice; a new user needs a free place.
+    ConditionExpression: 'attribute_not_exists(#u) OR contains(#u, :id) OR size(#u) < :max',
+    ExpressionAttributeNames: { '#u': 'userIds' },
+    ExpressionAttributeValues: { ':user': new Set(['u1']), ':id': 'u1', ':max': 5 },
+  });
+  // Never a Cognito user id, so no user's grants query can return the counter row.
+  assert.equal(AUTO_TRIAL_COUNTER_USER, '#auto-trial-day');
+});
+
+test('the shipped limit is 5 automatic trials per Hong Kong day', async () => {
+  const t = fakeGrants();
+  for (const user of ['u1', 'u2', 'u3', 'u4', 'u5']) assert.equal((await ensureTrial(user, undefined, [], DEFAULT_CONFIG, now, t.ioFor(user))).length, 1, user);
+  assert.deepEqual(await ensureTrial('u6', undefined, [], DEFAULT_CONFIG, now, t.ioFor('u6')), []);
+  assert.equal(t.rows.length, 5);
+});
+
+test('once the day\'s limit is reached a new user gets no trial: no row is written and they are not entitled', async () => {
+  const t = fakeGrants();
+  for (const user of ['u1', 'u2']) assert.equal((await ensureTrial(user, undefined, [], LIMIT_2, now, t.ioFor(user))).length, 1, user);
+  logged.length = 0;
+  const refused = await ensureTrial('u3', undefined, [], LIMIT_2, now, t.ioFor('u3'));
+  assert.deepEqual(refused, []);
+  assert.deepEqual(t.rows.map(r => r.userId), ['u1', 'u2'], 'no trial row for the refused user');
+  assert.equal(t.calls.create, 2, 'the trial write was not even tried');
+  assert.equal(denial(resolvePlan(undefined, refused, LIMIT_2, now), 0, false), 'not_entitled');
+  assert.deepEqual(t.days, { '2026-11-15': new Set(['u1', 'u2']) });
+  // Asking again the same day changes nothing.
+  assert.deepEqual(await ensureTrial('u3', undefined, [], LIMIT_2, now, t.ioFor('u3')), []);
+  assert.equal(t.rows.length, 2);
+});
+
+test('the limit is per Hong Kong day: it starts again at 00:00 Hong Kong time', async () => {
+  const t = fakeGrants();
+  const lastSecond = new Date('2026-11-15T15:59:59Z'); // 23:59:59 in Hong Kong
+  const midnight = new Date('2026-11-15T16:00:00Z');   // 00:00:00 the next Hong Kong day
+  const one = { ...DEFAULT_CONFIG, autoTrialMaxPerDay: 1 };
+  assert.equal((await ensureTrial('u1', undefined, [], one, lastSecond, t.ioFor('u1'))).length, 1);
+  assert.deepEqual(await ensureTrial('u2', undefined, [], one, lastSecond, t.ioFor('u2')), []);
+  assert.equal((await ensureTrial('u2', undefined, [], one, midnight, t.ioFor('u2'))).length, 1);
+  assert.deepEqual(t.days, { '2026-11-15': new Set(['u1']), '2026-11-16': new Set(['u2']) });
+});
+
+test('two first requests of one user at the same moment take one of the day\'s trials, so the loser is not counted twice', async () => {
+  const t = fakeGrants();
+  const [a, b] = await Promise.all([
+    ensureTrial('u1', undefined, [], LIMIT_2, now, t.io),
+    ensureTrial('u1', undefined, [], LIMIT_2, new Date(now.getTime() + 5), t.io),
+  ]);
+  assert.equal(t.calls.reserve, 2, 'both asked');
+  assert.deepEqual([a.length, b.length, t.rows.length], [1, 1, 1]);
+  assert.deepEqual(t.days, { '2026-11-15': new Set(['u1']) });
+  // The second place of the day is still free for another user.
+  assert.equal((await ensureTrial('u2', undefined, [], LIMIT_2, now, t.ioFor('u2'))).length, 1);
+  assert.deepEqual(await ensureTrial('u3', undefined, [], LIMIT_2, now, t.ioFor('u3')), []);
+});
+
+test('a user counted today whose trial write failed is let through again without taking a second place', async () => {
+  const t = fakeGrants();
+  const failing = { ...t.io, create: async () => { throw new Error('ddb unavailable'); } };
+  await assert.rejects(ensureTrial('u1', undefined, [], LIMIT_2, now, failing));
+  assert.equal((await ensureTrial('u1', undefined, [], LIMIT_2, now, t.io)).length, 1);
+  assert.deepEqual(t.days, { '2026-11-15': new Set(['u1']) });
+});
+
+test('a failing counter update never creates a trial', async () => {
+  const t = fakeGrants();
+  await assert.rejects(ensureTrial('u1', undefined, [], LIMIT_2, now, { ...t.io, reserve: async () => { throw new Error('ddb unavailable'); } }));
+  assert.deepEqual([t.calls.create, t.rows.length], [0, 0]);
+});
+
+test('creating a trial and refusing one for the daily limit each log one usage-only line: a user hash and a day, nothing else', async () => {
+  const t = fakeGrants();
+  const one = { ...DEFAULT_CONFIG, autoTrialMaxPerDay: 1 };
+  logged.length = 0;
+  await ensureTrial('user-id-1', undefined, [], one, now, t.ioFor('user-id-1'));
+  await ensureTrial('user-id-2', undefined, [], one, now, t.ioFor('user-id-2'));
+  assert.deepEqual(logged, [
+    { event: 'auto_trial_created', userHash: userHash('user-id-1'), hkDay: '2026-11-15' },
+    { event: 'auto_trial_refused', reason: 'daily_limit', userHash: userHash('user-id-2'), hkDay: '2026-11-15' },
+  ]);
+  assert.ok(!JSON.stringify(logged).includes('user-id-'), 'the user id itself is never logged');
+  // The request that loses the write, and a user who already has a grant, log nothing.
+  logged.length = 0;
+  await ensureTrial('user-id-1', undefined, [], one, now, t.ioFor('user-id-1'));
+  await ensureTrial('user-id-1', undefined, [stored({ userId: 'user-id-1' })], one, now, t.ioFor('user-id-1'));
+  assert.deepEqual(logged, []);
 });

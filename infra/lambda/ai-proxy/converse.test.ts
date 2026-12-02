@@ -4,7 +4,7 @@ import { loadTs } from '../../test-support/load-ts.cjs';
 
 const { DEFAULT_CONFIG, CATALOG } = loadTs('lambda/ai-proxy/config.ts');
 const { converse, ERROR_STATUS, RATE_PER_MINUTE, MAX_IN_FLIGHT, DAILY_ALERT_MICROS } = loadTs('lambda/ai-proxy/converse.ts');
-const { userHash, writeLog, writeDailyAlarmMetric, writeGlobalCeilingMetric } = loadTs('lambda/ai-proxy/log.ts');
+const { userHash, writeLog, writeTrialLog, writeDailyAlarmMetric, writeGlobalCeilingMetric } = loadTs('lambda/ai-proxy/log.ts');
 
 const now = new Date('2026-11-15T04:00:00Z');
 // A monthly grant by default; trial grants are counted over their whole life and are covered separately below.
@@ -23,12 +23,13 @@ const named = (name: string, message = 'x') => Object.assign(new Error(message),
 const BILLED = 1090;
 
 function fakeDeps(over: Record<string, any> = {}, limitsOver: Record<string, any> = {}) {
-  const calls: any = { trialReads: 0, trials: [], opened: [], meter: [], released: 0, logs: [], alarms: [], hit: [], acquire: 0, claim: 0, daily: [], globalReads: [], global: [], ceilingAlarms: [] };
+  const calls: any = { trialReads: 0, reserved: [], trials: [], opened: [], meter: [], released: 0, logs: [], alarms: [], hit: [], acquire: 0, claim: 0, daily: [], globalReads: [], global: [], ceilingAlarms: [] };
   const deps: any = {
     now: () => now,
     loadUser: async () => ({ meta: undefined, grants: [grant()] }),
     loadConfig: async () => DEFAULT_CONFIG,
     loadGrants: async () => { calls.trialReads++; return []; },
+    reserveTrial: async (...args: any[]) => { calls.reserved.push(args); return true; },
     createTrial: async (item: any) => { calls.trials.push(item); return true; },
     periodUsed: async () => 1_000_000,
     limits: {
@@ -481,6 +482,9 @@ test('logs never contain content, even from thrown errors', async (t) => {
     ['trial-lost', { ...NEW_USER, createTrial: async () => false, loadGrants: async () => [] }],
     ['trial-error', { ...NEW_USER, createTrial: async () => { throw new Error('SECRET-TRIAL'); } }],
     ['trial-read-error', { ...NEW_USER, loadGrants: async () => { throw new Error('SECRET-GRANTS'); } }],
+    // The daily limit on automatic trials: refused, and failing.
+    ['trial-limit', { ...NEW_USER, reserveTrial: async () => false }],
+    ['trial-limit-error', { ...NEW_USER, reserveTrial: async () => { throw new Error('SECRET-LIMIT'); } }],
   ];
   for (const [label, over] of runs) {
     const { deps, calls } = fakeDeps(over); const { sink } = fakeSink();
@@ -489,6 +493,10 @@ test('logs never contain content, even from thrown errors', async (t) => {
     assert.ok(!JSON.stringify(calls.logs).includes('SECRET'), label);
   }
   assert.ok(!consoleText().includes('SECRET'));
+  // The only lines written straight to the console are the two trial events, each a user hash and a day.
+  const lines = spies.flatMap(s => s.mock.calls.map(c => JSON.parse(c.arguments[0])));
+  const created = { event: 'auto_trial_created', userHash: userHash('u1'), hkDay: '2026-11-15' };
+  assert.deepEqual(lines, [created, { event: 'auto_trial_refused', reason: 'daily_limit', userHash: userHash('u1'), hkDay: '2026-11-15' }]);
 });
 
 test('the log module emits only closed shapes', (t) => {
@@ -508,8 +516,15 @@ test('the log module emits only closed shapes', (t) => {
   assert.equal(emf.UserDailyBilledOver20, 1);
   assert.equal(emf.userHash, 'abc123');
 
+  writeTrialLog({ event: 'auto_trial_created', userHash: 'abc123', hkDay: '2026-11-15' });
+  writeTrialLog({ event: 'auto_trial_refused', reason: 'daily_limit', userHash: 'abc123', hkDay: '2026-11-15' });
+  assert.deepEqual(log.mock.calls.slice(2).map(c => JSON.parse(c.arguments[0])), [
+    { event: 'auto_trial_created', userHash: 'abc123', hkDay: '2026-11-15' },
+    { event: 'auto_trial_refused', reason: 'daily_limit', userHash: 'abc123', hkDay: '2026-11-15' },
+  ]);
+
   writeGlobalCeilingMetric('sandbox');
-  const ceiling = JSON.parse(log.mock.calls[2].arguments[0]);
+  const ceiling = JSON.parse(log.mock.calls[4].arguments[0]);
   assert.deepEqual(ceiling._aws.CloudWatchMetrics, [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name: 'GlobalDailyCeilingReached', Unit: 'Count' }] }]);
   assert.equal(typeof ceiling._aws.Timestamp, 'number');
   // No user data: only the EMF envelope, the env dimension and the metric value.
@@ -524,6 +539,7 @@ test('a signed-in user with no grant gets the automatic trial on their first req
   const { deps, calls } = fakeDeps(NEW_USER); const { out, sink } = fakeSink();
   await converse(deps, caller, body(), sink);
   assert.equal(calls.trialReads, 1, 'one strongly consistent re-read before writing');
+  assert.deepEqual(calls.reserved, [['u1', '2026-11-15', 5]], 'one of the Hong Kong day\'s trials is taken before the write');
   assert.deepEqual(calls.trials, [{ userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-11-15T03:59:00.000Z', validUntil: '2026-12-15T04:00:00.000Z', createdAt: now.toISOString(), createdBy: 'auto-trial' }]);
   assert.equal(out.status, 200);
   assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 } });
@@ -534,7 +550,7 @@ test('a user who already has the trial is served from it without another write',
   const { deps, calls } = fakeDeps({ loadUser: async () => ({ meta: undefined, grants: [TRIAL] }), periodUsed: async () => 999_999 }); const { out, sink } = fakeSink();
   await converse(deps, caller, body(), sink);
   assert.equal(out.status, 200);
-  assert.deepEqual([calls.trialReads, calls.trials.length], [0, 0]);
+  assert.deepEqual([calls.trialReads, calls.reserved.length, calls.trials.length], [0, 0, 0]);
   assert.deepEqual(out.events.at(-1).period, { key: 'gauto-trial', usedMicros: 999_999 + BILLED, capMicros: 1_000_000 });
 });
 
@@ -587,6 +603,35 @@ test('a trial user is still stopped by the global daily ceiling and by the kill 
   assert.equal(killed.calls.meter.length, 0);
 });
 
+test('when the day\'s automatic trials are all given, a new user is answered 402 not_entitled: no trial row, no model call', async () => {
+  const { deps, calls } = fakeDeps({ ...NEW_USER, reserveTrial: async (...args: any[]) => { calls.reserved.push(args); return false; } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled' }]);
+  assert.deepEqual(calls.reserved, [['u1', '2026-11-15', 5]]);
+  assert.deepEqual([calls.trials.length, calls.opened.length, calls.meter.length], [0, 0, 0]);
+  assert.deepEqual(calls.logs.map((l: any) => [l.status, l.code]), [['denied', 'not_entitled']]);
+});
+
+test('the day\'s limit comes from the config row, and a user with a grant never takes one of the day\'s trials', async () => {
+  const two = fakeDeps({ ...NEW_USER, loadConfig: async () => ({ ...DEFAULT_CONFIG, autoTrialMaxPerDay: 2 }) }); const t = fakeSink();
+  await converse(two.deps, caller, body(), t.sink);
+  assert.deepEqual(two.calls.reserved, [['u1', '2026-11-15', 2]]);
+
+  // The strongly consistent re-read finds a grant the first read missed: the counter is left alone.
+  const founder = grant({ grantId: 'g-founder' });
+  const missed = fakeDeps({ ...NEW_USER, loadGrants: async () => [founder] }); const m = fakeSink();
+  await converse(missed.deps, caller, body(), m.sink);
+  assert.equal(m.out.status, 200);
+  assert.deepEqual([missed.calls.reserved.length, missed.calls.trials.length], [0, 0]);
+});
+
+test('a failing counter update refuses the request and writes no trial', async () => {
+  const { deps, calls } = fakeDeps({ ...NEW_USER, reserveTrial: async () => { throw new Error('ddb unavailable'); } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [502, { error: 'upstream_error' }]);
+  assert.deepEqual([calls.trials.length, calls.opened.length], [0, 0]);
+});
+
 test('a failing trial write refuses the request and never reaches Bedrock', async () => {
   const { deps, calls } = fakeDeps({ ...NEW_USER, createTrial: async () => { throw new Error('ddb unavailable'); } }); const { out, sink } = fakeSink();
   await converse(deps, caller, body(), sink);
@@ -598,7 +643,7 @@ test('a bad request never creates a trial', async () => {
   const { deps, calls } = fakeDeps(NEW_USER); const { out, sink } = fakeSink();
   await converse(deps, caller, '{', sink);
   assert.equal(out.status, 400);
-  assert.deepEqual([calls.trialReads, calls.trials.length], [0, 0]);
+  assert.deepEqual([calls.trialReads, calls.reserved.length, calls.trials.length], [0, 0, 0]);
 });
 
 test('a used-up trial stays used up when its row is re-created under the same id, and a second write of that id is refused', async () => {
