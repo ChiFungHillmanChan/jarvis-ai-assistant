@@ -105,7 +105,7 @@ test('the top-up function is wired like /checkout and reads the settings and the
   for (const [name, table] of [['stripe-webhook', 'fixture-ai-credits'], ['stripe-webhook', 'fixture-ai-config'], ['me', 'fixture-ai-credits'], ['ai-history', 'fixture-ai-usage'], ['ai-history', 'fixture-ai-credits']]) {
     assert.ok(Object.values(fn(t, name).Properties.Environment.Variables).includes(table), `${name} is told where ${table} is`);
   }
-  assert.deepEqual(Object.keys(fn(t, 'ai-history').Properties.Environment.Variables).sort(), ['AI_CREDITS_TABLE', 'AI_USAGE_TABLE']);
+  assert.deepEqual(fn(t, 'ai-history').Properties.Environment.Variables, { AI_CREDITS_TABLE: 'fixture-ai-credits', AI_USAGE_TABLE: 'fixture-ai-usage', AI_PERIOD_TABLE: 'fixture-ai-period', AI_CONFIG_TABLE: 'fixture-ai-config' });
   assert.deepEqual(fn(t, 'ai-credit-maintenance').Properties.Environment.Variables, {
     AI_CREDITS_TABLE: 'fixture-ai-credits', AI_USAGE_TABLE: 'fixture-ai-usage', AI_PERIOD_TABLE: 'fixture-ai-period', AI_CONFIG_TABLE: 'fixture-ai-config', ENV: 'sandbox',
   });
@@ -168,7 +168,8 @@ test('each function gets exactly the ledger actions its code calls, on table ARN
   assert.deepEqual(only(granted(t, 'stripe-topup'), 'TblCredits', 'TblConfig', 'TblUsage', 'TblPeriod', 'TblGrants'), { TblCredits: ['dynamodb:Query'], TblConfig: ['dynamodb:GetItem'] });
   // /me and the history routes show the ledger and can never change it.
   assert.deepEqual(only(granted(t, 'me'), 'TblCredits', 'TblUsage'), { TblCredits: ['dynamodb:Query'] });
-  assert.deepEqual(granted(t, 'ai-history'), { TblCredits: ['dynamodb:Query'], TblUsage: ['dynamodb:Query'] });
+  // GET /usage also reads the HK$ rate of each row's period, and the settings for a period that has none.
+  assert.deepEqual(granted(t, 'ai-history'), { TblCredits: ['dynamodb:Query'], TblUsage: ['dynamodb:Query'], TblPeriod: ['dynamodb:GetItem'], TblConfig: ['dynamodb:GetItem'] });
   // The scheduled jobs: the one index read in the ledger, the transactions on it, and the estimate charged for a stale hold.
   assert.deepEqual(granted(t, 'ai-credit-maintenance'), {
     TblCredits: ['dynamodb:DeleteItem', 'dynamodb:PutItem', 'dynamodb:Query'],

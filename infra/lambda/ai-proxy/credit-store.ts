@@ -288,15 +288,18 @@ export function reserveCredit(store: CreditStore, userId: string, request: Reser
   });
 }
 
+/** The writes outside the ledger that record a settlement, given how it was paid and the HK$ value of its credit part. */
+export type FundedWrites = (split: Split, creditCentsE8: number) => TransactItem[];
+
 /**
  * Settles a request's hold with its real cost. `extra` gives the writes that must land with it (the usage row
  * and the period counters). Null when the hold is gone: it was settled, released or swept already.
  */
-export function settleCredit(store: CreditStore, userId: string, requestId: string, billedMicros: number, now: Date, extra: (split: Split) => TransactItem[]): Promise<Split | null> {
+export function settleCredit(store: CreditStore, userId: string, requestId: string, billedMicros: number, now: Date, extra: FundedWrites): Promise<Split | null> {
   return mutate<Split | null>(store, userId, state => {
     const planned = planSettle(state, requestId, billedMicros, now);
     if (!planned) return { mutation: null, result: null };
-    return { mutation: planned.mutation, result: planned.split, extra: extra(planned.split) };
+    return { mutation: planned.mutation, result: planned.split, extra: extra(planned.split, planned.creditCentsE8) };
   });
 }
 
@@ -315,7 +318,7 @@ export function releaseCredit(store: CreditStore, userId: string, requestId: str
  */
 export async function sweepReservation(
   store: CreditStore, userId: string, requestId: string, now: Date,
-  estimate: (reservation: Reservation) => { billedMicros: number; absorbedMaxMicros: number; extra: (split: Split) => TransactItem[] },
+  estimate: (reservation: Reservation) => { billedMicros: number; absorbedMaxMicros: number; extra: FundedWrites },
 ): Promise<Split | 'released' | null> {
   try {
     return await mutate<Split | null>(store, userId, state => {
@@ -324,7 +327,7 @@ export async function sweepReservation(
       const { billedMicros, absorbedMaxMicros, extra } = estimate(reservation);
       const planned = planSweep(state, requestId, billedMicros, absorbedMaxMicros, now);
       if (!planned) return { mutation: null, result: null };
-      return { mutation: planned.mutation, result: planned.split, extra: extra(planned.split) };
+      return { mutation: planned.mutation, result: planned.split, extra: extra(planned.split, planned.creditCentsE8) };
     });
   } catch (error) {
     if (!(error instanceof CreditWriteRejectedError) || !error.extraOnly) throw error;

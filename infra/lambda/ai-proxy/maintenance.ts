@@ -70,7 +70,7 @@ export async function sweepStale(store: CreditStore, tables: Tables, config: AiC
         const resolved = await sweepReservation(store, userId, id, now, reservation => {
           const record = staleCharge(userId, reservation, config);
           const absorbedMaxMicros = staleAbsorbedMax(reservation, config, record.billedMicros);
-          return { billedMicros: record.billedMicros, absorbedMaxMicros, extra: charged => fundedWrites(tables, record, charged, config.hkdPerUsdE4, { absorbedMaxMicros }) };
+          return { billedMicros: record.billedMicros, absorbedMaxMicros, extra: (charged, creditCentsE8) => fundedWrites(tables, record, charged, creditCentsE8, config.hkdPerUsdE4, { absorbedMaxMicros }) };
         });
         if (resolved) swept++;
       } catch {

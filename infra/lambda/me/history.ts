@@ -1,9 +1,10 @@
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import { effectiveConfig } from '../ai-proxy/config';
 import { creditDb } from '../ai-proxy/credit-db';
 import { readHistory } from '../ai-proxy/credit-store';
-import { historyView, usageView } from '../ai-proxy/credit-view';
+import { historyView, periodRateE4, usageView } from '../ai-proxy/credit-view';
 
 /**
  * GET /usage and GET /billing/history: the signed-in user's own request log and credit ledger, newest first.
@@ -53,7 +54,24 @@ async function usage(userId: string, query: Record<string, string | undefined>):
     Limit: limit,
     ...(after ? { ExclusiveStartKey: { userId, sk: after } } : {}),
   }));
-  return json(200, { items: (page.Items ?? []).map(usageView), next_cursor: encode(page.LastEvaluatedKey?.sk as string | undefined) });
+  const rows = page.Items ?? [];
+  const rates = await periodRates(userId, [...new Set(rows.map(row => String(row.periodKey)))]);
+  return json(200, { items: rows.map(row => usageView(row, rates.get(String(row.periodKey))!)), next_cursor: encode(page.LastEvaluatedKey?.sk as string | undefined) });
+}
+
+/**
+ * The HK$ rate of each period named: the one fixed on the period's row when it was first used. A period whose
+ * row has none (it was last used before rates were recorded) takes the rate in the settings, as GET /me does.
+ */
+async function periodRates(userId: string, periodKeys: string[]): Promise<Map<string, number>> {
+  const fixed = await Promise.all(periodKeys.map(async periodKey =>
+    periodRateE4((await ddb.send(new GetCommand({ TableName: process.env.AI_PERIOD_TABLE!, Key: { userId, periodKey } }))).Item)));
+  let current: number | null = null;
+  if (fixed.includes(null)) {
+    const row = await ddb.send(new GetCommand({ TableName: process.env.AI_CONFIG_TABLE!, Key: { config: 'current' } }));
+    current = effectiveConfig(row.Item).config.hkdPerUsdE4;
+  }
+  return new Map(periodKeys.map((periodKey, i) => [periodKey, fixed[i] ?? current!]));
 }
 
 async function billingHistory(userId: string, query: Record<string, string | undefined>): Promise<APIGatewayProxyResultV2> {

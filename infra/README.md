@@ -355,7 +355,7 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 | `paused` | boolean | 設定列的全域暫停。不反映全域每日上限 |
 | `accessRequestedAt` | ISO 時間或 `null` | 用戶上次以 `POST /me/ai-access-request` 申請使用權的時間 |
 
-以上十一個欄位的名稱及意義與以往相同。增值額度在同一物件內另加六個欄位（`balance`、`allowance`、`lots`、`debt_usd_micros`、`usage_by_feature`、`notices`），見下文「增值額度」。下面兩個例子只列出原有的欄位。
+以上十一個欄位的名稱及意義與以往相同。增值額度在同一物件內另加七個欄位（`balance`、`allowance`、`lots`、`debt_usd_micros`、`debt_hkd`、`usage_by_feature`、`notices`），見下文「增值額度」。下面兩個例子只列出原有的欄位。
 
 自動試用的例子（剛建立）：
 
@@ -420,11 +420,29 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 | 欄位 | 類型 | 說明 |
 | --- | --- | --- |
 | `balance` | `{usd_micros, hkd}` | 未到期的增值餘額合計（不包括月度額度）。`hkd` 按每筆額度各自的匯率換算後相加。進行中請求所預留的部分仍計算在內 |
-| `allowance` | `{included_usd_micros, used_usd_micros, resets_at, hkd_rate}` | 月度額度（或試用）：額度、已用、期末時間（沒有授權時是 `null`），以及顯示用的匯率（例如 `"7.8000"`）。匯率在該期第一次使用時固定；該期未有用量時是現行匯率 |
+| `allowance` | `{included_usd_micros, used_usd_micros, resets_at, hkd_rate, included_hkd, used_hkd, remaining_hkd}` | 月度額度（或試用）：額度、已用、期末時間（沒有授權時是 `null`），以及顯示用的匯率（例如 `"7.8000"`）。匯率在該期第一次使用時固定；該期未有用量時是現行匯率。三個港元欄位按這個匯率計算：`included_hkd` 及 `used_hkd` 各自由微美元換算並四捨五入至仙；`remaining_hkd` 是 `included_hkd` 減 `used_hkd`（不會少於 `"0.00"`），所以三個數字必定相符 |
 | `lots` | 陣列 | 每筆增值額度：`id`、`hkd_paid`、`remaining_usd_micros`、`remaining_hkd`、`purchased_at`、`expires_at`、`status`（`"active"`、`"depleted"`、`"expired"`、`"refunded"`）。可使用的排在最前（按使用次序），其餘按購買時間由新至舊；最多 50 筆 |
 | `debt_usd_micros` | 整數 | 欠款；沒有時是 0 |
-| `usage_by_feature` | 物件 | 本期每項功能（`chat`、`mail_analysis`、`mail_sort`、`voice`）的 `requests` 及 `billed_usd_micros`，月度額度與增值額度支付的合計。沒有授權時，「本期」是香港曆月 |
+| `debt_hkd` | 字串 | 欠款的港元金額；沒有時是 `"0.00"`。計算方法見下文「港元金額的計算」 |
+| `usage_by_feature` | 物件 | 本期每項功能（`chat`、`mail_analysis`、`mail_sort`、`voice`）的 `requests`、`billed_usd_micros` 及 `billed_hkd`，月度額度與增值額度支付的合計。沒有授權時，「本期」是香港曆月 |
 | `notices` | 陣列 | 最近 10 則通知，由新至舊：`kind`（`"refund"`、`"refund_failed"`、`"debt"`、`"expiry"`、`"dispute_opened"`、`"dispute_won"`、`"dispute_lost"`）、`at`、`lot_id`、`hkd`（退款、到期或爭議的金額；`"debt"` 則是欠款金額）、`taken_hkd`（退款時，該次購買已使用而要從其他餘額扣回的金額）、`debt_usd_micros`、`debt_hkd`（未能扣回而記為欠款的金額） |
+
+#### 港元金額的計算
+
+桌面程式只顯示伺服器提供的港元金額，不自行換算。所有港元金額都以整數運算得出，不使用浮點數；每個金額只在最後進位一次。
+
+| 金額 | 採用的匯率 | 進位 |
+| --- | --- | --- |
+| `lots[].remaining_hkd`、`balance.hkd` | 每筆額度入帳時固定的匯率；`balance.hkd` 是各筆額度的金額相加 | 每筆額度四捨五入至仙 |
+| `allowance.included_hkd`、`allowance.used_hkd` | 該期固定的匯率（`allowance.hkd_rate`） | 四捨五入至仙 |
+| `allowance.remaining_hkd` | 不另行換算：`included_hkd` 減 `used_hkd`，不少於 0 | 不適用 |
+| `usage_by_feature.<功能>.billed_hkd`、`GET /usage` 每筆紀錄的 `billed_hkd` | 一次收費按付款來源分開計值：由月度額度支付（及由 JARVIS 承擔）的部分按該期固定的匯率；由每筆增值額度支付的部分按該筆額度自己的匯率；記為欠款的部分按欠款所屬額度的匯率 | 各部分先以整數準確相加，最後才四捨五入至仙一次 |
+| `debt_hkd` | 現行設定的匯率（`hkdPerUsdE4`） | 無條件進位至仙 |
+| `notices[]` 及 `GET /billing/history` 的金額 | 相關額度入帳時固定的匯率（寫入時已計算並儲存，其後不變） | 四捨五入至仙 |
+
+- **`debt_hkd` 的來由**：欠款以微美元記帳，不屬於任何一筆額度，所以沒有自己的匯率。欠款由下一次增值償還，而新增值的額度按當時設定的匯率換算，因此 `debt_hkd` 採用現行設定的匯率，並無條件進位：它是「按現行匯率，最少要增值多少港元才足以還清欠款」。只要有欠款，這個數字不會是 `"0.00"`。設定的匯率更改後，這個數字會隨之改變；`debt_usd_micros` 不變。通知內的 `debt_hkd` 是記下欠款當時按該筆額度匯率計算的金額，兩者可以相差一仙；帳戶的欠款總額一律以頂層的 `debt_hkd` 為準。
+- **一次收費由多個來源支付時**（例如月度額度加兩筆不同匯率的增值額度），`billed_hkd` 是各部分的準確金額相加後才進位，不是各部分分別進位後相加，所以不會因為拆分而多出或少了一仙。
+- **不要把多筆 `billed_hkd` 相加**：每筆請求的金額一般少於一仙，各自進位後相加會與 `usage_by_feature` 的合計不同。要顯示合計，請使用 `usage_by_feature.<功能>.billed_hkd`。同理，`usage_by_feature` 四項功能的 `billed_hkd` 相加，與 `allowance.used_hkd` 亦可能相差數仙。
 
 退款通知的三個金額對應這句話：「已退款 HK$`hkd`；該次購買已使用的額度中，HK$`taken_hkd` 已從你的餘額扣回」，有欠款時再加「尚欠 HK$`debt_hkd`」。通知文字由用戶端按語言顯示，伺服器只提供金額。
 
@@ -472,14 +490,14 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 {
   "items": [{
     "request_id": "…", "time": "2026-12-02T04:00:00.000Z", "feature": "chat", "model": "qwen.qwen3-32b-v1:0",
-    "input_tokens": 1000, "output_tokens": 500, "billed_usd_micros": 1090, "status": "ok",
+    "input_tokens": 1000, "output_tokens": 500, "billed_usd_micros": 1090, "billed_hkd": "0.01", "status": "ok",
     "funding_source": "mixed", "allowance_usd_micros": 300, "topup_usd_micros": 790, "debt_usd_micros": 0, "estimated": false
   }],
   "next_cursor": null
 }
 ```
 
-`funding_source` 是 `"allowance"`、`"topup"`、`"mixed"` 或 `"none"`（沒有任何額度支付的收費，極少出現）。`debt_usd_micros` 一般是 0；大於 0 時，該請求預留的額度在它完成前已被退款收回，這部分收費記為用戶的欠款（見上文 `"debt"` 通知），並當作由增值額度支付來決定 `funding_source`。`allowance_usd_micros`、`topup_usd_micros`、`debt_usd_micros` 加上 JARVIS 自行承擔的部分，等於 `billed_usd_micros`。`status` 是 `"ok"` 或 `"error"`。`estimated` 是 `true` 時，該請求未能正常結算，收費是估算。紀錄只有時間、功能、模型、token 數目及金額，沒有任何提示、訊息或回覆內容；用量紀錄保留約 400 日。`next_cursor` 是 `null` 即沒有下一頁。錯誤：400 `invalid_limit`、400 `invalid_cursor`、401 `missing_identity`、500 `history_unavailable`。
+`billed_hkd` 是 `billed_usd_micros` 的港元金額（兩位小數的字串），計算方法見上文「港元金額的計算」；所屬期間沒有記錄匯率的舊紀錄，按現行設定的匯率計算。`funding_source` 是 `"allowance"`、`"topup"`、`"mixed"` 或 `"none"`（沒有任何額度支付的收費，極少出現）。`debt_usd_micros` 一般是 0；大於 0 時，該請求預留的額度在它完成前已被退款收回，這部分收費記為用戶的欠款（見上文 `"debt"` 通知），並當作由增值額度支付來決定 `funding_source`。`allowance_usd_micros`、`topup_usd_micros`、`debt_usd_micros` 加上 JARVIS 自行承擔的部分，等於 `billed_usd_micros`。`status` 是 `"ok"` 或 `"error"`。`estimated` 是 `true` 時，該請求未能正常結算，收費是估算。紀錄只有時間、功能、模型、token 數目及金額，沒有任何提示、訊息或回覆內容；用量紀錄保留約 400 日。`next_cursor` 是 `null` 即沒有下一頁。錯誤：400 `invalid_limit`、400 `invalid_cursor`、401 `missing_identity`、500 `history_unavailable`。
 
 ### `GET /billing/history`
 

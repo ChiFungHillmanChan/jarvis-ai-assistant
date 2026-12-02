@@ -1,6 +1,6 @@
 import { WORKLOADS } from './config';
 import type { AiConfig, Workload } from './config';
-import { balanceMicros, formatHkd, formatRate, isExpired, lotStatus, microsToHkdCents, spendOrder } from './credits';
+import { balanceMicros, centsE8, centsFromE8, formatHkd, formatRate, isExpired, lotStatus, microsToHkdCents, microsToHkdCentsUp, spendOrder } from './credits';
 import type { CreditState, HistoryEntry, HistoryKind, Lot, LotStatus, Notice, NoticeKind } from './credits';
 import { hkMonth } from './entitlement';
 import type { JarvisAiStatus, Plan } from './entitlement';
@@ -36,10 +36,16 @@ export interface NoticeView {
 
 export interface CreditFields {
   balance: { usd_micros: number; hkd: string };
-  allowance: { included_usd_micros: number; used_usd_micros: number; resets_at: string | null; hkd_rate: string };
+  allowance: {
+    included_usd_micros: number; used_usd_micros: number; resets_at: string | null; hkd_rate: string;
+    /** At `hkd_rate`. `remaining_hkd` is `included_hkd` less `used_hkd`, never below zero, so the three agree to the cent. */
+    included_hkd: string; used_hkd: string; remaining_hkd: string;
+  };
   lots: LotView[];
   debt_usd_micros: number;
-  usage_by_feature: Record<Workload, { requests: number; billed_usd_micros: number }>;
+  /** The debt at the rate in the settings now, rounded up to the cent: the least a top-up must be to clear it. */
+  debt_hkd: string;
+  usage_by_feature: Record<Workload, { requests: number; billed_usd_micros: number; billed_hkd: string }>;
   notices: NoticeView[];
 }
 
@@ -57,6 +63,23 @@ export const MAX_NOTICES_SHOWN = 10;
 export const usagePeriodKey = (plan: Plan, now: Date): string => plan.periodKey ?? hkMonth(now).key;
 
 const count = (value: unknown): number => (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : 0);
+
+/** The HK$ rate a period was fixed at when it was first used, or null when its row has none. */
+export const periodRateE4 = (period: Record<string, unknown> | undefined): number | null =>
+  (Number.isSafeInteger(period?.hkdRateE4) && (period!.hkdRateE4 as number) > 0 ? (period!.hkdRateE4 as number) : null);
+
+/**
+ * HK cents for a cost paid from several sources. `creditMicros` of it was paid by top-up credit or is owed, and
+ * is worth `creditCentsE8` (each lot's part at that lot's rate, worked out when it was charged); the rest was
+ * counted on the allowance or absorbed by JARVIS and is valued at the period's rate. The parts are added exactly
+ * and rounded once, to the nearest cent. A row from before `creditCentsE8` was recorded has none, and its credit
+ * part is valued at the period's rate too.
+ */
+export function billedHkdCents(billedMicros: number, creditMicros: number, creditCentsE8: unknown, rateE4: number): number {
+  const known = Number.isSafeInteger(creditCentsE8) && (creditCentsE8 as number) >= 0;
+  const credit = known ? Math.min(creditMicros, billedMicros) : 0;
+  return centsFromE8((known ? (creditCentsE8 as number) : 0) + centsE8(billedMicros - credit, rateE4));
+}
 
 function lotView(lot: Lot, now: Date): LotView {
   // Expired credit shows as nothing from the moment it expires, whether or not the daily job has run.
@@ -94,16 +117,29 @@ export function jarvisAiWithCredit(
       Object.assign(status, { entitled: true, source: 'topup', state: 'topup', periodKey: month.key, periodEndsAt: month.endsAt });
     }
   }
-  const rateE4 = Number.isSafeInteger(period?.hkdRateE4) && (period!.hkdRateE4 as number) > 0 ? (period!.hkdRateE4 as number) : config.hkdPerUsdE4;
+  const rateE4 = periodRateE4(period) ?? config.hkdPerUsdE4;
+  const includedCents = microsToHkdCents(plan.includedMicros, rateE4);
+  const usedCents = microsToHkdCents(base.usedMicros, rateE4);
   return {
     ...base,
     ...status,
     balance: { usd_micros: balance, hkd: formatHkd(active.reduce((sum, lot) => sum + microsToHkdCents(lot.remainingMicros, lot.rateE4), 0)) },
     // Shown at the rate in effect when the period was first used; before that, at the current rate.
-    allowance: { included_usd_micros: plan.includedMicros, used_usd_micros: base.usedMicros, resets_at: plan.periodEndsAt, hkd_rate: formatRate(rateE4) },
+    allowance: {
+      included_usd_micros: plan.includedMicros, used_usd_micros: base.usedMicros, resets_at: plan.periodEndsAt, hkd_rate: formatRate(rateE4),
+      included_hkd: formatHkd(includedCents), used_hkd: formatHkd(usedCents), remaining_hkd: formatHkd(Math.max(0, includedCents - usedCents)),
+    },
     lots: [...active, ...others].slice(0, MAX_LOTS_SHOWN).map(lot => lotView(lot, now)),
     debt_usd_micros: state.debtMicros,
-    usage_by_feature: Object.fromEntries(WORKLOADS.map(workload => [workload, { requests: count(period?.[`requests_${workload}`]), billed_usd_micros: count(period?.[`billed_${workload}`]) }])) as CreditFields['usage_by_feature'],
+    // A debt has no lot and so no rate of its own. It is paid by the next top-up, which is converted at the rate in the settings.
+    debt_hkd: formatHkd(microsToHkdCentsUp(state.debtMicros, config.hkdPerUsdE4)),
+    usage_by_feature: Object.fromEntries(WORKLOADS.map(workload => {
+      const billed = count(period?.[`billed_${workload}`]);
+      return [workload, {
+        requests: count(period?.[`requests_${workload}`]), billed_usd_micros: billed,
+        billed_hkd: formatHkd(billedHkdCents(billed, count(period?.[`credit_${workload}`]), period?.[`creditCentsE8_${workload}`], rateE4)),
+      }];
+    })) as CreditFields['usage_by_feature'],
     notices: notices.slice(0, MAX_NOTICES_SHOWN).map(noticeView),
   };
 }
@@ -118,6 +154,8 @@ export interface UsageView {
   input_tokens: number;
   output_tokens: number;
   billed_usd_micros: number;
+  /** `billed_usd_micros` in HK$: see billedHkdCents. */
+  billed_hkd: string;
   status: 'ok' | 'error';
   funding_source: FundingSource;
   allowance_usd_micros: number;
@@ -128,8 +166,11 @@ export interface UsageView {
   estimated: boolean;
 }
 
-/** One row of GET /usage. A row written before top-ups existed was paid by the allowance in full. */
-export function usageView(row: Record<string, unknown>): UsageView {
+/**
+ * One row of GET /usage. A row written before top-ups existed was paid by the allowance in full. `rateE4` is the
+ * HK$ rate of the row's period (the rate in the settings when that period has none recorded).
+ */
+export function usageView(row: Record<string, unknown>, rateE4: number): UsageView {
   const billed = count(row.billedMicros);
   const topup = count(row.topupMicros);
   const allowance = row.allowanceMicros === undefined ? billed : count(row.allowanceMicros);
@@ -139,6 +180,7 @@ export function usageView(row: Record<string, unknown>): UsageView {
   return {
     request_id: String(row.requestId), time: String(row.ts), feature: String(row.workload), model: String(row.modelId),
     input_tokens: count(row.inputTokens), output_tokens: count(row.outputTokens), billed_usd_micros: billed,
+    billed_hkd: formatHkd(billedHkdCents(billed, credit, row.creditCentsE8, rateE4)),
     status: row.status === 'error' ? 'error' : 'ok',
     funding_source: credit > 0 && allowance > 0 ? 'mixed' : credit > 0 ? 'topup' : allowance > 0 ? 'allowance' : 'none',
     allowance_usd_micros: allowance, topup_usd_micros: topup, debt_usd_micros: debt, estimated: row.estimated === true,

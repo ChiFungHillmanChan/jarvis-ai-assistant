@@ -36,6 +36,29 @@ export function microsToHkdCents(micros: number, rateE4: number): number {
   return Number((whole(micros, 'micros') * rate(rateE4) + E8 / 2n) / E8);
 }
 
+/**
+ * HK cents times 100,000,000 for an amount of US$ micros at a rate. Exact, so parts of one cost that are valued
+ * at different rates (the allowance at its period's rate, each lot at its own) are added first and rounded once.
+ */
+export function centsE8(micros: number, rateE4: number): number {
+  const product = whole(micros, 'micros') * rate(rateE4);
+  if (product > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('amount too large');
+  return Number(product);
+}
+
+/** The nearest HK cent of a sum of `centsE8` amounts. microsToHkdCents(m, r) is centsFromE8(centsE8(m, r)). */
+export function centsFromE8(sumE8: number): number {
+  return Number((whole(sumE8, 'sumE8') + E8 / 2n) / E8);
+}
+
+/**
+ * HK cents for an amount of US$ micros, rounded up: the smallest number of cents that buys at least that many
+ * micros at the rate. Used for what a user owes, so a debt is never shown as less than it is, or as nothing.
+ */
+export function microsToHkdCentsUp(micros: number, rateE4: number): number {
+  return Number((whole(micros, 'micros') * rate(rateE4) + E8 - 1n) / E8);
+}
+
 /** "63.20" for 6320 cents. */
 export function formatHkd(cents: number): string {
   whole(cents, 'cents');
@@ -493,6 +516,13 @@ export interface Split {
 }
 
 /**
+ * A settlement: the writes, how the cost was paid, and `creditCentsE8`, the HK$ value of the part paid by top-up
+ * credit or owed (see centsE8): each lot's part at that lot's rate, a debt at the rate of the lot it is recorded
+ * against. The reader adds the rest of the cost at the period's rate and rounds once.
+ */
+export interface Settled { mutation: Mutation; split: Split; creditCentsE8: number }
+
+/**
  * Settles a request: the allowance first (up to what was fixed at admission), then the held lots in order, and
  * the rest of each hold is released. The lots together are never debited beyond the reservation, and a lot is
  * never debited into credit another request holds.
@@ -503,7 +533,7 @@ export interface Split {
  *
  * Returns null when the reservation no longer exists (already settled, released or swept).
  */
-export function planSettle(state: CreditState, requestId: string, billedMicros: number, now: Date): { mutation: Mutation; split: Split } | null {
+export function planSettle(state: CreditState, requestId: string, billedMicros: number, now: Date): Settled | null {
   const reservation = state.reservations.find(r => r.requestId === requestId);
   if (!reservation) return null;
   whole(billedMicros, 'billedMicros');
@@ -553,10 +583,11 @@ export function planSettle(state: CreditState, requestId: string, billedMicros: 
   }
   const lots: Hold[] = [...paid].map(([lotId, micros]) => ({ lotId, micros }));
   const topupMicros = lots.reduce((sum, hold) => sum + hold.micros, 0);
+  const creditCentsE8 = lots.reduce((sum, hold) => sum + centsE8(hold.micros, draft.peek(hold.lotId)!.rateE4), 0) + (debtMicros > 0 ? centsE8(debtMicros, shortLot!.rateE4) : 0);
   const over = beyondHold(beyond, reservation.allowanceMicros);
   if (over.absorbedMicros > 0) draft.flags.push({ kind: 'unfunded_spend', ref: requestId, at, details: { requestId, billedMicros, heldMicros: reservation.totalMicros, unfundedMicros: over.absorbedMicros } });
   draft.payDebt(now, requestId);
-  return { mutation: draft.finish(), split: { allowanceMicros: fromAllowance + over.allowanceMicros, topupMicros, unfundedMicros: over.absorbedMicros, debtMicros, lots } };
+  return { mutation: draft.finish(), split: { allowanceMicros: fromAllowance + over.allowanceMicros, topupMicros, unfundedMicros: over.absorbedMicros, debtMicros, lots }, creditCentsE8 };
 }
 
 /** Releases a request's hold without charging anything (the model was never reached, or it produced nothing). */
@@ -579,7 +610,7 @@ export const isStale = (reservation: Reservation, now: Date): boolean => now.get
  * request's maximum bill less the estimate); the real figure is unknown, because the reply was never seen.
  * Null when the reservation is gone or not yet stale.
  */
-export function planSweep(state: CreditState, requestId: string, estimatedMicros: number, absorbedMaxMicros: number, now: Date): { mutation: Mutation; split: Split; reservation: Reservation } | null {
+export function planSweep(state: CreditState, requestId: string, estimatedMicros: number, absorbedMaxMicros: number, now: Date): (Settled & { reservation: Reservation }) | null {
   const reservation = state.reservations.find(r => r.requestId === requestId);
   if (!reservation || !isStale(reservation, now)) return null;
   whole(absorbedMaxMicros, 'absorbedMaxMicros');

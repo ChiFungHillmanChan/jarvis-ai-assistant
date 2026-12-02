@@ -137,13 +137,18 @@ export function usageItem(record: UsageRecord): Record<string, unknown> {
  * `unfundedMicros` is what JARVIS absorbed for certain: billed cost beyond what was held, which nobody is charged.
  * `debtMicros` is held cost that no lot could pay because a refund took the credit meanwhile: the user owes it.
  * The four parts always add up to `billedMicros`.
+ *
+ * `creditCentsE8` is the HK$ value of the top-up and debt parts, each at its own lot's rate (see centsE8). It is
+ * kept on the row, and added up per feature on the period beside the micros it stands for, so that the HK$ shown
+ * for a request or a feature is exact: the rest of the cost is valued at the period's rate when it is read.
  */
-export function fundedWrites(tables: { usage: string; period: string }, record: UsageRecord, split: Split, hkdPerUsdE4: number, estimate: { absorbedMaxMicros: number } | null): TransactItem[] {
+export function fundedWrites(tables: { usage: string; period: string }, record: UsageRecord, split: Split, creditCentsE8: number, hkdPerUsdE4: number, estimate: { absorbedMaxMicros: number } | null): TransactItem[] {
+  const creditMicros = split.topupMicros + split.debtMicros;
   return [
     {
       Put: {
         TableName: tables.usage,
-        Item: { ...usageItem(record), allowanceMicros: split.allowanceMicros, topupMicros: split.topupMicros, unfundedMicros: split.unfundedMicros, debtMicros: split.debtMicros, estimated: estimate !== null, ...(estimate ? { absorbedMaxMicros: estimate.absorbedMaxMicros } : {}) },
+        Item: { ...usageItem(record), allowanceMicros: split.allowanceMicros, topupMicros: split.topupMicros, unfundedMicros: split.unfundedMicros, debtMicros: split.debtMicros, creditCentsE8, estimated: estimate !== null, ...(estimate ? { absorbedMaxMicros: estimate.absorbedMaxMicros } : {}) },
         ConditionExpression: 'attribute_not_exists(sk)',
       },
     },
@@ -151,9 +156,10 @@ export function fundedWrites(tables: { usage: string; period: string }, record: 
       Update: {
         TableName: tables.period,
         Key: { userId: record.userId, periodKey: record.periodKey },
-        UpdateExpression: 'ADD billedMicros :a, topupMicros :t, unfundedMicros :u, debtMicros :d, costMicros :c, requests :one, #wb :b, #wr :one SET updatedAt = :ts, hkdRateE4 = if_not_exists(hkdRateE4, :rate)',
-        ExpressionAttributeNames: { '#wb': `billed_${record.workload}`, '#wr': `requests_${record.workload}` },
+        UpdateExpression: 'ADD billedMicros :a, topupMicros :t, unfundedMicros :u, debtMicros :d, costMicros :c, requests :one, #wb :b, #wr :one, #wk :k, #we :e SET updatedAt = :ts, hkdRateE4 = if_not_exists(hkdRateE4, :rate)',
+        ExpressionAttributeNames: { '#wb': `billed_${record.workload}`, '#wr': `requests_${record.workload}`, '#wk': `credit_${record.workload}`, '#we': `creditCentsE8_${record.workload}` },
         ExpressionAttributeValues: {
+          ':k': creditMicros, ':e': creditCentsE8,
           ':a': split.allowanceMicros, ':t': split.topupMicros, ':u': split.unfundedMicros, ':d': split.debtMicros, ':b': record.billedMicros,
           ':c': record.costMicros, ':one': 1, ':ts': record.ts, ':rate': hkdPerUsdE4,
         },
@@ -324,7 +330,7 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
       load: userId => loadState(credits, userId),
       reserve: (userId, request, now) => reserveCredit(credits, userId, request, now),
       settle: (record, hkdPerUsdE4, now) => settleCredit(credits, record.userId, record.requestId, record.billedMicros, now,
-        split => fundedWrites(usageTables, record, split, hkdPerUsdE4, null)),
+        (split, creditCentsE8) => fundedWrites(usageTables, record, split, creditCentsE8, hkdPerUsdE4, null)),
       release: (userId, requestId, now) => releaseCredit(credits, userId, requestId, now),
     },
     log: writeLog,

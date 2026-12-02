@@ -917,7 +917,7 @@ function creditFixture(lots: [string, number, string][] = [], account: Record<st
     load: (userId: string) => creditStore.loadState(store, userId),
     reserve: (userId: string, request: any, at: Date) => creditStore.reserveCredit(store, userId, request, at),
     settle: (record: any, rate: number, at: Date) => creditStore.settleCredit(store, record.userId, record.requestId, record.billedMicros, at,
-      (split: any) => fundedWrites({ usage: 'usage', period: 'period' }, record, split, rate, null)),
+      (split: any, creditCentsE8: number) => fundedWrites({ usage: 'usage', period: 'period' }, record, split, creditCentsE8, rate, null)),
     release: (userId: string, requestId: string, at: Date) => creditStore.releaseCredit(store, userId, requestId, at),
   };
   const lot = (lotId: string) => db.item('credits', { pk: 'user#u1', sk: `a#lot#${lotId}` });
@@ -951,7 +951,7 @@ test('a user with only top-up credit is served: the most the request can cost is
   // The period counts the request under top-up; the allowance figure does not move.
   assert.deepEqual(fixture.db.item('period', { userId: 'u1', periodKey: 'm2026-11' }), {
     userId: 'u1', periodKey: 'm2026-11', billedMicros: 0, topupMicros: BILLED, unfundedMicros: 0, debtMicros: 0, costMicros: 545, requests: 1, billed_chat: BILLED, requests_chat: 1,
-    updatedAt: now.toISOString(), hkdRateE4: 78_000,
+    credit_chat: BILLED, creditCentsE8_chat: BILLED * 78_000, updatedAt: now.toISOString(), hkdRateE4: 78_000,
   });
   assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'm2026-11', usedMicros: 0, capMicros: 0 } });
   assert.deepEqual([calls.daily, calls.global], [[BILLED], [BILLED]], 'the daily ceilings count top-up spend too');

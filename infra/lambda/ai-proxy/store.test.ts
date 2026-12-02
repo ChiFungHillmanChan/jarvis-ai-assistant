@@ -242,12 +242,13 @@ test('the proxy as wired charges a request its real cost: the lot falls by what 
   assert.deepEqual(row, {
     userId: 'u1', sk: `${AT.toISOString()}#r1`, requestId: 'r1', ts: AT.toISOString(), periodKey: 'm2026-11', workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', region: 'ap-northeast-1',
     inputTokens: 1000, outputTokens: 500, costMicros: 545, billedMicros: 1_090, status: 'ok', latencyMs: 12, appVersion: '0.6.0',
-    allowanceMicros: 0, topupMicros: 1_090, unfundedMicros: 0, debtMicros: 0, estimated: false,
+    // The credit part's HK$ value at the lot's own 7.80, kept exact (cents times 100,000,000).
+    allowanceMicros: 0, topupMicros: 1_090, unfundedMicros: 0, debtMicros: 0, creditCentsE8: 1_090 * 78_000, estimated: false,
   });
   assert.ok(Number.isSafeInteger(expiresAt));
   assert.deepEqual(db.item('period', { userId: 'u1', periodKey: 'm2026-11' }), {
     userId: 'u1', periodKey: 'm2026-11', billedMicros: 0, topupMicros: 1_090, unfundedMicros: 0, debtMicros: 0, costMicros: 545, requests: 1, billed_chat: 1_090, requests_chat: 1,
-    updatedAt: AT.toISOString(), hkdRateE4: 78_000,
+    credit_chat: 1_090, creditCentsE8_chat: 1_090 * 78_000, updatedAt: AT.toISOString(), hkdRateE4: 78_000,
   });
   // The same settlement again finds no hold and writes nothing.
   assert.equal(await deps.credits.settle(record('r1', 1_090), 78_000, AT), null);
@@ -260,6 +261,8 @@ test('the proxy as wired charges a request its real cost: the lot falls by what 
   assert.equal((await deps.credits.load('u1')).lots[0].remainingMicros, 6_410_256 - 1_090 - 50_000);
   const period = db.item('period', { userId: 'u1', periodKey: 'm2026-11' });
   assert.deepEqual([period.billedMicros, period.topupMicros, period.requests, period.billed_chat], [300, 51_090, 2, 51_390]);
+  // The feature's credit part and its HK$ value add up beside the total; the 300 on the allowance is not in them.
+  assert.deepEqual([period.credit_chat, period.creditCentsE8_chat], [51_090, 51_090 * 78_000]);
   // The period keeps the HK$ rate of its first request, though this one was settled at another.
   assert.equal(period.hkdRateE4, 78_000);
 
@@ -285,6 +288,8 @@ test('the proxy as wired records a debt for cost whose held credit was refunded 
   assert.deepEqual([row.billedMicros, row.allowanceMicros, row.topupMicros, row.unfundedMicros, row.debtMicros], [5_000, 0, 0, 0, 5_000]);
   const period = db.item('period', { userId: 'u1', periodKey: 'm2026-11' });
   assert.deepEqual([period.billedMicros, period.topupMicros, period.debtMicros, period.billed_chat], [0, 0, 5_000, 5_000]);
+  // What is owed is the user's own cost too: it is valued at the rate of the lot it is recorded against.
+  assert.deepEqual([period.credit_chat, period.creditCentsE8_chat], [5_000, 5_000 * 78_000]);
   assert.deepEqual(db.all('credits').filter((r: any) => r.pk === 'user#u1' && /^[hn]#/.test(r.sk) && r.ref === 'r1').map((r: any) => [r.sk[0], r.kind, r.usdMicros ?? r.debtMicros]), [['h', 'debt', 5_000], ['n', 'debt', 5_000]]);
 });
 

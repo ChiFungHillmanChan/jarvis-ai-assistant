@@ -568,6 +568,31 @@ test('a lost dispute in place of the refund: it takes the lot whatever a request
   }
 });
 
+test('a settlement reports the HK$ value of its credit part: each lot at its own rate, and what is owed at the rate of the lot it is recorded against', () => {
+  // cs_a was bought at 7.75 and cs_b at 7.80. A request holds 100,000 on cs_a; cs_a is refunded; cs_b has 30,000 free.
+  let state = buy(EMPTY_STATE, 'cs_a', 50, now, 77_500);
+  state = buy(state, 'cs_b', 50, later(1_000));
+  state = apply(state, planReserve(state, request(), later(2_000)).mutation);
+  state = { ...state, lots: state.lots.map((lot: any) => (lot.lotId === 'cs_b' ? { ...lot, remainingMicros: 30_000 } : lot)) };
+  state = apply(state, planRefund(state, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 }, false, later(3_000)));
+  const settled = planSettle(state, 'r1', 80_000, later(4_000));
+  assert.deepEqual(settled.split, { allowanceMicros: 0, topupMicros: 30_000, unfundedMicros: 0, debtMicros: 50_000, lots: [{ lotId: 'cs_b', micros: 30_000 }] });
+  assert.equal(settled.creditCentsE8, 30_000 * 78_000 + 50_000 * 77_500);
+  // The notice and the ledger line value the debt at the same rate: 50,000 micros at 7.75 is 38.75 cents.
+  assert.equal(settled.mutation.notices[0].debtHkdCents, 39);
+  // Nothing from credit: no value. The allowance and what JARVIS absorbs are valued when they are read, at the period's rate.
+  const idle = buy(EMPTY_STATE, 'cs_c', 50);
+  const held = apply(idle, planReserve(idle, request({ allowanceMicros: 500, exact: false }), later(1_000)).mutation);
+  assert.equal(planSettle(held, 'r1', 400, later(2_000)).creditCentsE8, 0);
+  assert.equal(planSettle(held, 'r1', 700, later(2_000)).creditCentsE8, 200 * 78_000);
+  // Beyond the hold, with no allowance: the 30,000 JARVIS absorbs is not in the credit part.
+  const alone = apply(idle, planReserve(idle, request(), later(1_000)).mutation);
+  const over = planSettle(alone, 'r1', 130_000, later(2_000));
+  assert.deepEqual([over.split.unfundedMicros, over.creditCentsE8], [30_000, 100_000 * 78_000]);
+  // The sweep reports it the same way.
+  assert.equal(planSweep(alone, 'r1', 1_000, 0, later(1_000 + STALE_RESERVATION_MS)).creditCentsE8, 1_000 * 78_000);
+});
+
 test('a stale hold on a refunded lot is swept the same way: the estimate comes from other free credit, then is owed, and both flags are written', () => {
   let state = buy(EMPTY_STATE, 'cs_a', 50);
   state = apply(state, planReserve(state, request({ lotMicros: 100_000 }), now).mutation);

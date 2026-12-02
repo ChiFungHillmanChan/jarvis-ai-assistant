@@ -104,11 +104,13 @@ test('a signed-in user with no grant gets the automatic trial when they read the
   const before = Date.now();
   const body = await me();
   // The fields /me had before top-ups keep their names and meanings; the top-up fields are added beside them.
-  const { periodEndsAt, balance, allowance, lots, debt_usd_micros, usage_by_feature, notices, ...status } = body.jarvisAi;
+  const { periodEndsAt, balance, allowance, lots, debt_usd_micros, debt_hkd, usage_by_feature, notices, ...status } = body.jarvisAi;
   assert.deepEqual(status, { entitled: true, source: 'grant', state: 'grant_trial', periodKey: 'gauto-trial', usedMicros: 1234, includedMicros: 1_000_000, capMicros: 1_000_000, hardStop: true, paused: false, accessRequestedAt: null });
-  assert.deepEqual({ balance, allowance, lots, debt_usd_micros, notices }, {
-    balance: { usd_micros: 0, hkd: '0.00' }, allowance: { included_usd_micros: 1_000_000, used_usd_micros: 1234, resets_at: periodEndsAt, hkd_rate: '7.8000' },
-    lots: [], debt_usd_micros: 0, notices: [],
+  assert.deepEqual({ balance, allowance, lots, debt_usd_micros, debt_hkd, notices }, {
+    balance: { usd_micros: 0, hkd: '0.00' },
+    // US$1 of trial at 7.80, of which 1,234 micros (0.96 of a cent) is used.
+    allowance: { included_usd_micros: 1_000_000, used_usd_micros: 1234, resets_at: periodEndsAt, hkd_rate: '7.8000', included_hkd: '7.80', used_hkd: '0.01', remaining_hkd: '7.79' },
+    lots: [], debt_usd_micros: 0, debt_hkd: '0.00', notices: [],
   });
   assert.deepEqual(Object.keys(usage_by_feature), ['chat', 'mail_analysis', 'mail_sort', 'voice']);
   const thirtyDays = 30 * 86_400_000;
@@ -275,10 +277,14 @@ test('a user with no grant but with top-up credit is entitled through the top-up
     lotRow('cs_gone', 1_000_000, '2020-01-01T00:00:00.000Z', '2021-01-01T00:00:00.000Z'),
     { pk: 'user#u1', sk: 'n#2026-11-02T00:00:00.000Z#refund#re_1', kind: 'refund', at: '2026-11-02T00:00:00.000Z', ref: 're_1', lotId: 'cs_half', hkdCents: 2_500, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 },
   ];
-  periodRow = { billedMicros: 0, topupMicros: 4_000, requests: 3, billed_chat: 3_000, requests_chat: 2, billed_mail_sort: 1_000, requests_mail_sort: 1, hkdRateE4: 77_500 };
+  // The period's own rate is 7.75. Chat was paid from a lot bought at 7.80; the mail sorting has no credit value recorded, so it is valued at the period's rate.
+  periodRow = {
+    billedMicros: 0, topupMicros: 4_000_000, requests: 3, billed_chat: 3_000_000, requests_chat: 2, credit_chat: 3_000_000, creditCentsE8_chat: 3_000_000 * 78_000,
+    billed_mail_sort: 1_000_000, requests_mail_sort: 1, hkdRateE4: 77_500,
+  };
   const { jarvisAi } = await me();
   assert.deepEqual(Object.keys(jarvisAi).sort(), [
-    'accessRequestedAt', 'allowance', 'balance', 'capMicros', 'debt_usd_micros', 'entitled', 'hardStop', 'includedMicros', 'lots', 'notices', 'paused',
+    'accessRequestedAt', 'allowance', 'balance', 'capMicros', 'debt_hkd', 'debt_usd_micros', 'entitled', 'hardStop', 'includedMicros', 'lots', 'notices', 'paused',
     'periodEndsAt', 'periodKey', 'source', 'state', 'usage_by_feature', 'usedMicros',
   ]);
   assert.deepEqual([jarvisAi.entitled, jarvisAi.source, jarvisAi.state, jarvisAi.periodKey, jarvisAi.usedMicros, jarvisAi.includedMicros, jarvisAi.capMicros], [true, 'topup', 'topup', hkMonthKey(), 0, 0, 0]);
@@ -289,11 +295,11 @@ test('a user with no grant but with top-up credit is entitled through the top-up
     { id: 'cs_full', hkd_paid: '50.00', remaining_usd_micros: 6_410_256, remaining_hkd: '50.00', purchased_at: '2026-11-01T00:00:00.000Z', expires_at: '2999-11-01T00:00:00.000Z', status: 'active' },
     { id: 'cs_gone', hkd_paid: '50.00', remaining_usd_micros: 0, remaining_hkd: '0.00', purchased_at: '2020-01-01T00:00:00.000Z', expires_at: '2021-01-01T00:00:00.000Z', status: 'expired' },
   ]);
-  assert.deepEqual(jarvisAi.allowance, { included_usd_micros: 0, used_usd_micros: 0, resets_at: null, hkd_rate: '7.7500' });
-  assert.equal(jarvisAi.debt_usd_micros, 0);
+  assert.deepEqual(jarvisAi.allowance, { included_usd_micros: 0, used_usd_micros: 0, resets_at: null, hkd_rate: '7.7500', included_hkd: '0.00', used_hkd: '0.00', remaining_hkd: '0.00' });
+  assert.deepEqual([jarvisAi.debt_usd_micros, jarvisAi.debt_hkd], [0, '0.00']);
   assert.deepEqual(jarvisAi.usage_by_feature, {
-    chat: { requests: 2, billed_usd_micros: 3_000 }, mail_analysis: { requests: 0, billed_usd_micros: 0 },
-    mail_sort: { requests: 1, billed_usd_micros: 1_000 }, voice: { requests: 0, billed_usd_micros: 0 },
+    chat: { requests: 2, billed_usd_micros: 3_000_000, billed_hkd: '23.40' }, mail_analysis: { requests: 0, billed_usd_micros: 0, billed_hkd: '0.00' },
+    mail_sort: { requests: 1, billed_usd_micros: 1_000_000, billed_hkd: '7.75' }, voice: { requests: 0, billed_usd_micros: 0, billed_hkd: '0.00' },
   });
   assert.deepEqual(jarvisAi.notices, [{ kind: 'refund', at: '2026-11-02T00:00:00.000Z', lot_id: 'cs_half', hkd: '25.00', taken_hkd: '0.00', debt_usd_micros: 0, debt_hkd: '0.00' }]);
   // The usage shown is the Hong Kong month's, and the lots are read with strong consistency.
@@ -305,7 +311,7 @@ test('a debt or an open dispute is reported as it is enforced: not entitled, wit
   reset([G1]);
   creditRows = [account({ debtMicros: 3_000_000 })];
   let { jarvisAi } = await me();
-  assert.deepEqual([jarvisAi.entitled, jarvisAi.source, jarvisAi.state, jarvisAi.debt_usd_micros, jarvisAi.usedMicros], [false, 'grant', 'debt', 3_000_000, 1234]);
+  assert.deepEqual([jarvisAi.entitled, jarvisAi.source, jarvisAi.state, jarvisAi.debt_usd_micros, jarvisAi.debt_hkd, jarvisAi.usedMicros], [false, 'grant', 'debt', 3_000_000, '23.40', 1234]);
   creditRows = [account({ debtMicros: 3_000_000, disputes: ['dp_1'] })];
   ({ jarvisAi } = await me());
   assert.deepEqual([jarvisAi.entitled, jarvisAi.state], [false, 'suspended']);

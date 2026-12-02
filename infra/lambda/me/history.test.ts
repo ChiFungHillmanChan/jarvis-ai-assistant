@@ -7,15 +7,19 @@ import { createFakeDynamo } from '../../test-support/fake-dynamo.cjs';
 // The handler builds its client when it loads, so the client is replaced first. No AWS call is made.
 const require = createRequire(import.meta.url);
 const { DynamoDBDocumentClient } = require('@aws-sdk/lib-dynamodb');
-const tables = () => createFakeDynamo({ credits: { key: ['pk', 'sk'], indexes: { 'due-index': ['due', 'dueAt'] } }, usage: { key: ['userId', 'sk'] } });
+const tables = () => createFakeDynamo({
+  credits: { key: ['pk', 'sk'], indexes: { 'due-index': ['due', 'dueAt'] } }, usage: { key: ['userId', 'sk'] },
+  period: { key: ['userId', 'periodKey'] }, config: { key: ['config'] },
+});
 let db = tables();
 let failing = false;
 const ROUTES: Record<string, string> = { GetCommand: 'get', QueryCommand: 'query', PutCommand: 'put', DeleteCommand: 'delete', TransactWriteCommand: 'transact' };
 DynamoDBDocumentClient.from = () => ({ send: async (command: any) => { if (failing) throw new Error('SECRET-FAILURE for a@example.com'); return (db as any)[ROUTES[command.constructor.name]](command.input); } });
-Object.assign(process.env, { AI_CREDITS_TABLE: 'credits', AI_USAGE_TABLE: 'usage' });
+Object.assign(process.env, { AI_CREDITS_TABLE: 'credits', AI_USAGE_TABLE: 'usage', AI_PERIOD_TABLE: 'period', AI_CONFIG_TABLE: 'config' });
 
 const { handler, DEFAULT_PAGE, MAX_PAGE } = loadTs('lambda/me/history.ts');
 const store = loadTs('lambda/ai-proxy/credit-store.ts');
+const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
 
 const event = (routeKey: string, query: Record<string, string> = {}, sub: unknown = 'u1'): any => ({ routeKey, queryStringParameters: query, requestContext: { authorizer: { jwt: { claims: { sub } } } } });
 const call = async (routeKey: string, query: Record<string, string> = {}, sub: unknown = 'u1') => {
@@ -36,17 +40,19 @@ const buy = (userId: string, lotId: string, i: number) => store.recordPurchase(l
 test('GET /usage returns the caller’s requests newest first, in pages, against the contract shape', async () => {
   db = tables(); failing = false;
   for (let i = 0; i < 5; i++) db.seed('usage', usageRow('u1', i));
-  db.seed('usage', usageRow('u1', 5, { allowanceMicros: 2, topupMicros: 4, unfundedMicros: 0, estimated: false }));
+  db.seed('usage', usageRow('u1', 5, { billedMicros: 6_000_000, allowanceMicros: 2_000_000, topupMicros: 4_000_000, unfundedMicros: 0, creditCentsE8: 4_000_000 * 77_500, estimated: false }));
   db.seed('usage', usageRow('u2', 9));
+  db.seed('period', { userId: 'u1', periodKey: 'm2026-12', hkdRateE4: 78_000 });
   const first = await call('GET /usage', { limit: '4' });
   assert.equal(first.status, 200);
   assert.deepEqual(Object.keys(first.body), ['items', 'next_cursor']);
   assert.deepEqual(first.body.items.map((item: any) => item.time), [time(5), time(4), time(3), time(2)]);
   assert.deepEqual(first.body.items[0], {
-    request_id: requestId(5), time: time(5), feature: 'chat', model: 'qwen.qwen3-32b-v1:0', input_tokens: 15, output_tokens: 5, billed_usd_micros: 6, status: 'ok',
-    funding_source: 'mixed', allowance_usd_micros: 2, topup_usd_micros: 4, debt_usd_micros: 0, estimated: false,
+    // US$2 of allowance at the period's 7.80 and US$4 from a lot bought at 7.75: HK$15.60 + HK$31.00.
+    request_id: requestId(5), time: time(5), feature: 'chat', model: 'qwen.qwen3-32b-v1:0', input_tokens: 15, output_tokens: 5, billed_usd_micros: 6_000_000, billed_hkd: '46.60', status: 'ok',
+    funding_source: 'mixed', allowance_usd_micros: 2_000_000, topup_usd_micros: 4_000_000, debt_usd_micros: 0, estimated: false,
   });
-  assert.equal(first.body.items[1].funding_source, 'allowance');
+  assert.deepEqual([first.body.items[1].funding_source, first.body.items[1].billed_hkd], ['allowance', '0.00']);
   assert.match(first.body.next_cursor, /^[A-Za-z0-9_-]+$/);
   const second = await call('GET /usage', { limit: '4', cursor: first.body.next_cursor });
   assert.deepEqual([second.body.items.map((item: any) => item.time), second.body.next_cursor], [[time(1), time(0)], null]);
@@ -81,9 +87,48 @@ test('a cursor this API did not issue is refused, and can never name another use
     assert.deepEqual([response.status, response.body], [400, { error: 'invalid_cursor' }], cursor);
   }
   // A well-formed cursor is only ever a position inside the caller's own rows.
+  db.log.length = 0;
   await call('GET /usage', { cursor: encode(`${time(1)}#${requestId(1)}`) });
-  assert.deepEqual(db.log.at(-1).input.ExclusiveStartKey, { userId: 'u1', sk: `${time(1)}#${requestId(1)}` });
-  assert.deepEqual(db.log.at(-1).input.ExpressionAttributeValues, { ':u': 'u1' });
+  const [query] = db.log.filter((entry: any) => entry.kind === 'Query');
+  assert.deepEqual(query.input.ExclusiveStartKey, { userId: 'u1', sk: `${time(1)}#${requestId(1)}` });
+  assert.deepEqual(query.input.ExpressionAttributeValues, { ':u': 'u1' });
+});
+
+test('GET /usage shows each request in HK$: the allowance part at its period’s own rate, each lot’s part at that lot’s rate, added exactly and rounded once', async () => {
+  db = tables(); failing = false;
+  // December was first used at 7.82; November at 7.80; October's row carries no rate (it was last used before rates were recorded).
+  db.seed('period', { userId: 'u1', periodKey: 'm2026-12', hkdRateE4: 78_200 });
+  db.seed('period', { userId: 'u1', periodKey: 'm2026-11', hkdRateE4: 78_000 });
+  db.seed('period', { userId: 'u1', periodKey: 'm2026-10', billedMicros: 5 });
+  db.seed('period', { userId: 'u2', periodKey: 'm2026-12', hkdRateE4: 90_000 });
+  // The settings now say 7.75.
+  db.seed('config', { config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, hkdPerUsdE4: 77_500 }) });
+  // Paid by the allowance and by two lots, bought at 7.80 and at 7.75:
+  //   3,333,333 x 7.82 = 2606.666406 cents, 1,234,567 x 7.80 = 962.96226, 2,346,458 x 7.75 = 1818.50495; together 5388.133616.
+  // Rounding each part first would give 2607 + 963 + 1819 = 5389.
+  const lots = 1_234_567 * 78_000 + 2_346_458 * 77_500;
+  db.seed('usage', usageRow('u1', 4, { billedMicros: 6_914_358, allowanceMicros: 3_333_333, topupMicros: 3_581_025, unfundedMicros: 0, debtMicros: 0, creditCentsE8: lots }));
+  // The same request in November: only the allowance part moves, to 7.80 (2600.00 cents; together 5381.47).
+  db.seed('usage', usageRow('u1', 3, { periodKey: 'm2026-11', billedMicros: 6_914_358, allowanceMicros: 3_333_333, topupMicros: 3_581_025, creditCentsE8: lots }));
+  // Allowance only, in each of the three periods, and in one that has no row at all.
+  db.seed('usage', usageRow('u1', 2, { billedMicros: 1_000_000 }));
+  db.seed('usage', usageRow('u1', 1, { periodKey: 'm2026-10', billedMicros: 1_000_000 }));
+  db.seed('usage', usageRow('u1', 0, { periodKey: 'm2026-09', billedMicros: 1_000_000 }));
+  db.log.length = 0;
+  const { body } = await call('GET /usage');
+  assert.deepEqual(body.items.map((item: any) => [item.billed_usd_micros, item.billed_hkd]), [
+    [6_914_358, '53.88'], [6_914_358, '53.81'], [1_000_000, '7.82'], [1_000_000, '7.75'], [1_000_000, '7.75'],
+  ]);
+  // One read per period on the page, always of the caller's own rows, and the settings once.
+  const reads = db.log.filter((entry: any) => entry.kind === 'Get').map((entry: any) => [entry.input.TableName, entry.input.Key]);
+  assert.deepEqual(reads.filter(([table]: any) => table === 'period').map(([, key]: any) => key).sort((a: any, b: any) => (a.periodKey < b.periodKey ? -1 : 1)), [
+    { userId: 'u1', periodKey: 'm2026-09' }, { userId: 'u1', periodKey: 'm2026-10' }, { userId: 'u1', periodKey: 'm2026-11' }, { userId: 'u1', periodKey: 'm2026-12' },
+  ]);
+  assert.deepEqual(reads.filter(([table]: any) => table === 'config'), [['config', { config: 'current' }]]);
+  // When every period on the page has its rate, the settings are not read.
+  db.log.length = 0;
+  await call('GET /usage', { limit: '3' });
+  assert.deepEqual(db.log.filter((entry: any) => entry.kind === 'Get').map((entry: any) => entry.input.TableName).sort(), ['period', 'period']);
 });
 
 test('GET /billing/history returns purchases, refunds, expiries and debt settlements newest first, in pages of 50', async () => {

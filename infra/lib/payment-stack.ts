@@ -270,11 +270,16 @@ export class PaymentStack extends cdk.Stack {
       environment: {
         AI_USAGE_TABLE: usage.tableName,
         AI_CREDITS_TABLE: credits.tableName,
+        AI_PERIOD_TABLE: period.tableName,
+        AI_CONFIG_TABLE: aiConfigTable.tableName,
       },
       bundling: { minify: true, sourceMap: true },
     });
     allow(historyFn, usage, 'dynamodb:Query');
     allow(historyFn, credits, 'dynamodb:Query');
+    // The HK$ rate of each period a usage row belongs to, and the rate in the settings for a period that has none.
+    allow(historyFn, period, 'dynamodb:GetItem');
+    allow(historyFn, aiConfigTable, 'dynamodb:GetItem');
 
     // The scheduled work on the ledger (lambda/ai-proxy/maintenance.ts). It lives here and not with the proxy
     // because credit can be bought, and so can expire, in every environment this stack is deployed to.
