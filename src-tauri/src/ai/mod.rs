@@ -487,7 +487,7 @@ const RESEND_DELAY: std::time::Duration = std::time::Duration::from_millis(0);
 /// (`AiRouter::send_one` sends "openai" rows to it, "local" rows to its
 /// local mode). No other wire resends.
 pub(crate) fn resends_inside(row: &ProviderChainEntry) -> bool {
-    row.provider_type == "openai"
+    row.provider_type == "openai" || row.provider_type == jarvis_proxy::PROVIDER
 }
 
 /// Whether an "openai" row is api.openai.com itself, on the Responses API
@@ -585,7 +585,10 @@ where
                 log::warn!("{}", failure::log_line(&label, &error));
                 let code = failure::code_of(&error);
                 let resent_inside = resends_inside(&row) && matches!(code, failure::Code::RateLimited | failure::Code::ServerError);
-                let again = !resent && code.transient() && !resent_inside && ledger.count() == 0;
+                // JARVIS AI bills a reply that says nothing: sent again, it
+                // would be billed twice.
+                let billed_empty = code == failure::Code::EmptyReply && jarvis_proxy::is_row(&row);
+                let again = !resent && code.transient() && !resent_inside && !billed_empty && ledger.count() == 0;
                 // `discard` drops what this attempt streamed, only when the
                 // resend is about to replace it.
                 emit("chat-token", json!({"token": "", "done": true, "discard": again}));
@@ -1054,9 +1057,10 @@ impl AiRouter {
             let present = match (entry.provider_type.as_str(), entry.base_url.as_deref()) {
                 ("openai", Some(base)) => self.compat_key(base).await.is_some(),
                 ("local", _) => entry.endpoint_id.as_deref().is_some_and(|id| self.find_endpoint(id).is_some()),
-                // JARVIS AI has no key: it is there when it is the saved
-                // choice in a build that offers it.
-                (jarvis_proxy::PROVIDER, _) => jarvis_proxy::is_row(entry),
+                // JARVIS AI has no key: it is there only as the chosen row,
+                // in a build that offers it. Behind a row on the user's own
+                // key it is never offered.
+                (jarvis_proxy::PROVIDER, _) => jarvis_proxy::is_row(entry) && self.provider_chain.iter().find(|row| row.enabled).is_some_and(|chosen| std::ptr::eq(chosen, entry)),
                 (provider_type, _) => keyed(provider_type),
             };
             if present {

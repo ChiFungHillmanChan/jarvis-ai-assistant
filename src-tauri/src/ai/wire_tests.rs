@@ -3026,6 +3026,11 @@ pub(crate) mod jarvis_wire {
         }
     }
 
+    /// One mail sorting request: its text, or the sentence the run records.
+    async fn sort(router: &AiRouter, db: &crate::db::Database) -> Result<String, String> {
+        complete(router, db, Request { system: "Sort this email.", user: "Subject: Invoice", json: true, max_tokens: 500, feature: cost::Feature::MailSort }).await.map(|done| done.text)
+    }
+
     fn card(reply: Result<String, String>) -> Value {
         let error = reply.expect_err("the turn failed");
         failure::parse(&error).unwrap_or_else(|| panic!("not a card: {error}"))
@@ -3181,7 +3186,8 @@ pub(crate) mod jarvis_wire {
             (404, "not_found", Code::NotFound, 1),
             (401, "unauthenticated", Code::SignedOut, 2),
             // The server could not check the token just now: passing
-            // trouble, sent once more, and never a reason to sign in again.
+            // trouble, sent once more by this wire after a wait, and never
+            // a reason to sign in again.
             (503, "upstream_error", Code::ServerError, 2),
             (400, "bad_request", Code::BadRequest, 1),
             (403, "suspended", Code::Suspended, 1),
@@ -3189,7 +3195,8 @@ pub(crate) mod jarvis_wire {
             (503, "paused", Code::Paused, 1),
             (402, "trial_credit_used", Code::CreditUsed, 1),
             (402, "cap_reached", Code::CapReached, 1),
-            (429, "rate_limited", Code::RateLimited, 2),
+            // Waited out twice by this wire; the router adds no resend.
+            (429, "rate_limited", Code::RateLimited, 3),
             (409, "duplicate_request", Code::Failed, 1),
             // The server tried, its second model included: not sent again.
             (502, "model_unavailable", Code::Unavailable, 1),
@@ -3256,9 +3263,10 @@ pub(crate) mod jarvis_wire {
         assert!(on.server.seen().iter().all(|request| request.body.get("model").is_none() && request.body.get("modelId").is_none()), "no request names a model");
     }
 
-    /// Mail sorting waits and sends a rate-limited request again (a new id
-    /// each time) instead of failing the email; a limit that stays is the
-    /// usual refusal. Mail analysis, which the user waits on, does not wait.
+    /// A rate-limited request waits and is sent again by this wire (a new
+    /// id each time) instead of failing the email. A limit that stays is
+    /// the usual refusal after three attempts in all: the router does not
+    /// send it again on top.
     #[tokio::test]
     async fn a_rate_limited_sort_waits_and_is_sent_again() {
         let db = crate::db::test_database();
@@ -3273,17 +3281,222 @@ pub(crate) mod jarvis_wire {
         assert_eq!(seen.iter().map(request_id).collect::<std::collections::HashSet<_>>().len(), 3, "a new id for every attempt");
         assert_eq!(rows(&db), vec![billed_row("mail_sort", 12, 3, 50)]);
 
-        // A limit that stays: three attempts, and the router's one resend
-        // makes three more. Nothing loops.
+        // A limit that stays: three attempts and no more.
         let limited = self::on((0..8).map(|_| refusal(429, "rate_limited")).collect()).await;
         let error = complete(&limited.router, &db, sort()).await.unwrap_err();
         assert!(error.contains("JARVIS AI"), "{error}");
-        assert_eq!(limited.server.seen().len(), 6);
+        assert_eq!(limited.server.seen().len(), 3);
 
-        let analysis = self::on((0..4).map(|_| refusal(429, "rate_limited")).collect()).await;
+        let analysis = self::on((0..8).map(|_| refusal(429, "rate_limited")).collect()).await;
         let error = complete(&analysis.router, &db, Request { system: "", user: "Subject: Invoice", json: false, max_tokens: 2_000, feature: cost::Feature::MailAnalysis }).await;
         assert_eq!(card(error.map(|done| done.text))["code"], "rate_limited");
-        assert_eq!(analysis.server.seen().len(), 2, "the router's one resend only");
+        assert_eq!(analysis.server.seen().len(), 3);
+    }
+
+    /// A rate limit met in the middle of a turn, after an action already
+    /// ran: the refused request ran nothing and billed nothing, so it is
+    /// waited out and sent again, and the turn ends on its answer rather
+    /// than on a card. The action is not carried out twice.
+    #[tokio::test]
+    async fn a_rate_limit_inside_a_tool_round_is_waited_out() {
+        let on = on(vec![
+            Reply::sse(&[tool_use("call_1", "remember", json!({"content": "Kenny is my accountant"})), done("tool_use", 100, 10, 321)]),
+            refusal(429, "rate_limited"),
+            refusal(429, "rate_limited"),
+            Reply::sse(&[delta("Saved it."), done("end_turn", 150, 5, 400)]),
+        ])
+        .await;
+        let db = crate::db::test_database();
+        let turn = on.turn("Remember Kenny is my accountant", &db, true).await;
+        assert_eq!(turn.reply.as_deref(), Ok("Saved it."));
+        assert_eq!((memories(&db).len(), turn.ledger.count()), (1, 1));
+        let seen = on.server.seen();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.iter().map(request_id).collect::<std::collections::HashSet<_>>().len(), 4, "a new id for every attempt");
+        assert_eq!(seen[1].body["messages"], seen[3].body["messages"], "the same request again");
+        assert_eq!(rows(&db), vec![billed_row("tools", 100, 10, 321), billed_row("tools", 150, 5, 400)]);
+    }
+
+    /// The lines the server sends to keep a held connection alive (SSE
+    /// comments, which start with a colon) and blank ones are neither data
+    /// nor an error: the reply is read as if they were not there.
+    #[tokio::test]
+    async fn keep_alive_lines_are_neither_data_nor_an_error() {
+        let stream = format!(": keep-alive\n\n:\n\ndata: {}\n\n: still working\n\n\n\n: one more\ndata: {}\n\n: bye\n\n", delta("Hello."), done("end_turn", 100, 10, 321));
+        let on = on(vec![Reply::raw(200, "text/event-stream", stream.into_bytes())]).await;
+        let db = crate::db::test_database();
+        let logged = crate::test_log::capture(|| async {
+            assert_eq!(on.turn("Hi", &db, false).await.reply.as_deref(), Ok("Hello."));
+        })
+        .await;
+        assert_eq!(rows(&db), vec![billed_row("chat", 100, 10, 321)]);
+        assert!(!logged.iter().any(|line| line.contains("did not parse")), "{logged:?}");
+    }
+
+    /// A request larger than the server takes is not sent: the turn says
+    /// the conversation is too long, in its own words in both languages.
+    #[tokio::test]
+    async fn a_request_too_large_is_not_sent() {
+        let on = on(vec![]).await;
+        let db = crate::db::test_database();
+        let long = "x".repeat(600_000);
+        let error = on.turn(&long, &db, false).await.reply.unwrap_err();
+        assert_eq!((error.as_str(), failure::code_of(&error)), ("JARVIS AI refused: too_long", Code::TooLong));
+        assert!(on.server.seen().is_empty());
+        assert!(!Code::TooLong.transient());
+        let text = |language| failure::reason_text(Code::TooLong, "JARVIS AI", "chat", None, language);
+        assert_eq!(text(crate::ai::bedrock::UiLanguage::En), "This conversation is too long for JARVIS AI. Start a new chat, or shorten the message.");
+        assert_eq!(text(crate::ai::bedrock::UiLanguage::ZhHk), "這段對話太長，JARVIS AI 無法處理。請開始新的對話，或縮短訊息。");
+    }
+
+    /// A long history starts without its oldest messages, so the request
+    /// fits with room for the turn's tool rounds. The message being
+    /// answered stays, and the history still opens with the user.
+    #[tokio::test]
+    async fn a_long_history_starts_without_its_oldest_messages() {
+        let on = on(vec![Reply::sse(&[delta("Hello."), done("end_turn", 100, 10, 321)])]).await;
+        let db = crate::db::test_database();
+        let old = "x".repeat(100_000);
+        let history: Vec<(&str, &str)> = (0..6).flat_map(|_| [("user", old.as_str()), ("assistant", old.as_str())]).chain([("user", "Hi")]).collect();
+        let turn = run_turn(&on.router, row(), &history, &db, Workload::Tools, false).await;
+        assert_eq!(turn.reply.as_deref(), Ok("Hello."));
+        let seen = on.server.seen();
+        let messages = seen[0].body["messages"].as_array().unwrap();
+        assert!(seen[0].body.to_string().len() <= 384 * 1024, "{}", seen[0].body.to_string().len());
+        assert_eq!(messages.last().unwrap(), &json!({"role": "user", "content": [{"text": "Hi"}]}));
+        assert_eq!(messages[0]["role"], "user");
+        // Three of the old messages fit; the assistant's that would open
+        // the history goes too.
+        assert_eq!(messages.len(), 3);
+    }
+
+    /// The sign-in service not reached when a newer token was asked for:
+    /// the turn says the service could not be reached, and nothing of the
+    /// account module's own message (it can name an address) is kept.
+    #[tokio::test]
+    async fn a_failed_token_renewal_keeps_its_text_out_of_the_refusal() {
+        let on = on(vec![refusal(401, "unauthenticated")]).await;
+        on.offered.account.fail_renewals("Token refresh failed: error sending request for url (https://auth.example.test/oauth2/token) MAIL-CANARY");
+        let db = crate::db::test_database();
+        let logged = crate::test_log::capture(|| async {
+            assert_eq!(on.turn("Hi", &db, false).await.reply, Err("JARVIS AI refused: unreachable".to_string()));
+        })
+        .await;
+        assert!(!logged.iter().any(|line| line.contains("auth.example.test") || line.contains("MAIL-CANARY")), "{logged:?}");
+    }
+
+    /// A reply that says nothing is billed like any other: its row is
+    /// stored and it is not sent again, in chat and on a plain request.
+    #[tokio::test]
+    async fn an_empty_reply_that_was_billed_is_not_sent_again() {
+        let empty = || Reply::sse(&[done("end_turn", 100, 0, 77)]);
+        let db = crate::db::test_database();
+        let on = on(vec![empty(), empty()]).await;
+        let (sent, reply) = on.chat(&db).await;
+        assert_eq!((sent, card(reply)["code"].clone()), (1, json!("empty_reply")));
+        assert_eq!(rows(&db), vec![billed_row("chat", 100, 0, 77)]);
+        drop(on);
+
+        let db = crate::db::test_database();
+        let on = self::on(vec![empty(), empty()]).await;
+        let reply = complete(&on.router, &db, Request { system: "", user: "Summarise.", json: false, max_tokens: 500, feature: cost::Feature::MailAnalysis }).await;
+        assert_eq!(card(reply.map(|done| done.text))["code"], "empty_reply");
+        assert_eq!(on.server.seen().len(), 1);
+        assert_eq!(rows(&db), vec![billed_row("mail_analysis", 100, 0, 77)]);
+    }
+
+    /// A reply that stopped for tools and lists none: there is nothing to
+    /// run and nothing to send back, so no second request goes out (the
+    /// server refuses a message with no content). With no text it is an
+    /// empty reply; with text, the text is the answer.
+    #[tokio::test]
+    async fn a_reply_that_stops_for_tools_and_lists_none() {
+        let db = crate::db::test_database();
+        let on = on(vec![Reply::sse(&[done("tool_use", 100, 0, 77)])]).await;
+        let (sent, reply) = on.chat(&db).await;
+        assert_eq!((sent, card(reply)["code"].clone()), (1, json!("empty_reply")));
+        assert_eq!(rows(&db), vec![billed_row("chat", 100, 0, 77)]);
+        drop(on);
+
+        let on = self::on(vec![Reply::sse(&[delta("Here you are."), done("tool_use", 100, 4, 80)])]).await;
+        assert_eq!(on.turn("Hi", &db, false).await.reply.as_deref(), Ok("Here you are."));
+        assert_eq!(on.server.seen().len(), 1);
+    }
+
+    /// Tools go only with chat and voice. A turn under any other workload
+    /// is sent without them: the server refuses tools there.
+    #[tokio::test]
+    async fn a_turn_on_a_mail_workload_carries_no_tools() {
+        let reply = || Reply::sse(&[delta("Hello."), done("end_turn", 100, 10, 321)]);
+        let on = on(vec![reply(), reply(), reply()]).await;
+        let db = crate::db::test_database();
+        for feature in [cost::Feature::MailAnalysis, cost::Feature::MailSort] {
+            assert_eq!(run_turn_as(&on.router, row(), &[("user", "Hi")], &db, Workload::Volume, false, feature, false).await.reply.as_deref(), Ok("Hello."));
+        }
+        assert_eq!(on.turn("Hi", &db, false).await.reply.as_deref(), Ok("Hello."));
+        let seen = on.server.seen();
+        assert_eq!(seen.iter().map(|request| (request.body["workload"].as_str().unwrap().to_string(), request.body.get("tools").is_some())).collect::<Vec<_>>(), vec![("mail_analysis".to_string(), false), ("mail_sort".to_string(), false), ("chat".to_string(), true)]);
+    }
+
+    /// A reply that is not the JSON asked for: its row is stored (it was
+    /// billed), it is rejected in the service's name, and it is not sent
+    /// again.
+    #[tokio::test]
+    async fn a_reply_that_is_not_the_json_asked_for_is_stored_then_rejected() {
+        let prose = || Reply::sse(&[delta("Sorry, I cannot sort this one."), done("end_turn", 12, 3, 50)]);
+        let on = on(vec![prose(), prose()]).await;
+        let db = crate::db::test_database();
+        let error = complete(&on.router, &db, Request { system: "Sort this email.", user: "Subject: Invoice", json: true, max_tokens: 500, feature: cost::Feature::MailAnalysis }).await.unwrap_err();
+        let card = card(Err(error));
+        assert_eq!(card["model"]["label"], "JARVIS AI");
+        assert!(!failure::code_of(&format!("JARVIS AI ({SERVER_MODEL}) did not reply with valid JSON. Try again, or choose another model.")).transient());
+        assert_eq!(on.server.seen().len(), 1, "{card}");
+        assert_eq!(rows(&db), vec![billed_row("mail_analysis", 12, 3, 50)]);
+    }
+
+    /// One mail sorting run ends on the first refusal of the account: no
+    /// later request of that run is sent, each getting the same reason at
+    /// once. The next run starts afresh, and a refusal that is not the
+    /// account's (the server's own trouble) ends nothing.
+    #[tokio::test]
+    async fn a_sort_run_ends_on_the_first_account_refusal() {
+        let db = crate::db::test_database();
+        crate::ai::mail_policy::test_support::use_ai(&db, "jarvis_ai", None);
+        let ok = || Reply::sse(&[delta("{\"category\": \"action\"}"), done("end_turn", 12, 3, 50)]);
+
+        let on = on((0..4).map(|_| refusal(402, "trial_credit_used")).collect()).await;
+        let (first, second, third) = jarvis_proxy::sort_run(async { (sort(&on.router, &db).await, sort(&on.router, &db).await, sort(&on.router, &db).await) }).await;
+        let used_up = failure::reason_text(Code::CreditUsed, "JARVIS AI", "mail_sort", None, crate::ai::bedrock::UiLanguage::En);
+        assert_eq!((first, second, third), (Err(used_up.clone()), Err(used_up.clone()), Err(used_up.clone())));
+        assert_eq!(on.server.seen().len(), 1, "the run sent one request");
+        assert_eq!(jarvis_proxy::sort_run(sort(&on.router, &db)).await, Err(used_up));
+        assert_eq!(on.server.seen().len(), 2, "the next run asks again");
+        drop(on);
+
+        let on = self::on(vec![refusal(502, "model_unavailable"), ok()]).await;
+        let (first, second) = jarvis_proxy::sort_run(async { (sort(&on.router, &db).await, sort(&on.router, &db).await) }).await;
+        assert!(first.is_err() && second.is_ok(), "{first:?} {second:?}");
+        assert_eq!(on.server.seen().len(), 2);
+    }
+
+    /// JARVIS AI is among the rows the error card can offer only as the
+    /// chosen row. Behind a row on the user's own key it is never offered.
+    #[tokio::test]
+    async fn it_is_never_offered_beside_an_own_key() {
+        let mut on = on(vec![]).await;
+        let db = crate::db::test_database();
+        on.router.set_gemini_key("sk-fixture-not-real");
+        let gemini = ProviderChainEntry { provider_type: "gemini".into(), ..row() };
+        let offers = |rows: &[ProviderChainEntry]| rows.iter().filter(|row| row.provider_type == "jarvis_ai").count();
+
+        on.router.set_provider_chain(vec![gemini.clone(), ProviderChainEntry { position: 1, ..row() }]);
+        assert_eq!(offers(&on.router.configured(&db).await), 0, "Gemini is chosen");
+        on.router.set_provider_chain(vec![ProviderChainEntry { enabled: false, ..row() }, ProviderChainEntry { position: 1, ..gemini.clone() }]);
+        assert_eq!(offers(&on.router.configured(&db).await), 0, "turned off");
+        on.router.set_provider_chain(vec![row(), ProviderChainEntry { position: 1, ..gemini }]);
+        let configured = on.router.configured(&db).await;
+        assert_eq!(offers(&configured), 1, "JARVIS AI is chosen");
+        assert!(configured.iter().any(|row| row.provider_type == "gemini"), "the user's own key is still theirs to pick");
     }
 
     /// Running out of credit, in both languages: the sentence says so and
@@ -3305,16 +3518,19 @@ pub(crate) mod jarvis_wire {
     #[tokio::test]
     async fn a_reply_that_names_no_known_code_is_read_by_its_status() {
         let db = crate::db::test_database();
-        for (reply, error, code) in [
-            (Reply::raw(503, "text/html", b"<html>MAIL-CANARY Service Unavailable</html>".to_vec()), "JARVIS AI API error 503: ", Code::ServerError),
-            (Reply::raw(502, "text/html", b"<html>MAIL-CANARY Bad Gateway</html>".to_vec()), "JARVIS AI refused: upstream_failed", Code::Unavailable),
-            (Reply::json(429, json!({"message": "MAIL-CANARY too many"})), "JARVIS AI API error 429: ", Code::RateLimited),
-            (Reply::json(403, json!({"error": "MAIL-CANARY Kenny owes"})), "JARVIS AI refused: other", Code::Failed),
-            (Reply::json(402, json!({"error": {"code": "cap_reached"}})), "JARVIS AI refused: other", Code::Failed),
-        ] {
-            let on = on(vec![reply]).await;
+        type Case = (fn() -> Reply, &'static str, Code, usize);
+        let cases: [Case; 5] = [
+            (|| Reply::raw(503, "text/html", b"<html>MAIL-CANARY Service Unavailable</html>".to_vec()), "JARVIS AI API error 503: ", Code::ServerError, 2),
+            (|| Reply::raw(502, "text/html", b"<html>MAIL-CANARY Bad Gateway</html>".to_vec()), "JARVIS AI refused: upstream_failed", Code::Unavailable, 1),
+            (|| Reply::json(429, json!({"message": "MAIL-CANARY too many"})), "JARVIS AI API error 429: ", Code::RateLimited, 3),
+            (|| Reply::json(403, json!({"error": "MAIL-CANARY Kenny owes"})), "JARVIS AI refused: other", Code::Failed, 1),
+            (|| Reply::json(402, json!({"error": {"code": "cap_reached"}})), "JARVIS AI refused: other", Code::Failed, 1),
+        ];
+        for (reply, error, code, requests) in cases {
+            let on = on((0..4).map(|_| reply()).collect()).await;
             let got = on.turn("Hi", &db, false).await.reply.unwrap_err();
             assert_eq!((got.as_str(), failure::code_of(&got)), (error, code));
+            assert_eq!(on.server.seen().len(), requests, "{error}");
         }
     }
 

@@ -81,8 +81,9 @@ pub async fn complete(router: &AiRouter, db: &Database, request: Request<'_>) ->
         Workload::Volume,
         &ledger,
         super::bedrock::UiLanguage::read(db),
-        // Every wire sends a completion once (Wire::complete).
-        &|_| false,
+        // Every wire sends a completion once (Wire::complete), but for
+        // JARVIS AI's, which waits and sends a refused one again itself.
+        &|row| row.provider_type == super::jarvis_proxy::PROVIDER,
         &|row| super::mail_policy::may_receive(db, row),
         |_, _| {},
         move |row| async move {

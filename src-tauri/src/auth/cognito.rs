@@ -736,12 +736,21 @@ impl CognitoSession {
         }
     }
 
-    /// A token newer than the one a server just refused with a 401: the one in
-    /// memory is dropped and the refresh token asked for another. Unlike
-    /// [`send_authed`](Self::send_authed) a second refusal signs nobody out;
-    /// only Cognito refusing the refresh token does (`access_token`).
-    pub async fn renewed_access_token(&self) -> Result<String, AccountError> {
-        self.drop_access_token(self.generation())?;
+    /// A token newer than `refused`, the one a server just answered with a
+    /// 401: it is dropped from memory and the refresh token asked for
+    /// another. Only while it is still the one in memory: several requests
+    /// refused together renew once, the rest finding the newer token there.
+    /// Unlike [`send_authed`](Self::send_authed) a second refusal signs
+    /// nobody out; only Cognito refusing the refresh token does
+    /// (`access_token`).
+    pub async fn renewed_access_token(&self, refused: &str) -> Result<String, AccountError> {
+        {
+            let mut tokens = self.tokens();
+            if tokens.auth_transition { return Err(AccountError::NotSignedIn); }
+            if tokens.access_token.as_deref() == Some(refused) {
+                tokens.access_token = None;
+            }
+        }
         self.access_token().await
     }
 
@@ -1397,6 +1406,8 @@ mod tests {
         let _guard = KEYCHAIN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        // Two refreshes are answered, and no third: the six requests
+        // refused together below must share the first.
         let server = tokio::spawn(fake_server(listener, vec![(200, "OK", token_json()), (200, "OK", token_json())]));
         let cfg = CognitoConfig { domain: format!("http://127.0.0.1:{port}"), client_id: "client123".into(), api_base: "https://api.example.com".into() };
         KeychainStore::put(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, "refresh-token-value").unwrap();
@@ -1404,14 +1415,17 @@ mod tests {
         session.store(&TokenSet { access_token: "refused-token".into(), id_token: None, refresh_token: None, expires_in: 3600 });
         assert_eq!(session.access_token().await.as_deref(), Ok("refused-token"), "served from memory");
 
-        assert_eq!(session.renewed_access_token().await.as_deref(), Ok("fresh-token"));
-        assert_eq!(session.renewed_access_token().await.as_deref(), Ok("fresh-token"), "asked for again each time");
+        let renewed = futures_util::future::join_all((0..6).map(|_| session.renewed_access_token("refused-token"))).await;
+        assert!(renewed.iter().all(|token| token.as_deref() == Ok("fresh-token")), "{renewed:?}");
+        assert_eq!(session.renewed_access_token("refused-token").await.as_deref(), Ok("fresh-token"), "an old refusal renews nothing");
+        // The newer token refused in its turn is renewed again.
+        assert_eq!(session.renewed_access_token("fresh-token").await.as_deref(), Ok("fresh-token"));
         assert!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).is_ok(), "still signed in");
         server.await.unwrap();
         session.forget_local();
 
-        assert_eq!(session.renewed_access_token().await, Err(AccountError::NotSignedIn), "signed out: nothing to renew");
-        assert_eq!(CognitoSession::new(None).renewed_access_token().await, Err(AccountError::NotConfigured));
+        assert_eq!(session.renewed_access_token("fresh-token").await, Err(AccountError::NotSignedIn), "signed out: nothing to renew");
+        assert_eq!(CognitoSession::new(None).renewed_access_token("any").await, Err(AccountError::NotConfigured));
     }
 
     /// `/me` with the account's JARVIS AI credit: read as the server sent

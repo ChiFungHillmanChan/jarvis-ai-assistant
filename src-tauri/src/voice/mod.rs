@@ -407,6 +407,17 @@ mod tests {
         assert_eq!(speech_route(Some(&ai("openai", Some("https://api.moonshot.ai/v1")))), None, "a compatible service is not OpenAI");
     }
 
+    /// Both places a spoken exchange is sent from (the voice button and the
+    /// wake word) mark it as one, so JARVIS AI sends it as its `voice`
+    /// workload. Each file sends a turn once, and that send is marked.
+    #[test]
+    fn both_spoken_exchanges_are_marked_as_voice_turns() {
+        for (file, code) in [("commands.rs", include_str!("commands.rs")), ("wake_word.rs", include_str!("wake_word.rs"))] {
+            assert_eq!(code.matches("router.send(messages,").count(), 1, "{file}");
+            assert_eq!(code.matches("crate::ai::jarvis_proxy::voice_turn(router.send(messages,").count(), 1, "{file}");
+        }
+    }
+
     /// JARVIS AI chosen, with no key of the user's own: the recording stays
     /// on this Mac (the service has no speech of its own, and no other AI
     /// is sent the user's voice, even one whose key is saved), and the

@@ -8,9 +8,9 @@
 //! another AI when the server refuses: the refusal is shown.
 //!
 //! Where it is offered. Only in a build that has the account settings and
-//! the server's address (`JARVIS_AI_PROXY_URL`, taken at build time like the
-//! three account values, a launch-time value accepted where theirs is), and
-//! only while the registry in use lists the provider. The registry holds no
+//! the server's address (`JARVIS_AI_PROXY_URL`, taken at build time; only a
+//! debug build accepts one at launch, see [`address`]), and only while the
+//! registry in use lists the provider. The registry holds no
 //! address for it and never will: a fetched copy can stop the service being
 //! offered or tighten its data terms, but it cannot name where requests go.
 //! A chain row cannot either: a `jarvis_ai` row that carries an address or
@@ -32,6 +32,7 @@ use crate::auth::cognito::AccountError;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The registry's id for the service, and the `provider_type` of its chain row.
 pub(crate) const PROVIDER: &str = "jarvis_ai";
@@ -40,6 +41,43 @@ const WIRE: &str = "jarvis_proxy";
 const NAME: &str = "JARVIS AI";
 /// The server's ceiling for one reply (`maxTokens`).
 const MAX_TOKENS: u32 = 8_192;
+/// The server's ceiling for one request's body, in bytes. A larger one is
+/// not sent: it would be refused with nothing to tell the user why.
+const MAX_BODY_BYTES: usize = 524_288;
+/// A chat turn starts under this many bytes, the oldest history left out,
+/// so the rounds of tool calls and results that follow have room.
+const HISTORY_BYTES: usize = 384 * 1024;
+/// How long the connection may stay silent. With tools on its second model
+/// the server holds a reply until it is whole, up to its own limit of 300
+/// seconds, sending only keep-alive lines: a shorter wait here would fail a
+/// reply that is still billed.
+const READ_TIMEOUT: Duration = Duration::from_secs(310);
+
+/// Seconds in the app; milliseconds in a test, which has no time to wait.
+const fn wait(seconds: u64) -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(seconds)
+    } else {
+        Duration::from_secs(seconds)
+    }
+}
+
+/// The waits before a request the server refused for passing trouble is
+/// sent again (a 429: too many a minute, too many at once, or Bedrock
+/// throttling; and once for a 503). A refused request ran nothing and
+/// billed nothing, so it is safe even after an action ran. Mail sorting
+/// sends many requests in the background and waits longer: without the wait
+/// every later one in the run would be refused too. After the last wait the
+/// refusal stands, and the router does not send it again
+/// ([`super::resends_inside`]).
+const BACKOFF: [Duration; 2] = [wait(1), wait(3)];
+const SORT_BACKOFF: [Duration; 2] = [wait(2), wait(8)];
+
+/// Mail sorting requests in flight at once. The server allows an account
+/// eight of any kind; these leave room for chat, voice, mail analysis and
+/// the briefing while a sorting run is on.
+const SORT_REQUESTS_AT_ONCE: usize = 4;
+static SORT_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(SORT_REQUESTS_AT_ONCE);
 
 /// Whose access token signs a request. The account module in the app; a
 /// stand-in in tests, which never reach Cognito.
@@ -47,8 +85,8 @@ const MAX_TOKENS: u32 = 8_192;
 pub(crate) trait Account: Send + Sync {
     /// A valid token, or `NotSignedIn`.
     async fn access_token(&self) -> Result<String, AccountError>;
-    /// A newer token than the one the server just refused.
-    async fn renewed_access_token(&self) -> Result<String, AccountError>;
+    /// A newer token than `refused`, the one the server just refused.
+    async fn renewed_access_token(&self, refused: &str) -> Result<String, AccountError>;
 }
 
 #[async_trait::async_trait]
@@ -57,8 +95,8 @@ impl Account for crate::auth::cognito::CognitoSession {
         crate::auth::cognito::CognitoSession::access_token(self).await
     }
 
-    async fn renewed_access_token(&self) -> Result<String, AccountError> {
-        crate::auth::cognito::CognitoSession::renewed_access_token(self).await
+    async fn renewed_access_token(&self, refused: &str) -> Result<String, AccountError> {
+        crate::auth::cognito::CognitoSession::renewed_access_token(self, refused).await
     }
 }
 
@@ -97,6 +135,17 @@ fn endpoint_from(session: Option<Arc<crate::auth::cognito::CognitoSession>>, url
     Some(Endpoint { url: checked_url(url)?, account: session })
 }
 
+/// The address this build sends to: the one compiled in, which only a debug
+/// build (the native QA app included) may replace at launch, as for the
+/// registry's address (`registry::fetch::endpoint`). The release build
+/// without account settings takes those from its launch environment
+/// (`auth::cognito::runtime_env`); were this taken there too, whoever
+/// controls that environment could have the free build offer the service at
+/// a server of their own, and send it the account's token and mail.
+fn address(debug_build: bool, launch: Option<String>, compiled: Option<&'static str>) -> Option<String> {
+    crate::auth::cognito::resolve(launch.filter(|_| debug_build), compiled)
+}
+
 /// This build's endpoint. A test has none unless it sets one for its own
 /// thread (`tests::offer`): no test reads the environment or a real session.
 fn endpoint() -> Option<Endpoint> {
@@ -106,8 +155,7 @@ fn endpoint() -> Option<Endpoint> {
     }
     #[cfg(not(test))]
     {
-        use crate::auth::cognito::{resolve, runtime_env};
-        endpoint_from(ACCOUNT.get().cloned(), resolve(runtime_env("JARVIS_AI_PROXY_URL"), option_env!("JARVIS_AI_PROXY_URL")))
+        endpoint_from(ACCOUNT.get().cloned(), address(cfg!(debug_assertions), std::env::var("JARVIS_AI_PROXY_URL").ok(), option_env!("JARVIS_AI_PROXY_URL")))
     }
 }
 
@@ -139,6 +187,36 @@ tokio::task_local! {
 /// alone cannot tell the two apart.
 pub(crate) async fn voice_turn<T>(turn: impl std::future::Future<Output = T>) -> T {
     VOICE_TURN.scope((), turn).await
+}
+
+tokio::task_local! {
+    /// One mail sorting run, and the refusal that ended it once there is one.
+    static SORT_RUN: std::sync::Mutex<Option<String>>;
+}
+
+/// Marks `run` as one mail sorting run. Once the server refuses one of its
+/// requests for the account's own state (signed out, no credit, suspended,
+/// paused), no later request of the run is sent: each gets that refusal at
+/// once, so a run cannot send a hundred requests to be told the same thing.
+/// It changes nothing for any other AI.
+pub(crate) async fn sort_run<T>(run: impl std::future::Future<Output = T>) -> T {
+    SORT_RUN.scope(std::sync::Mutex::new(None), run).await
+}
+
+/// The refusal that ended the sorting run this request belongs to.
+fn sort_run_ended() -> Option<String> {
+    SORT_RUN.try_with(|run| run.lock().ok().and_then(|ended| ended.clone())).ok().flatten()
+}
+
+/// Ends the sorting run on a refusal no later request could escape.
+fn note_sort_refusal(refusal: &str) {
+    if matches!(refusal_code(refusal), Some(Code::SignedOut | Code::NotEntitled | Code::CreditUsed | Code::CapReached | Code::Suspended | Code::Paused)) {
+        let _ = SORT_RUN.try_with(|run| {
+            if let Ok(mut ended) = run.lock() {
+                ended.get_or_insert_with(|| refusal.to_string());
+            }
+        });
+    }
 }
 
 /// The server's workload for a request: it picks the model and the rate
@@ -181,6 +259,7 @@ pub(crate) fn refusal_code(error: &str) -> Option<Code> {
         // would only repeat that.
         "model_unavailable" | "upstream_failed" => Code::Unavailable,
         "unreachable" => Code::Unreachable,
+        "too_long" => Code::TooLong,
         // `duplicate_request`, a build without the service, and any code
         // this build does not know: not sent again.
         _ => Code::Failed,
@@ -234,17 +313,47 @@ impl Endpoint {
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
-        let token = self.account.renewed_access_token().await.map_err(account_refusal)?;
+        let token = self.account.renewed_access_token(&token).await.map_err(account_refusal)?;
         self.post(client, &token, body).await
+    }
+
+    /// [`send`](Self::send), and again after a wait while the server
+    /// refuses the request for passing trouble: a 429 up to twice, a 503
+    /// (or a gateway's own 5xx) once. Any other refusal is returned as it
+    /// is, read to its code.
+    async fn deliver(&self, client: &reqwest::Client, body: &mut Value, workload: &str) -> Result<reqwest::Response, String> {
+        let mut waits = if workload == "mail_sort" { SORT_BACKOFF.iter() } else { BACKOFF.iter() };
+        let mut server_trouble_resent = false;
+        loop {
+            let response = self.send(client, body).await?;
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let refusal = refusal(response).await;
+            let again = match super::failure::code_of(&refusal) {
+                Code::RateLimited => true,
+                Code::ServerError => !std::mem::replace(&mut server_trouble_resent, true),
+                _ => false,
+            };
+            match waits.next() {
+                Some(wait) if again => tokio::time::sleep(*wait).await,
+                _ => return Err(refusal),
+            }
+        }
     }
 
     async fn post(&self, client: &reqwest::Client, token: &str, body: &mut Value) -> Result<reqwest::Response, String> {
         body["requestId"] = json!(uuid::Uuid::new_v4().to_string());
+        let bytes = serde_json::to_vec(body).map_err(|_| refused("other"))?;
+        if bytes.len() > MAX_BODY_BYTES {
+            return Err(refused("too_long"));
+        }
         client
             .post(format!("{}/v1/converse", self.url))
             .bearer_auth(token)
             .header("x-jarvis-app-version", env!("CARGO_PKG_VERSION"))
-            .json(body)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes)
             .send()
             .await
             // reqwest's message names the address: not kept.
@@ -278,23 +387,15 @@ impl Reply {
     }
 }
 
-/// How long a mail sorting request waits before it is sent again after the
-/// server said 429 (too many a minute, too many at once, or Bedrock
-/// throttling). Sorting sends many requests in the background: without the
-/// wait every later one in the run would be refused too. After the last
-/// wait the refusal stands, and the email is sorted by the next run.
-#[cfg(not(test))]
-const SORT_BACKOFF: [std::time::Duration; 2] = [std::time::Duration::from_secs(2), std::time::Duration::from_secs(8)];
-#[cfg(test)]
-const SORT_BACKOFF: [std::time::Duration; 2] = [std::time::Duration::from_millis(1), std::time::Duration::from_millis(1)];
-
 const BROKE_OFF: &str = "JARVIS AI stream ended before the reply was complete";
 
 /// Read the server's event stream: `delta` text and `tool_use` calls are
 /// reported to `on` as they come; `done` ends the reply with its figures.
 /// An `error` event, or a stream that ends without `done`, is a broken
-/// reply. A line that does not parse is skipped and logged by position,
-/// never by content.
+/// reply. Only `data:` lines are read: a comment line (one that starts with
+/// a colon, which the server sends to keep a held connection alive) and a
+/// blank one are neither data nor an error. A data line that does not parse
+/// is skipped and logged by position, never by content.
 async fn read_stream(response: reqwest::Response, mut on: impl FnMut(Event)) -> Result<Reply, RoundError> {
     let mut stream = response.bytes_stream();
     let mut buffer = super::SseByteBuffer::new();
@@ -390,6 +491,38 @@ fn limits() -> super::registry::doc::Limits {
     limits
 }
 
+/// This wire's own connection settings: as every provider's
+/// (`compat::client`) but for the longer silence it allows.
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(READ_TIMEOUT)
+        // A redirect would carry the token and the messages elsewhere.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "未能建立網絡連線。".to_string())
+}
+
+/// Leaves out the oldest messages of a history until the request starts
+/// under [`HISTORY_BYTES`], `fixed` being the bytes of everything else in
+/// it. The last message, the one being answered, always stays; and the
+/// history still starts with the user, as Converse requires. A history at
+/// the start of a turn is text only, so no tool call is parted from its
+/// result.
+fn trim_history(messages: &mut Vec<Value>, fixed: usize) {
+    let size = |message: &Value| message.to_string().len() + 1;
+    let mut total = fixed + messages.iter().map(size).sum::<usize>();
+    let mut dropped = 0;
+    while total > HISTORY_BYTES && dropped + 1 < messages.len() {
+        total -= size(&messages[dropped]);
+        dropped += 1;
+    }
+    while dropped > 0 && dropped + 1 < messages.len() && messages[dropped]["role"] == "assistant" {
+        dropped += 1;
+    }
+    messages.drain(..dropped);
+}
+
 /// One chat turn's requests to the server.
 pub(crate) struct Conversation {
     client: reqwest::Client,
@@ -435,7 +568,7 @@ impl Wire for JarvisWire {
 
     async fn start(&self, request: ChatRequest) -> Result<Conversation, String> {
         // Converse's rules for a history, as Bedrock's wire applies them.
-        let messages = super::bedrock::merge_history(request.messages)
+        let mut messages: Vec<Value> = super::bedrock::merge_history(request.messages)
             .into_iter()
             .map(|(role, texts)| json!({ "role": role.as_str(), "content": texts.into_iter().map(|text| json!({ "text": text })).collect::<Vec<_>>() }))
             .collect();
@@ -444,15 +577,14 @@ impl Wire for JarvisWire {
         let specs: Vec<Value> = request.tools.iter().map(|tool| json!({ "toolSpec": { "name": tool.name, "description": tool.description, "inputSchema": { "json": tool.parameters } } })).collect();
         let tools = (matches!(self.workload, "chat" | "voice") && !specs.is_empty()).then(|| json!({ "tools": specs }));
         let max_tokens = limits().chat_max_output_tokens.unwrap_or(super::models::OUTPUT_TOKENS_WHEN_UNSET).min(MAX_TOKENS);
-        Ok(Conversation { client: super::compat::client()?, system: request.system.joined(), messages, tools, max_tokens, reply: None })
+        let system = request.system.joined();
+        trim_history(&mut messages, system.len() + tools.as_ref().map_or(0, |tools| tools.to_string().len()));
+        Ok(Conversation { client: client()?, system, messages, tools, max_tokens, reply: None })
     }
 
     async fn round(&self, conversation: &mut Conversation, _final_round: bool, events: &mut Events<'_>) -> Result<(), RoundError> {
         let mut body = conversation.body(self.workload);
-        let response = self.endpoint.send(&conversation.client, &mut body).await.map_err(RoundError::refused)?;
-        if !response.status().is_success() {
-            return Err(RoundError::refused(refusal(response).await));
-        }
+        let response = self.endpoint.deliver(&conversation.client, &mut body, self.workload).await.map_err(RoundError::refused)?;
         let reply = read_stream(response, |event| events.send(event)).await?;
         for call in &reply.calls {
             events.send(Event::ToolCall(call.clone()));
@@ -460,15 +592,24 @@ impl Wire for JarvisWire {
         if let Some(Billed { model, usage, micro }) = reply.billed {
             events.send(Event::Billed { model, usage, micro });
         }
-        conversation.reply = Some(json!({ "role": "assistant", "content": reply.content }));
+        // The server refuses a message with no content: a reply that held
+        // nothing is never sent back.
+        conversation.reply = (!reply.content.is_empty()).then(|| json!({ "role": "assistant", "content": reply.content }));
         events.send(Event::Done { stop: reply.stop });
         Ok(())
     }
 
-    /// Converse's stop reasons, as on Bedrock's wire: a reply that stopped
-    /// for tools runs them even when it lists none.
+    /// This wire waits and sends a refused request again itself
+    /// ([`Endpoint::deliver`]); the router does not send it once more.
+    fn resends_transient(&self) -> bool {
+        true
+    }
+
+    /// Only a reply that lists calls runs them. One that stopped for tools
+    /// and lists none has nothing to run and nothing to send back: it ends
+    /// the turn as the reply it is, an empty one when it said nothing.
     fn runs_calls(&self, _conversation: &Conversation, round: &Round) -> bool {
-        !round.calls.is_empty() || round.stop.as_deref() == Some("tool_use")
+        !round.calls.is_empty()
     }
 
     fn stopped_at_limit(&self, round: &Round) -> bool {
@@ -501,25 +642,32 @@ impl Wire for JarvisWire {
     /// row is stored (`complete::store_then_check`): the server bills a
     /// reply whatever it says.
     async fn complete(&self, request: &PlainRequest<'_>, _language: UiLanguage) -> Result<Completion, String> {
-        let client = super::compat::client()?;
+        if self.workload != "mail_sort" {
+            return self.plain(request).await;
+        }
+        // Mail sorting: a few at once, and none once the run has ended.
+        let _slot = SORT_SLOTS.acquire().await.ok();
+        if let Some(ended) = sort_run_ended() {
+            return Err(ended);
+        }
+        let result = self.plain(request).await;
+        if let Err(refusal) = &result {
+            note_sort_refusal(refusal);
+        }
+        result
+    }
+}
+
+impl JarvisWire {
+    async fn plain(&self, request: &PlainRequest<'_>) -> Result<Completion, String> {
+        let client = client()?;
         let mut body = json!({
             "workload": self.workload,
             "system": plain_system(request, chrono::Local::now()),
             "messages": [{ "role": "user", "content": [{ "text": request.user }] }],
             "maxTokens": request.max_tokens.min(MAX_TOKENS),
         });
-        let waits: &[std::time::Duration] = if self.workload == "mail_sort" { &SORT_BACKOFF } else { &[] };
-        let mut waits = waits.iter();
-        let response = loop {
-            let response = self.endpoint.send(&client, &mut body).await?;
-            match waits.next() {
-                Some(wait) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => tokio::time::sleep(*wait).await,
-                _ => break response,
-            }
-        };
-        if !response.status().is_success() {
-            return Err(refusal(response).await);
-        }
+        let response = self.endpoint.deliver(&client, &mut body, self.workload).await?;
         let reply = read_stream(response, |_| {}).await.map_err(|error| error.message)?;
         let text = reply.text();
         let usage_missing = reply.billed.is_none();
@@ -571,11 +719,17 @@ pub(crate) mod tests {
     pub(crate) struct FakeAccount {
         token: Mutex<Option<String>>,
         pub renewals: AtomicUsize,
+        /// What a renewal fails with, when the sign-in service is not reached.
+        renewal_fails: Mutex<Option<String>>,
     }
 
     impl FakeAccount {
         pub(crate) fn sign_out(&self) {
             *self.token.lock().unwrap() = None;
+        }
+
+        pub(crate) fn fail_renewals(&self, message: &str) {
+            *self.renewal_fails.lock().unwrap() = Some(message.into());
         }
     }
 
@@ -585,10 +739,16 @@ pub(crate) mod tests {
             self.token.lock().unwrap().clone().ok_or(AccountError::NotSignedIn)
         }
 
-        async fn renewed_access_token(&self) -> Result<String, AccountError> {
+        async fn renewed_access_token(&self, refused: &str) -> Result<String, AccountError> {
+            if let Some(message) = self.renewal_fails.lock().unwrap().clone() {
+                return Err(AccountError::Failed(message));
+            }
             let mut token = self.token.lock().unwrap();
-            if token.is_none() {
-                return Err(AccountError::NotSignedIn);
+            match token.as_deref() {
+                None => return Err(AccountError::NotSignedIn),
+                // Renewed already, by a request refused at the same time.
+                Some(current) if current != refused => return Ok(current.to_string()),
+                Some(_) => {}
             }
             let renewals = self.renewals.fetch_add(1, Ordering::SeqCst) + 1;
             *token = Some(format!("fixture-token-{}", renewals + 1));
@@ -611,7 +771,7 @@ pub(crate) mod tests {
 
     pub(crate) fn offer(base: &str) -> Offered {
         assert!(crate::ai::wire_tests::is_loopback(base), "a test offers JARVIS AI only at a loopback server: {base}");
-        let account = Arc::new(FakeAccount { token: Mutex::new(Some("fixture-token-1".into())), renewals: AtomicUsize::new(0) });
+        let account = Arc::new(FakeAccount { token: Mutex::new(Some("fixture-token-1".into())), renewals: AtomicUsize::new(0), renewal_fails: Mutex::new(None) });
         let endpoint = Endpoint { url: base.trim_end_matches('/').to_string(), account: account.clone() };
         let before = ENDPOINT.with(|slot| slot.borrow_mut().replace(endpoint));
         Offered { account, before }
@@ -639,6 +799,86 @@ pub(crate) mod tests {
         assert_eq!(endpoint_from(with_accounts(), url()).map(|endpoint| endpoint.url).as_deref(), Some("https://ai.example.test"));
         // The server's own address ends in a slash; the path is added to it once.
         assert_eq!(endpoint_from(with_accounts(), Some("https://ai.example.test/".into())).map(|endpoint| endpoint.url).as_deref(), Some("https://ai.example.test"));
+    }
+
+    /// The free release build takes its account settings from the launch
+    /// environment, so it must not take the service's address there: only
+    /// the address compiled in counts, and it has none. A debug build (the
+    /// native QA app) may be pointed at a sandbox at launch.
+    #[test]
+    fn a_release_build_ignores_an_address_given_at_launch() {
+        let launch = || Some("https://elsewhere.example.test".to_string());
+        assert_eq!(address(false, launch(), None), None, "the free build offers nothing whatever its environment says");
+        assert_eq!(address(false, launch(), Some("https://ai.example.test")).as_deref(), Some("https://ai.example.test"));
+        assert_eq!(address(true, launch(), Some("https://ai.example.test")).as_deref(), Some("https://elsewhere.example.test"));
+        assert_eq!(address(true, Some("  ".into()), Some("https://ai.example.test")).as_deref(), Some("https://ai.example.test"));
+        assert_eq!(address(true, None, None), None);
+        // And with no address there is no endpoint, account settings or not.
+        use crate::auth::cognito::{CognitoConfig, CognitoSession};
+        let with_accounts = Some(Arc::new(CognitoSession::new(Some(CognitoConfig { domain: "https://auth.example.test".into(), client_id: "client".into(), api_base: "https://api.example.test".into() }))));
+        assert!(endpoint_from(with_accounts, address(false, launch(), None)).is_none());
+        // The app asks with its own build kind, and not through the rule
+        // for the account settings, which the free build's launch can set.
+        let code = include_str!("jarvis_proxy.rs");
+        assert_eq!(code.matches(&format!("address(cfg!({}), std::env::var(", "debug_assertions")).count(), 1);
+        assert!(!code.contains(&format!("{}(\"JARVIS_AI_PROXY_URL\")", "runtime_env")));
+    }
+
+    /// The server may hold a reply for its whole time limit, sending only
+    /// keep-alive lines: the connection waits longer than that.
+    #[test]
+    fn the_connection_outwaits_the_servers_own_limit() {
+        assert!(READ_TIMEOUT > Duration::from_secs(300));
+        assert!(client().is_ok());
+    }
+
+    /// The oldest messages go first, the last one never, and what is left
+    /// opens with the user.
+    #[test]
+    fn a_history_is_trimmed_from_its_oldest_end() {
+        let message = |role: &str, bytes: usize| json!({ "role": role, "content": [{ "text": "x".repeat(bytes) }] });
+        let roles = |messages: &[Value]| messages.iter().map(|m| m["role"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        let mut short = vec![message("user", 10), message("assistant", 10), message("user", 10)];
+        trim_history(&mut short, 1_000);
+        assert_eq!(short.len(), 3, "a history that fits is left alone");
+
+        let mut long: Vec<Value> = (0..8).map(|i| message(if i % 2 == 0 { "user" } else { "assistant" }, 100_000)).chain([message("user", 5)]).collect();
+        trim_history(&mut long, 50_000);
+        assert_eq!(roles(&long), ["user", "assistant", "user"], "three fit beside the rest of the request; it opens with the user");
+        assert_eq!(long.last().unwrap()["content"][0]["text"], "xxxxx");
+
+        // The one being answered stays even when it alone is too large:
+        // the request is then refused before it is sent (`Endpoint::post`).
+        let mut huge = vec![message("user", 10), message("assistant", 10), message("user", 600_000)];
+        trim_history(&mut huge, 0);
+        assert_eq!(huge.len(), 1);
+        assert_eq!(huge[0]["content"][0]["text"].as_str().unwrap().len(), 600_000);
+    }
+
+    /// Mail sorting sends at most four requests at once on this wire; a
+    /// request of any other kind does not wait for one of its places.
+    #[tokio::test]
+    async fn mail_sorting_sends_a_few_requests_at_once() {
+        use crate::ai::wire_tests::{serve, Reply};
+        assert_eq!(SORT_REQUESTS_AT_ONCE, 4);
+        let done = || json!({"type": "done", "stopReason": "end_turn", "modelId": "m", "inputTokens": 1, "outputTokens": 1, "billedMicros": 1});
+        let reply = || Reply::sse(&[json!({"type": "delta", "text": "{}"}), done()]);
+        let server = serve(vec![reply(), reply()]).await;
+        let _offered = offer(&server.base);
+        let request = PlainRequest { system: "", user: "Subject: Invoice", json: false, max_tokens: 100, feature: Feature::MailSort };
+        let sort = JarvisWire::new(Feature::MailSort).unwrap();
+        let other = JarvisWire::new(Feature::MailAnalysis).unwrap();
+
+        // Every place taken, as by four sorting requests in flight.
+        let places = SORT_SLOTS.acquire_many(SORT_REQUESTS_AT_ONCE as u32).await.unwrap();
+        let waiting = tokio::time::timeout(Duration::from_millis(100), sort.complete(&request, UiLanguage::En)).await;
+        assert!(waiting.is_err(), "a fifth waits");
+        assert!(server.seen().is_empty(), "and is not sent meanwhile");
+        assert!(other.complete(&request, UiLanguage::En).await.is_ok(), "mail analysis does not wait");
+        drop(places);
+        assert!(sort.complete(&request, UiLanguage::En).await.is_ok());
+        assert_eq!(server.seen().iter().map(|seen| seen.body["workload"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["mail_analysis", "mail_sort"]);
     }
 
     /// Nothing is offered by default in a test, as in the free build; and
@@ -736,7 +976,7 @@ pub(crate) mod tests {
             assert!(en.contains(NAME) && zh.contains(NAME), "{code:?}");
             assert!(en.is_ascii(), "{code:?}: {en}");
             assert!(zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{code:?}: {zh}");
-            assert!(!zh.chars().any(|c| "嘅咗唔係冇啲喺嚟".contains(c)), "{code:?} is written Chinese: {zh}");
+            assert!(!zh.chars().any(|c| "嘅咗唔冇啲喺嚟".contains(c)), "{code:?} is written Chinese: {zh}");
         }
         assert!(crate::ai::failure::reason_text(Code::CreditUsed, NAME, "chat", None, UiLanguage::En).contains("trial credit is used up"));
         assert!(crate::ai::failure::reason_text(Code::SignedOut, NAME, "chat", None, UiLanguage::En).starts_with("Sign in"));

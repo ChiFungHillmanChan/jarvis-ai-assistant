@@ -64,6 +64,9 @@ pub enum Code {
     Suspended,
     /// JARVIS AI: the service is paused for everyone.
     Paused,
+    /// JARVIS AI: the conversation is larger than one request may be.
+    /// Nothing was sent.
+    TooLong,
     /// JARVIS AI: the server tried and could not answer (its models are
     /// unavailable, or the request failed on its side). Not the account's
     /// doing, and not sent again: the server already tried its other model.
@@ -327,6 +330,10 @@ pub(crate) fn reason_text(code: Code, name: &str, key: &str, status: Option<u16>
         Code::Paused => language.pick(
             format!("{name} is paused for now. Try again later, or use your own API key: open Settings, Your AI."),
             format!("{name} 目前暫停服務。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::TooLong => language.pick(
+            format!("This conversation is too long for {name}. Start a new chat, or shorten the message."),
+            format!("這段對話太長，{name} 無法處理。請開始新的對話，或縮短訊息。"),
         ),
         Code::Unavailable => language.pick(
             format!("{name} is not available just now. The problem is on our side, not with your account. Try again later, or use your own API key: open Settings, Your AI."),
