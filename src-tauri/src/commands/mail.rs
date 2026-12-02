@@ -124,7 +124,7 @@ async fn triage_untriaged_with(db: &Database, language: Option<&str>, typesafe_k
         Err(_) => None,
     };
     if typesafe.is_none() && chosen.is_none() {
-        return Err(crate::ai::NO_AI_CHOSEN.into());
+        return Err(crate::ai::no_ai_chosen(crate::ai::bedrock::UiLanguage::read(db)));
     }
     // Only the AI the user chose reads the mail, with the model chosen with
     // it (none: the latest JARVIS ships). OpenAI keeps its strict-schema path
