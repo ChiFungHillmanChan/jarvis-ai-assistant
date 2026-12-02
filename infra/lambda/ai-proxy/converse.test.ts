@@ -524,7 +524,7 @@ test('a signed-in user with no grant gets the automatic trial on their first req
   const { deps, calls } = fakeDeps(NEW_USER); const { out, sink } = fakeSink();
   await converse(deps, caller, body(), sink);
   assert.equal(calls.trialReads, 1, 'one strongly consistent re-read before writing');
-  assert.deepEqual(calls.trials, [{ userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: now.toISOString(), validUntil: '2026-12-15T04:00:00.000Z', createdAt: now.toISOString(), createdBy: 'auto-trial' }]);
+  assert.deepEqual(calls.trials, [{ userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-11-15T03:59:00.000Z', validUntil: '2026-12-15T04:00:00.000Z', createdAt: now.toISOString(), createdBy: 'auto-trial' }]);
   assert.equal(out.status, 200);
   assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 } });
   assert.equal(calls.meter[0].periodKey, 'gauto-trial');
@@ -554,6 +554,24 @@ test('two first requests at the same moment write one trial and both are served 
     assert.equal(out.status, 200);
     assert.deepEqual(out.events.at(-1).period, { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 });
   }
+});
+
+test('the first request that loses the trial write to a request with a later clock is still served', async () => {
+  const rows: any[] = [];
+  const shared = {
+    ...NEW_USER,
+    loadGrants: async () => rows.map(r => ({ ...r })),
+    createTrial: async (item: any) => { await null; if (rows.length > 0) return false; rows.push(item); return true; },
+  };
+  // The winner's clock is 250 ms ahead of the loser's.
+  const winner = fakeDeps({ ...shared, now: () => new Date(now.getTime() + 250) }); const w = fakeSink();
+  await converse(winner.deps, caller, body(), w.sink);
+  const loser = fakeDeps(shared); const l = fakeSink();
+  await converse(loser.deps, caller, body({ requestId: '2b4e28ba-2fa1-4d2b-a5e7-2c0d6f8b9a02' }), l.sink);
+  assert.equal(rows.length, 1);
+  assert.equal(w.out.status, 200);
+  assert.equal(l.out.status, 200, JSON.stringify(l.out.body));
+  assert.deepEqual(l.out.events.at(-1).period, { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 });
 });
 
 test('a trial user is still stopped by the global daily ceiling and by the kill switch', async () => {

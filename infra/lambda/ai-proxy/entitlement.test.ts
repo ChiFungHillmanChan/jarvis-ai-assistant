@@ -123,7 +123,7 @@ const day = 86_400_000;
 test('the automatic trial is US$1 of billed usage for 30 days, marked as made by the server', () => {
   assert.deepEqual(autoTrialGrant('u1', DEFAULT_CONFIG, now), {
     userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000,
-    validFrom: '2026-11-15T04:00:00.000Z', validUntil: '2026-12-15T04:00:00.000Z', createdAt: '2026-11-15T04:00:00.000Z', createdBy: 'auto-trial',
+    validFrom: '2026-11-15T03:59:00.000Z', validUntil: '2026-12-15T04:00:00.000Z', createdAt: '2026-11-15T04:00:00.000Z', createdBy: 'auto-trial',
   });
   assert.equal(AUTO_TRIAL_GRANT_ID, 'auto-trial');
   const custom = autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialCreditMicros: 250_000, autoTrialDays: 7 }, now);
@@ -176,6 +176,23 @@ test('two first requests at the same moment create one trial, and both see it', 
   assert.equal(t.rows.length, 1, 'one row');
   assert.deepEqual(a, t.rows);
   assert.deepEqual(b, t.rows);
+});
+
+test('the request that loses the write is still entitled, even when its clock reads earlier than the winner\'s', async () => {
+  // Two Lambdas never agree on the time to the millisecond: the winner here stamps the row 250 ms "after" the loser's now.
+  const t = fakeGrants();
+  const later = new Date(now.getTime() + 250);
+  const winner = await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, later, t.io);
+  const loser = await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io);
+  assert.equal(t.rows.length, 1);
+  assert.deepEqual(loser, winner);
+  for (const at of [later, now]) {
+    const plan = resolvePlan(undefined, loser, DEFAULT_CONFIG, at);
+    assert.deepEqual([plan.entitled, plan.state, plan.capMicros], [true, 'grant_trial', 1_000_000], at.toISOString());
+  }
+  // The margin covers clock differences only: the trial still ends 30 days after it was created.
+  assert.equal(Date.parse(t.rows[0].validUntil) - Date.parse(t.rows[0].createdAt), 30 * day);
+  assert.equal(Date.parse(t.rows[0].createdAt) - Date.parse(t.rows[0].validFrom), 60_000);
 });
 
 test('any earlier grant, even revoked or expired, means no automatic trial ever', async () => {

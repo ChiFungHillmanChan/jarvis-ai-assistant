@@ -28,7 +28,7 @@ exports.paymentTemplate = function paymentTemplate(extraContext = {}, extraProps
     userPool: cdk.aws_cognito.UserPool.fromUserPoolId(base, 'Pool', 'ap-southeast-1_fixture'),
     userPoolClient: cdk.aws_cognito.UserPoolClient.fromUserPoolClientId(base, 'Client', 'fixture-client'),
     aiTables: Object.fromEntries(['usage', 'period', 'grants', 'config'].map(k => [k, cdk.aws_dynamodb.Table.fromTableName(base, k, `fixture-ai-${k}`)])),
-    ...extraProps,
+    ...(typeof extraProps === 'function' ? extraProps(base, cdk) : extraProps),
   });
   return Template.fromStack(stack).toJSON();
 };

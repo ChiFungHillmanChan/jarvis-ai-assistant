@@ -60,6 +60,29 @@ test('with automatic trials on, the me function may put a grant and nothing else
   assert.deepEqual(grantsWrites(template), ['dynamodb:PutItem']);
 });
 
+test('the trial write also gets the encrypt permissions a customer-key grants table needs', () => {
+  // The fixture tables above have no key, so this one is built the way the Data stack builds it.
+  const template = paymentTemplate({}, (base: any, cdk: any) => ({
+    aiAutoTrial: true,
+    aiTables: {
+      ...Object.fromEntries(['usage', 'period', 'config'].map(k => [k, cdk.aws_dynamodb.Table.fromTableName(base, `keyed-${k}`, `fixture-ai-${k}`)])),
+      grants: new cdk.aws_dynamodb.Table(base, 'KeyedGrants', {
+        partitionKey: { name: 'userId', type: cdk.aws_dynamodb.AttributeType.STRING },
+        sortKey: { name: 'grantId', type: cdk.aws_dynamodb.AttributeType.STRING },
+        encryption: cdk.aws_dynamodb.TableEncryption.CUSTOMER_MANAGED,
+        encryptionKey: cdk.aws_kms.Key.fromKeyArn(base, 'GrantsKey', 'arn:aws:kms:ap-southeast-1:111111111111:key/fixture-grants'),
+      }),
+    },
+  }));
+  const role = meFunction(template).Properties.Role['Fn::GetAtt'][0];
+  const kmsActions = ofType(template, 'AWS::IAM::Policy')
+    .filter((p: any) => p.Properties.Roles.some((r: any) => r.Ref === role))
+    .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
+    .filter((s: any) => JSON.stringify(s.Resource).includes('key/fixture-grants'))
+    .flatMap((s: any) => (Array.isArray(s.Action) ? s.Action : [s.Action]));
+  for (const action of ['kms:Decrypt', 'kms:Encrypt', 'kms:GenerateDataKey*']) assert.ok(kmsActions.includes(action), `${action} in ${kmsActions.join(' ')}`);
+});
+
 test('without automatic trials the me function cannot write the grants table', () => {
   const template = paymentTemplate();
   assert.equal(meFunction(template).Properties.Environment.Variables.AI_AUTO_TRIAL, undefined);

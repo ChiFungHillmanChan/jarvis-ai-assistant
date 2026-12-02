@@ -106,6 +106,7 @@ export function denial(plan: Plan, usedMicros: number, paused: boolean): Denial 
 }
 
 export const AUTO_TRIAL_GRANT_ID = 'auto-trial';
+const AUTO_TRIAL_CLOCK_MARGIN_MS = 60_000;
 
 /** A row of the grants table. It holds grant facts only: never an email, a name or any content. */
 export type GrantItem = Grant & { userId: string };
@@ -113,10 +114,13 @@ export type GrantItem = Grant & { userId: string };
 /** The one automatic trial a user can ever have, or null when automatic trials are off. */
 export function autoTrialGrant(userId: string, config: AiConfig, now: Date): GrantItem | null {
   if (!(config.autoTrialCreditMicros > 0)) return null;
-  const at = now.toISOString();
+  const at = now.getTime();
   return {
     userId, grantId: AUTO_TRIAL_GRANT_ID, type: 'trial', creditMicros: config.autoTrialCreditMicros,
-    validFrom: at, validUntil: new Date(now.getTime() + config.autoTrialDays * 86_400_000).toISOString(), createdAt: at, createdBy: AUTO_TRIAL_GRANT_ID,
+    // Valid from a minute earlier: a parallel request on another Lambda, whose clock reads slightly behind, must find the trial already valid.
+    validFrom: new Date(at - AUTO_TRIAL_CLOCK_MARGIN_MS).toISOString(),
+    validUntil: new Date(at + config.autoTrialDays * 86_400_000).toISOString(),
+    createdAt: now.toISOString(), createdBy: AUTO_TRIAL_GRANT_ID,
   };
 }
 
