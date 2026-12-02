@@ -50,10 +50,25 @@ export function installWorkspacePreview() {
   // Add &jarvis for the JARVIS AI option, where the sign-in and its test succeed; &jarvis=refused for an
   // account the service refuses, &jarvis=unavailable for one it has nothing for, &jarvis=unfinished for a
   // sign-in the browser never finishes, &jarvis=expired for someone signed in whose session the service no
-  // longer accepts. Cancel sign-in ends the wait. No server is asked.
+  // longer accepts. Cancel sign-in ends the wait. No server is asked. &jarvis=credit is someone signed in
+  // with sample credit (an allowance partly used, two top-ups, a notice), for Settings, Usage; its top-up
+  // buttons reach no service.
   const jarvisAi = homeFlags.get('jarvis');
   let jarvisAiExpired = jarvisAi === 'expired';
-  let jarvisAiSignedIn = jarvisAiExpired;
+  let jarvisAiSignedIn = jarvisAiExpired || jarvisAi === 'credit';
+  const at = (days: number) => `${shift(days)}T04:00:00.000Z`;
+  const jarvisAiCredit = jarvisAi !== 'credit' ? null : {
+    entitled: true, state: 'complimentary', used_micros: 15_800_000, cap_micros: 20_000_000, paused: false, period_ends_at: at(20),
+    balance: { usd_micros: 8_102_564, hkd: '63.20' },
+    allowance: { included_usd_micros: 20_000_000, used_usd_micros: 15_800_000, resets_at: at(20), hkd_rate: '7.8000', included_hkd: '156.00', used_hkd: '123.24', remaining_hkd: '32.76' },
+    lots: [
+      { id: 'sample-lot-1', hkd_paid: '50.00', remaining_usd_micros: 1_692_308, remaining_hkd: '13.20', purchased_at: at(-40), expires_at: at(325), status: 'active' },
+      { id: 'sample-lot-2', hkd_paid: '50.00', remaining_usd_micros: 6_410_256, remaining_hkd: '50.00', purchased_at: at(-3), expires_at: at(362), status: 'active' },
+    ],
+    debt_usd_micros: 0, debt_hkd: '0.00',
+    usage_by_feature: { chat: { requests: 12, billed_usd_micros: 13_080, billed_hkd: '0.10' }, mail_sort: { requests: 240, billed_usd_micros: 9_600, billed_hkd: '0.07' }, voice: { requests: 1, billed_usd_micros: 1_090, billed_hkd: '0.01' } },
+    notices: [{ kind: 'expiry', at: at(-9), lot_id: 'sample-lot-0', hkd: '4.10', taken_hkd: '0.00', debt_usd_micros: 0, debt_hkd: '0.00' }],
+  };
   // A refused test request as the backend sends it (ai/failure.rs): its sentence in the interface language.
   const jarvisAiRefused = (code: string, en: string, zh: string) => JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code, provider_reason: null, message: saved.ui_locale === 'zh-HK' ? zh : en } } });
   let endSignIn: (() => void) | null = null;
@@ -119,7 +134,16 @@ export function installWorkspacePreview() {
     switch (command) {
       case 'check_onboarding_status': return !firstRun;
       case 'account_status': return { available: false, signed_in: false, email: null, tier: null, subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false };
-      case 'jarvis_ai_status': return { offered: jarvisAi !== null && !(jarvisAi === 'unavailable' && jarvisAiSignedIn), signed_in: jarvisAiSignedIn, in_use: currentAiValue?.provider === 'jarvis_ai', credit: null };
+      case 'jarvis_ai_status': return { offered: jarvisAi !== null && !(jarvisAi === 'unavailable' && jarvisAiSignedIn), signed_in: jarvisAiSignedIn, in_use: currentAiValue?.provider === 'jarvis_ai', credit: jarvisAiCredit };
+      case 'jarvis_ai_usage': return { items: [
+        { request_id: 'sample-request-2', time: at(0), feature: 'chat', model: 'sample-model', input_tokens: 1000, output_tokens: 500, billed_usd_micros: 1_090, billed_hkd: '0.01', status: 'ok', funding_source: 'allowance', allowance_usd_micros: 1_090, topup_usd_micros: 0, debt_usd_micros: 0, estimated: false },
+        { request_id: 'sample-request-1', time: at(-1), feature: 'mail_sort', model: 'sample-model', input_tokens: 320, output_tokens: 12, billed_usd_micros: 40, billed_hkd: '0.00', status: 'ok', funding_source: 'topup', allowance_usd_micros: 0, topup_usd_micros: 40, debt_usd_micros: 0, estimated: false },
+      ], next_cursor: null };
+      case 'jarvis_ai_billing_history': return { items: [
+        { kind: 'purchase', at: at(-3), hkd: '50.00', usd_micros: 6_410_256 },
+        { kind: 'expiry', at: at(-9), hkd: '4.10', usd_micros: 525_641 },
+        { kind: 'purchase', at: at(-40), hkd: '50.00', usd_micros: 6_410_256 },
+      ], next_cursor: null };
       case 'account_sign_in':
         // The backend ends a cancelled sign-in and one it gave up waiting for the same way.
         await new Promise<void>((done, cancelled) => { const wait = setTimeout(jarvisAi === 'unfinished' ? () => cancelled('sign_in_cancelled') : done, 2500); endSignIn = () => { clearTimeout(wait); cancelled('sign_in_cancelled'); }; }).finally(() => { endSignIn = null; });
