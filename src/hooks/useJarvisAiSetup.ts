@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { NOT_SIGNED_IN, SIGN_IN_CANCELLED } from '../lib/account.ts';
 import { chooseAi, type CurrentAi } from '../lib/ai-choice.ts';
 import { errorLine } from '../lib/ai-error.ts';
-import { NOT_OFFERED, refusalLine, signInAndUse, status as readStatus, type JarvisAiStatus } from '../lib/jarvis-ai-service.ts';
+import { NOT_OFFERED, cancelSignIn, refusalLine, signInAndUse, signInCancelled, status as readStatus, type JarvisAiStatus } from '../lib/jarvis-ai-service.ts';
 import { jarvisAiAvailable } from '../settings/ai-choice.ts';
 
 type Text = (en: string, zh: string) => string;
@@ -49,11 +49,17 @@ export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (err
     if (live.current) void read();
   }
 
-  /** Stops waiting for the browser. A sign-in finished later signs the account in and chooses nothing. */
+  /**
+   * Cancels the wait for the browser: the screen can be used again at once
+   * and the backend lets go of the sign-in. The attempt no longer counts, so what
+   * it ends with is neither shown nor chosen, a sign-in finished anyway
+   * included.
+   */
   function cancel() {
     if (now.current !== 'sign-in') return;
     attempt.current++;
     go(null);
+    void cancelSignIn().catch(() => {});
   }
 
   return { offered: jarvisAiAvailable(status), signedIn: status.signed_in, step, use, cancel };
@@ -61,10 +67,12 @@ export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (err
 
 /**
  * The line for an attempt that was refused: the service module's for its
- * own refusals, a sign-in the browser never finished among them; any other
- * error as the AI step words it (the backend's sentence for a refused test).
+ * own refusals; any other error as the AI step words it (the backend's
+ * sentence for a refused test). A sign-in the user cancelled on this screen
+ * never gets here (`cancel`), so one that ended as cancelled is the wait
+ * for the browser running out: the sign-in did not finish.
  */
 export function setupFailureLine(error: unknown, text: Text): string {
-  const reason = String(error) === SIGN_IN_CANCELLED ? NOT_SIGNED_IN : error;
+  const reason = signInCancelled(error) ? NOT_SIGNED_IN : error;
   return refusalLine(reason, text) ?? errorLine(reason, text);
 }

@@ -197,7 +197,7 @@ test('a refusal chooses nothing, tells the wizard nothing and leaves the screen 
   }
 });
 
-test('Cancel stops the wait for the browser: a sign-in finished later chooses nothing', async () => {
+test('Cancel ends the sign-in in the backend too, and what the user cancelled is not an error', async () => {
   const screen = await mount(SIGNED_OUT);
   void screen.hook().use();
   await settle();
@@ -205,6 +205,26 @@ test('Cancel stops the wait for the browser: a sign-in finished later chooses no
   assert.equal(screen.hook().step, 'sign-in');
   flushSync(() => screen.hook().cancel());
   assert.equal(screen.hook().step, null, 'the screen is free at once');
+  assert.equal(count('account_cancel_sign_in'), 1, 'the backend is told, so its wait and its port are let go');
+  await answer('account_cancel_sign_in', null);
+  // The backend ends the wait with the value it also uses when the wait runs out.
+  await refuse('account_sign_in', 'sign_in_cancelled');
+  assert.equal(count('choose_ai'), 0);
+  assert.deepEqual([screen.used, screen.failed], [[], []], 'the user pressed Cancel here: no line');
+  assert.equal(setupFailureLine('sign_in_cancelled', en), 'Sign-in did not finish. Please try again.', 'the same value with no Cancel pressed is the wait running out (the refusals test above)');
+  screen.unmount();
+  pending.length = 0;
+});
+
+test('a sign-in that finishes after Cancel chooses nothing, whatever the backend did with the cancel', async () => {
+  const screen = await mount(SIGNED_OUT);
+  void screen.hook().use();
+  await settle();
+  await answer('jarvis_ai_status', SIGNED_OUT);
+  flushSync(() => screen.hook().cancel());
+  // The cancel could not be delivered: the screen stays free and nothing is reported.
+  await refuse('account_cancel_sign_in', 'no such command');
+  assert.equal(screen.hook().step, null);
   await answer('account_sign_in', ACCOUNT);
   await answer('jarvis_ai_status', SIGNED_IN);
   await settle();
@@ -213,7 +233,7 @@ test('Cancel stops the wait for the browser: a sign-in finished later chooses no
   screen.unmount();
   pending.length = 0;
 
-  // Once the test request is out it is not abandoned: its answer is reported.
+  // Once the test request is out it is not abandoned: no cancel is sent, and its answer is reported.
   sent.length = 0;
   const testing = await mount(SIGNED_IN);
   void testing.hook().use();
@@ -221,6 +241,7 @@ test('Cancel stops the wait for the browser: a sign-in finished later chooses no
   await answer('jarvis_ai_status', SIGNED_IN);
   flushSync(() => testing.hook().cancel());
   assert.equal(testing.hook().step, 'test');
+  assert.equal(count('account_cancel_sign_in'), 0);
   await answer('choose_ai', JARVIS_AI);
   assert.deepEqual(testing.used, [JARVIS_AI]);
   testing.unmount();
