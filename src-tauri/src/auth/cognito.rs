@@ -943,6 +943,9 @@ impl CognitoSession {
     async fn sign_in_with(&self, provider: Option<&str>, ports: &[u16], open: &Browser) -> Result<AccountStatus, AccountError> {
         let cfg = self.config()?.clone();
         let generation = self.begin_auth_transition();
+        // A sign-in still waiting can no longer finish (the generation just
+        // moved on): end it, so it lets go of its port now.
+        self.cancel_sign_in();
         let cancelled = self.wait_for_cancel();
         let flow = async {
             let mut result = self.run_browser_flow(&cfg, provider, ports, open).await;
@@ -1399,6 +1402,38 @@ mod tests {
         assert_eq!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).as_deref(), Ok("kept-refresh"));
         assert_eq!(session.access_token().await, Ok("kept-access".to_string()));
         assert!(!session.cancel_sign_in(), "nothing is left waiting");
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+    }
+
+    /// A sign-in started while an older one still waits (its tab was closed,
+    /// and nobody pressed cancel) ends the older one: it could no longer
+    /// finish, and it would have held its port to the deadline. The new one
+    /// goes on to complete.
+    #[tokio::test]
+    async fn a_new_sign_in_ends_an_older_one_that_still_waits() {
+        let _guard = plan_guard();
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+        let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        let server = tokio::spawn(fake_server(token_listener, vec![(200, "OK", r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#.to_string())]));
+        let closed = free_port().await;
+        let session = std::sync::Arc::new(CognitoSession::new(Some(CognitoConfig { domain: format!("http://127.0.0.1:{token_port}"), client_id: "client123".into(), api_base: format!("http://127.0.0.1:{closed}") })));
+
+        let older_port = free_port().await;
+        let (older, mut older_pages) = start_sign_in(&session, older_port);
+        older_pages.recv().await.expect("the older sign-in is waiting");
+
+        let port = free_port().await;
+        let (newer, mut pages) = start_sign_in(&session, port);
+        let state = state_of(&pages.recv().await.expect("the newer sign-in is waiting"));
+        assert_eq!(ended(older).await, Err(AccountError::Failed(SIGN_IN_CANCELLED.to_string())));
+        freed(older_port).await;
+        assert!(!newer.is_finished(), "the newer one was not ended with it");
+
+        send_and_drain(port, &req(&format!("/callback?code=good-code&state={state}"))).await;
+        assert!(ended(newer).await.expect("signed in").signed_in);
+        assert_eq!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).as_deref(), Ok("new-refresh"));
+        server.await.unwrap();
         let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
     }
 
