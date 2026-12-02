@@ -201,7 +201,7 @@ export default function ChooseAi({ onChosen, onBusyChange, onJarvisAiOffered }: 
     onChosen?.(chosen);
   }
   function chooseJarvisAi() {
-    if (jarvis.step) return;
+    if (jarvis.step || jarvis.checking) return;
     setError(''); setNotice(''); setJarvisError('');
     void jarvis.use();
   }
@@ -237,7 +237,7 @@ export default function ChooseAi({ onChosen, onBusyChange, onJarvisAiOffered }: 
         : text('No API key needed. Sign in with a JARVIS account, and JARVIS tests that the account can use it.', '無須 API 密鑰。以 JARVIS 帳戶登入後，JARVIS 會測試該帳戶能否使用。')}</p>
       <p className="setup-hint" role="note">{disclosure(text)}</p>
       <div className="setup-actions">
-        <button ref={jarvisButton} type="button" className="setup-primary" disabled={!!ownBusy} aria-disabled={!!jarvis.step || undefined} aria-describedby="choose-ai-jarvis-about" onClick={chooseJarvisAi}>{actionLabel(jarvis.signedIn, text)}</button>
+        <button ref={jarvisButton} type="button" className="setup-primary" disabled={!!ownBusy} aria-disabled={!!jarvis.step || jarvis.checking || undefined} aria-describedby="choose-ai-jarvis-about" onClick={chooseJarvisAi}>{actionLabel(jarvis.signedIn, text)}</button>
         {jarvis.step === 'sign-in' && <button type="button" onClick={cancelJarvisSignIn}>{text('Cancel sign-in', '取消登入')}</button>}
       </div>
       {jarvis.step && <div role="status">

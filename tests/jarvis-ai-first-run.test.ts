@@ -29,7 +29,11 @@ const { useJarvisAiSetup, setupFailureLine } = await import('../src/hooks/useJar
 const { NOT_AVAILABLE, NOT_OFFERED, actionLabel, offered, status } = await import('../src/lib/jarvis-ai-service.ts');
 const { jarvisAiAvailable } = await import('../src/settings/ai-choice.ts');
 
-beforeEach(() => { pending.length = 0; sent.length = 0; });
+// What the hook writes to the console for a tester's report.
+const warned: unknown[][] = [];
+console.warn = (...said: unknown[]) => { warned.push(said); };
+
+beforeEach(() => { pending.length = 0; sent.length = 0; warned.length = 0; });
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 20));
 /** The oldest call of this command still waiting, taken off the list. */
@@ -187,6 +191,7 @@ test('a refusal chooses nothing, tells the wizard nothing and leaves the screen 
   await answer('jarvis_ai_status', NONE_FOR_ACCOUNT);
   assert.deepEqual([count('choose_ai'), none.used.length, none.hook().step], [0, 0, null]);
   assert.deepEqual([none.failed, none.during], [[NOT_AVAILABLE], ['sign-in']]);
+  assert.deepEqual(warned.splice(0), [['JARVIS AI setup failed', NOT_AVAILABLE]], 'what failed can be found in a tester\'s report');
   await answer('jarvis_ai_status', NONE_FOR_ACCOUNT);
   assert.equal(none.hook().offered, false, 'the option leaves with the offer; the line stays with the screen');
   none.unmount();
@@ -201,6 +206,8 @@ test('a refusal chooses nothing, tells the wizard nothing and leaves the screen 
   assert.equal(count('choose_ai'), 1, 'tried once, never again on its own');
   assert.deepEqual([credit.used.length, credit.hook().step], [0, null]);
   assert.deepEqual([credit.failed, credit.during], [[NO_CREDIT], ['test']]);
+  assert.deepEqual(warned, [['JARVIS AI setup failed', NO_CREDIT]]);
+  assert.equal(credit.hook().checking, false);
   assert.deepEqual(args('jarvis_ai_status'), { refresh: false }, 'the status as the app holds it: the account is still signed in');
   await answer('jarvis_ai_status', SIGNED_IN);
   assert.equal(credit.hook().offered, true, 'still there to try later');
@@ -231,8 +238,14 @@ test('a session the service no longer accepts: the server is asked, and the opti
   assert.equal(setupFailureLine(screen.failed[0], en, screen.during[0]), 'Please sign in to your JARVIS account again.');
   // What the app holds may still say "signed in": the server is asked, and it ends a session it does not accept.
   assert.deepEqual(args('jarvis_ai_status'), { refresh: true });
+  // Until it answers the button still reads "Use JARVIS AI", so it cannot be pressed.
+  assert.deepEqual([screen.hook().signedIn, screen.hook().checking], [true, true]);
+  sent.length = 0;
+  void screen.hook().use();
+  await settle();
+  assert.deepEqual([sent, screen.hook().step, screen.failed.length], [[], null, 1], 'nothing starts');
   await answer('jarvis_ai_status', SIGNED_OUT);
-  assert.deepEqual([screen.hook().offered, screen.hook().signedIn], [true, false]);
+  assert.deepEqual([screen.hook().offered, screen.hook().signedIn, screen.hook().checking], [true, false, false]);
   assert.equal(actionLabel(screen.hook().signedIn, en), 'Sign in to use JARVIS AI');
   // Pressing it again opens the browser.
   void screen.hook().use();
@@ -240,6 +253,62 @@ test('a session the service no longer accepts: the server is asked, and the opti
   assert.equal(screen.hook().step, 'sign-in');
   await answer('jarvis_ai_status', SIGNED_OUT);
   assert.equal(count('account_sign_in'), 1);
+  screen.unmount();
+  pending.length = 0;
+});
+
+test('the step follows what happens: signed in by what the screen last read, signed out by the fresh read', async () => {
+  // Cancel works whenever a browser sign-in is really running.
+  const screen = await mount(SIGNED_IN);
+  void screen.hook().use();
+  await settle();
+  assert.equal(screen.hook().step, 'test', 'as far as the screen knows');
+  await answer('jarvis_ai_status', SIGNED_OUT);
+  assert.deepEqual([screen.hook().step, count('account_sign_in')], ['sign-in', 1], 'the browser is open: the step says so, and Cancel is there');
+  flushSync(() => screen.hook().cancel());
+  assert.deepEqual([screen.hook().step, count('account_cancel_sign_in')], [null, 1]);
+  await answer('account_cancel_sign_in', null);
+  await refuse('account_sign_in', 'sign_in_cancelled');
+  assert.deepEqual([count('choose_ai'), screen.used, screen.failed], [0, [], []]);
+  screen.unmount();
+  pending.length = 0;
+
+  // Leaving the screen ends that sign-in too.
+  sent.length = 0;
+  const left = await mount(SIGNED_IN);
+  void left.hook().use();
+  await settle();
+  await answer('jarvis_ai_status', SIGNED_OUT);
+  left.unmount();
+  assert.equal(count('account_cancel_sign_in'), 1);
+  pending.length = 0;
+
+  // The wait running out, and what the backend says in English only, read as on any sign-in.
+  for (const raw of ['sign_in_cancelled', ...SIGN_IN_FAILURES]) {
+    sent.length = 0;
+    const waited = await mount(SIGNED_IN);
+    void waited.hook().use();
+    await settle();
+    await answer('jarvis_ai_status', SIGNED_OUT);
+    await refuse('account_sign_in', raw);
+    assert.deepEqual([waited.failed, waited.during, waited.hook().step], [[raw], ['sign-in'], null], raw);
+    assert.equal(setupFailureLine(waited.failed[0], zh, waited.during[0]), '登入未完成，請再試一次。', raw);
+    waited.unmount();
+    pending.length = 0;
+  }
+});
+
+test('Cancel before the browser opens: it never opens', async () => {
+  const screen = await mount(SIGNED_OUT);
+  void screen.hook().use();
+  await settle();
+  assert.equal(screen.hook().step, 'sign-in');
+  // The status the sign-in starts from has not been answered yet.
+  flushSync(() => screen.hook().cancel());
+  await answer('jarvis_ai_status', SIGNED_OUT);
+  await settle();
+  assert.deepEqual([count('account_sign_in'), count('choose_ai'), screen.used, screen.failed, screen.hook().step], [0, 0, [], [], null]);
+  assert.deepEqual(warned, [], 'what the user cancelled is not a failure');
   screen.unmount();
   pending.length = 0;
 });
@@ -356,12 +425,14 @@ test('every refusal has its line in both languages, and none sends a first-run u
   const account = ['JARVIS AI cannot be used with this account right now. You can use your own API key below.', '這個帳戶目前未能使用 JARVIS AI。你可在下方使用自己的 API 密鑰。'];
   const service = ['JARVIS AI is temporarily unavailable. You can use your own API key below, or try again later.', 'JARVIS AI 暫時未能使用。你可在下方使用自己的 API 密鑰，或稍後再試。'];
   const other = ['JARVIS AI could not be tested just now. You can use your own API key below, or try again later.', '目前未能測試 JARVIS AI。你可在下方使用自己的 API 密鑰，或稍後再試。'];
+  // The request never left this Mac: an own key would not get through either.
+  const network = ['Could not reach JARVIS AI. Check the network connection and try again.', '未能連接 JARVIS AI。請檢查網絡連線後再試。'];
   const lines: Record<Refusal, readonly string[]> = {
     signed_out: ['Please sign in to your JARVIS account again.', '請重新登入 JARVIS 帳戶。'],
     not_entitled: account, credit_used: account, cap_reached: account,
     suspended: ['This account cannot use JARVIS AI. You can use your own API key below.', '這個帳戶不能使用 JARVIS AI。你可在下方使用自己的 API 密鑰。'],
     paused: service, unavailable: service,
-    rate_limited: other, unreachable: other,
+    rate_limited: other, unreachable: network,
   };
   for (const code of Object.keys(SENTENCES) as Refusal[]) {
     assert.deepEqual([setupFailureLine(refusal(code), en, 'test'), setupFailureLine(refusal(code, true), zh, 'test')], lines[code], code);
@@ -371,10 +442,14 @@ test('every refusal has its line in both languages, and none sends a first-run u
       assert.doesNotMatch(line, /US\$|HK\$|\bfree\b|免費|trial|試用|credit|額度|allowance|period|本期/i, code);
       assert.doesNotMatch(line, /[嘅咗唔冇啲喺嚟]/, code);
     }
-    if (code !== 'signed_out') assert.match(lines[code].join(' '), /your own API key below.*在下方使用自己的 API 密鑰/, code);
+    if (code !== 'signed_out' && code !== 'unreachable') assert.match(lines[code].join(' '), /your own API key below.*在下方使用自己的 API 密鑰/, code);
   }
-  // Anything else that ended the test is shown as the AI step shows it.
-  assert.equal(setupFailureLine('network down', en, 'test'), 'network down');
+  // The wait for the browser running out reads the same whatever the step was.
+  assert.deepEqual([setupFailureLine('sign_in_cancelled', en, 'test'), setupFailureLine('sign_in_cancelled', zh, 'test')], ['Sign-in did not finish. Please try again.', '登入未完成，請再試一次。']);
+  // Anything else is never shown as it came: the backend's words may be in one language only.
+  for (const raw of ['network down', '未能讀取所選 AI。', new Error('no such command')]) {
+    assert.deepEqual([setupFailureLine(raw, en, 'test'), setupFailureLine(raw, zh, 'test')], other, String(raw));
+  }
 });
 
 test('the button says what pressing it does, in the words Settings uses', () => {
@@ -397,7 +472,7 @@ test('the option is drawn only when offered, once, above the services a key is b
   assert.ok(option.includes('<h3 id="choose-ai-jarvis-name">JARVIS AI</h3>'));
   // A button of its own, not one more radio of the key list.
   // Unavailable while an own key is tested; while its own work runs it is dimmed and keeps the keyboard focus.
-  assert.match(option, /<button ref=\{jarvisButton\} type="button" className="setup-primary" disabled=\{!!ownBusy\} aria-disabled=\{!!jarvis\.step \|\| undefined\} aria-describedby="choose-ai-jarvis-about" onClick=\{chooseJarvisAi\}>\{actionLabel\(jarvis\.signedIn, text\)\}<\/button>/);
+  assert.match(option, /<button ref=\{jarvisButton\} type="button" className="setup-primary" disabled=\{!!ownBusy\} aria-disabled=\{!!jarvis\.step \|\| jarvis\.checking \|\| undefined\} aria-describedby="choose-ai-jarvis-about" onClick=\{chooseJarvisAi\}>\{actionLabel\(jarvis\.signedIn, text\)\}<\/button>/);
   assert.doesNotMatch(option, /type="radio"/);
   assert.match(option, /<p className="setup-hint" role="note">\{disclosure\(text\)\}<\/p>/, 'what it sends where, in the service module\'s words');
   // Waiting for the browser can be given up; nothing else can.
@@ -449,7 +524,7 @@ test('JARVIS AI and an own key finish the same way: one piece of code tells the 
   // The own key's test ends in it, and so does the hook (the first test above).
   assert.match(chooseAi, /if \(!mounted\.current\) return;\n {6}used\(chosen\);/);
   // A new attempt starts from a clean line, as an own key's test does.
-  assert.match(chooseAi, /function chooseJarvisAi\(\) \{\n {4}if \(jarvis\.step\) return;\n {4}setError\(''\); setNotice\(''\); setJarvisError\(''\);\n {4}void jarvis\.use\(\);\n {2}\}/);
+  assert.match(chooseAi, /function chooseJarvisAi\(\) \{\n {4}if \(jarvis\.step \|\| jarvis\.checking\) return;\n {4}setError\(''\); setNotice\(''\); setJarvisError\(''\);\n {4}void jarvis\.use\(\);\n {2}\}/);
 });
 
 test('both wizards mount the same step, with nothing that could turn the option off in one of them', () => {
