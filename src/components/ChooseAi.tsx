@@ -109,12 +109,19 @@ export default function ChooseAi({ onChosen, onBusyChange, onJarvisAiOffered }: 
   const [ownBusy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  // What came of a JARVIS AI attempt is said at its option, not below the key.
+  const [jarvisError, setJarvisError] = useState('');
   const [moreOpen, setMoreOpen] = useState(false);
   const { consentNeeded, setConsentNeeded, googleNote } = useAiConsent(current);
   const mounted = useRef(true);
   const catalog = useAiModels();
-  const jarvis = useJarvisAiSetup(used, e => setError(setupFailureLine(e, text)));
-  const busy = ownBusy || (jarvis.step === 'sign-in' ? text('Signing in', '登入中') : jarvis.step === 'test' ? text('Testing', '測試中') : '');
+  const jarvis = useJarvisAiSetup(used, (e, during) => setJarvisError(setupFailureLine(e, text, during)));
+  const jarvisButton = useRef<HTMLButtonElement>(null);
+  const jarvisAlert = useRef<HTMLParagraphElement>(null);
+  const jarvisBusy = jarvis.step === 'sign-in' ? text('Signing in', '登入中') : jarvis.step === 'test' ? text('Testing', '測試中') : '';
+  // While JARVIS AI signs in or is tested, the key list and the wizard's own buttons wait, as during an own key's test.
+  const busy = ownBusy || jarvisBusy;
+  const jarvisChosen = current?.provider === 'jarvis_ai';
 
   useEffect(() => {
     mounted.current = true;
@@ -133,6 +140,8 @@ export default function ChooseAi({ onChosen, onBusyChange, onJarvisAiOffered }: 
   }, []);
   useEffect(() => { onBusyChange?.(!!busy); }, [busy]);
   useEffect(() => { onJarvisAiOffered?.(jarvis.offered); }, [jarvis.offered]);
+  // The option left with a refusal (no JARVIS AI for the account) and its button had the focus: it goes to the line that says so.
+  useEffect(() => { if (!jarvis.offered && jarvisError) jarvisAlert.current?.focus(); }, [jarvis.offered]);
 
   const offered = setupOptions(catalog);
   const chosen = offered.find(choice => choice.option === option);
@@ -187,14 +196,19 @@ export default function ChooseAi({ onChosen, onBusyChange, onJarvisAiOffered }: 
   }
   /** A choice passed its test and was saved, an own key's or JARVIS AI's: the screen and the wizard are told the same way. */
   function used(chosen: CurrentAi) {
-    setCurrent(chosen); setApiKey(''); setConsent(false);
+    setCurrent(chosen); setApiKey(''); setConsent(false); setJarvisError('');
     setNotice(chosenNotice(chosen, text));
     onChosen?.(chosen);
   }
   function chooseJarvisAi() {
     if (jarvis.step) return;
-    setError(''); setNotice('');
+    setError(''); setNotice(''); setJarvisError('');
     void jarvis.use();
+  }
+  /** The Cancel button goes with the wait: the keyboard focus returns to the option's own button. */
+  function cancelJarvisSignIn() {
+    jarvis.cancel();
+    jarvisButton.current?.focus();
   }
 
   const { main, more } = splitSetupOptions(offered);
@@ -218,14 +232,21 @@ export default function ChooseAi({ onChosen, onBusyChange, onJarvisAiOffered }: 
     {/* While its own work runs the button is dimmed, not disabled: the keyboard focus stays on it, next to Cancel. */}
     {jarvis.offered && <section className="choose-ai-jarvis" aria-labelledby="choose-ai-jarvis-name">
       <h3 id="choose-ai-jarvis-name">JARVIS AI</h3>
-      <p id="choose-ai-jarvis-about">{text('No API key needed. Sign in with a JARVIS account, and JARVIS tests that the account can use it.', '無須 API 密鑰。以 JARVIS 帳戶登入後，JARVIS 會測試該帳戶能否使用。')}</p>
+      <p id="choose-ai-jarvis-about">{jarvis.signedIn
+        ? text('No API key needed. JARVIS tests that your account can use it.', '無須 API 密鑰。JARVIS 會測試你的帳戶能否使用。')
+        : text('No API key needed. Sign in with a JARVIS account, and JARVIS tests that the account can use it.', '無須 API 密鑰。以 JARVIS 帳戶登入後，JARVIS 會測試該帳戶能否使用。')}</p>
       <p className="setup-hint" role="note">{disclosure(text)}</p>
       <div className="setup-actions">
-        <button type="button" className="setup-primary" disabled={!!ownBusy} aria-disabled={!!jarvis.step || undefined} aria-describedby="choose-ai-jarvis-about" onClick={chooseJarvisAi}>{actionLabel(jarvis.signedIn, text)}</button>
-        {jarvis.step === 'sign-in' && <button type="button" onClick={jarvis.cancel}>{text('Cancel sign-in', '取消登入')}</button>}
+        <button ref={jarvisButton} type="button" className="setup-primary" disabled={!!ownBusy} aria-disabled={!!jarvis.step || undefined} aria-describedby="choose-ai-jarvis-about" onClick={chooseJarvisAi}>{actionLabel(jarvis.signedIn, text)}</button>
+        {jarvis.step === 'sign-in' && <button type="button" onClick={cancelJarvisSignIn}>{text('Cancel sign-in', '取消登入')}</button>}
       </div>
-      {jarvis.step === 'sign-in' && <p className="setup-hint">{t('signingIn')}</p>}
+      {jarvis.step && <div role="status">
+        <p>{jarvisBusy}…</p>
+        {jarvis.step === 'sign-in' && <p className="setup-hint">{t('signingIn')}</p>}
+      </div>}
     </section>}
+    {jarvisError && <p ref={jarvisAlert} tabIndex={-1} className="setup-error choose-ai-jarvis-said" role="alert">{jarvisError}</p>}
+    {notice && jarvisChosen && <p className="setup-notice choose-ai-jarvis-said" role="status">{notice}</p>}
     <fieldset className="choose-ai-options" disabled={!!busy}>
       <legend>{text('Your AI', '你的 AI')}</legend>
       {main.map(radio)}
@@ -264,8 +285,8 @@ export default function ChooseAi({ onChosen, onBusyChange, onJarvisAiOffered }: 
       <TestConsent option={option} name={name} consent={consent} disabled={!!busy} onChange={setConsent} />
       <button type="button" className="setup-primary" disabled={!ready || !!busy} onClick={testAndUse}>{text('Test and use this AI', '測試並使用這個 AI')}</button>
     </div>}
-    {busy && <p role="status">{busy}…</p>}
+    {ownBusy && <p role="status">{ownBusy}…</p>}
     {error && <p className="setup-error" role="alert">{error}</p>}
-    {notice && <p className="setup-notice" role="status">{notice}</p>}
+    {notice && !jarvisChosen && <p className="setup-notice" role="status">{notice}</p>}
   </div>;
 }
