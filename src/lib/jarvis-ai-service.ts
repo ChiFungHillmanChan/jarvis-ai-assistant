@@ -17,7 +17,7 @@ type Text = (en: string, zh: string) => string;
 export interface JarvisAiCredit {
   /** Whether the account may use JARVIS AI now. */
   entitled: boolean;
-  /** "trial", "pro", "grant_trial", "complimentary", "suspended" or "none". */
+  /** "grant_trial", "complimentary", "suspended" or "none" today. */
   state: string;
   used_micros: number;
   cap_micros: number;
@@ -28,6 +28,7 @@ export interface JarvisAiCredit {
 
 /** Mirrors commands::ai_choice::JarvisAiStatus. */
 export interface JarvisAiStatus {
+  /** False in a build without it, and when the server reports none for this account. */
   offered: boolean;
   signed_in: boolean;
   /** JARVIS AI is the one AI in use. */
@@ -35,6 +36,9 @@ export interface JarvisAiStatus {
   /** Null when the server has not reported it (signed out, offline). */
   credit: JarvisAiCredit | null;
 }
+
+/** signInAndUse rejects with this when JARVIS AI is not offered: by this build, or by the server for this account. */
+export const NOT_AVAILABLE = 'jarvis_ai_not_available';
 
 /** What every caller shows when the status cannot be read: no JARVIS AI. */
 export const NOT_OFFERED: JarvisAiStatus = { offered: false, signed_in: false, in_use: false, credit: null };
@@ -44,7 +48,11 @@ export function status(refresh = false): Promise<JarvisAiStatus> {
   return invoke<JarvisAiStatus>('jarvis_ai_status', { refresh });
 }
 
-/** Whether this build offers JARVIS AI at all. False in the free build, and when the status cannot be read. */
+/**
+ * Whether JARVIS AI is offered: the one answer for Settings and for
+ * first-run setup. False in the free build, when the server reports no
+ * JARVIS AI for the signed-in account, and when the status cannot be read.
+ */
 export async function offered(): Promise<boolean> {
   try { return (await status()).offered; } catch { return false; }
 }
@@ -54,18 +62,28 @@ export async function offered(): Promise<boolean> {
  * then makes JARVIS AI the one AI in use. `use` is how the caller saves a
  * choice: by default choose_ai, which sends one short test request first, so
  * an account that may not use the service is told before anything is saved.
- * Rejects with what went wrong; a cancelled sign-in rejects with
- * SIGN_IN_CANCELLED (lib/account.ts).
+ * Rejects with what went wrong: NOT_AVAILABLE, NOT_SIGNED_IN or
+ * SIGN_IN_CANCELLED (lib/account.ts), or the refusal of the test request.
  */
 export async function signInAndUse(provider?: 'google', use: (choice: AiChoice) => Promise<unknown> = chooseAi): Promise<void> {
   const now = await status();
-  if (!now.offered) throw new Error('JARVIS AI is not available in this build.');
+  if (!now.offered) throw NOT_AVAILABLE;
   if (!now.signed_in) {
     const account = await accountSignIn(provider);
     accountChanged(account);
     if (!account.signed_in) throw NOT_SIGNED_IN;
+    // The server may answer for this account without JARVIS AI.
+    if (!(await status()).offered) throw NOT_AVAILABLE;
   }
   await use({ provider: 'jarvis_ai' });
+}
+
+/** The line for one of signInAndUse's own rejections; null for any other error, which the caller words as it does elsewhere. */
+export function refusalLine(error: unknown, text: Text): string | null {
+  const reason = String(error);
+  if (reason === NOT_AVAILABLE) return text('JARVIS AI is not available for this account right now.', '這個帳戶目前未能使用 JARVIS AI。');
+  if (reason === NOT_SIGNED_IN) return text('Sign-in did not finish. Please try again.', '登入未完成，請再試一次。');
+  return null;
 }
 
 /** Micro-US$ as "US$1.50": the server's figure, to the cent. */
@@ -82,7 +100,7 @@ export function creditLine(credit: JarvisAiCredit | null, text: Text): string {
   if (!credit) return '';
   if (credit.paused) return text('JARVIS AI is paused for now.', 'JARVIS AI 目前暫停服務。');
   if (credit.state === 'suspended') return text('JARVIS AI is suspended on this account.', '這個帳戶的 JARVIS AI 已被暫停。');
-  if (!credit.entitled) return text('This account cannot use JARVIS AI yet.', '這個帳戶暫時未能使用 JARVIS AI。');
+  if (!credit.entitled) return text('This account has no JARVIS AI credit to use.', '這個帳戶沒有可用的 JARVIS AI 額度。');
   if (!(credit.cap_micros > 0)) return '';
   const left = credit.cap_micros - credit.used_micros;
   if (left <= 0) return text('Your JARVIS AI credit is used up.', '你的 JARVIS AI 額度已用完。');

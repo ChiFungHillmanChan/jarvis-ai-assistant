@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useUiLocale } from '../../i18n';
 import { SIGN_IN_CANCELLED } from '../../lib/account';
-import { creditLine, disclosure, signInAndUse, type JarvisAiStatus } from '../../lib/jarvis-ai-service';
+import { creditLine, disclosure, refusalLine, signInAndUse, type JarvisAiStatus } from '../../lib/jarvis-ai-service';
 import Button from '../../ui/Button';
 import { saveErrorLine, type TestAndUse } from './save';
 
@@ -37,7 +37,7 @@ export default function JarvisAiCard({ status, busy, onTestAndUse, onChanged }: 
     {status.in_use && status.signed_in
       ? <p id="ai-jarvis-in-use" className="ui-hint" role="status">{text('JARVIS AI is in use.', '正在使用 JARVIS AI。')}</p>
       : <div id="ai-jarvis-use">
-          <Button kind="primary" busy={busy} onClick={use} onError={e => { if (String(e) !== SIGN_IN_CANCELLED) setError(saveErrorLine(e, text)); }}>{label}</Button>
+          <Button kind="primary" busy={busy} onClick={use} onError={e => { if (String(e) !== SIGN_IN_CANCELLED) setError(refusalLine(e, text) ?? saveErrorLine(e, text)); }}>{label}</Button>
         </div>}
     {credit && <p id="ai-jarvis-credit" className="ui-hint" role="status">{credit}</p>}
     {error && <p className="ui-secret-error" role="alert">{error}</p>}

@@ -167,7 +167,8 @@ pub(crate) fn refusal_code(error: &str) -> Option<Code> {
     Some(match error.strip_prefix(REFUSED)? {
         "signed_out" | "unauthenticated" => Code::SignedOut,
         "not_entitled" => Code::NotEntitled,
-        "cap_reached" | "trial_credit_used" => Code::CreditUsed,
+        "trial_credit_used" => Code::CreditUsed,
+        "cap_reached" => Code::CapReached,
         "suspended" => Code::Suspended,
         "paused" => Code::Paused,
         "rate_limited" => Code::RateLimited,
@@ -266,6 +267,16 @@ impl Reply {
         self.content.iter().filter_map(|block| block.get("text").and_then(Value::as_str)).collect()
     }
 }
+
+/// How long a mail sorting request waits before it is sent again after the
+/// server said 429 (too many a minute, too many at once, or Bedrock
+/// throttling). Sorting sends many requests in the background: without the
+/// wait every later one in the run would be refused too. After the last
+/// wait the refusal stands, and the email is sorted by the next run.
+#[cfg(not(test))]
+const SORT_BACKOFF: [std::time::Duration; 2] = [std::time::Duration::from_secs(2), std::time::Duration::from_secs(8)];
+#[cfg(test)]
+const SORT_BACKOFF: [std::time::Duration; 2] = [std::time::Duration::from_millis(1), std::time::Duration::from_millis(1)];
 
 const BROKE_OFF: &str = "JARVIS AI stream ended before the reply was complete";
 
@@ -487,7 +498,15 @@ impl Wire for JarvisWire {
             "messages": [{ "role": "user", "content": [{ "text": request.user }] }],
             "maxTokens": request.max_tokens.min(MAX_TOKENS),
         });
-        let response = self.endpoint.send(&client, &mut body).await?;
+        let waits: &[std::time::Duration] = if self.workload == "mail_sort" { &SORT_BACKOFF } else { &[] };
+        let mut waits = waits.iter();
+        let response = loop {
+            let response = self.endpoint.send(&client, &mut body).await?;
+            match waits.next() {
+                Some(wait) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => tokio::time::sleep(*wait).await,
+                _ => break response,
+            }
+        };
         if !response.status().is_success() {
             return Err(refusal(response).await);
         }
@@ -608,6 +627,8 @@ pub(crate) mod tests {
             assert!(endpoint_from(with_accounts(), Some(bad.to_string())).is_none(), "{bad:?}");
         }
         assert_eq!(endpoint_from(with_accounts(), url()).map(|endpoint| endpoint.url).as_deref(), Some("https://ai.example.test"));
+        // The server's own address ends in a slash; the path is added to it once.
+        assert_eq!(endpoint_from(with_accounts(), Some("https://ai.example.test/".into())).map(|endpoint| endpoint.url).as_deref(), Some("https://ai.example.test"));
     }
 
     /// Nothing is offered by default in a test, as in the free build; and
@@ -674,7 +695,7 @@ pub(crate) mod tests {
         assert_eq!(code("signed_out"), Code::SignedOut);
         assert_eq!(code("unauthenticated"), Code::SignedOut);
         assert_eq!(code("not_entitled"), Code::NotEntitled);
-        assert_eq!(code("cap_reached"), Code::CreditUsed);
+        assert_eq!(code("cap_reached"), Code::CapReached);
         assert_eq!(code("trial_credit_used"), Code::CreditUsed);
         assert_eq!(code("suspended"), Code::Suspended);
         assert_eq!(code("paused"), Code::Paused);
@@ -687,7 +708,7 @@ pub(crate) mod tests {
         assert_eq!(code("duplicate_request"), Code::Failed);
         assert_eq!(code("not_offered"), Code::Failed);
         assert_eq!(code("something_new"), Code::Failed);
-        for stops in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::Suspended, Code::Paused] {
+        for stops in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::CapReached, Code::Suspended, Code::Paused] {
             assert!(!stops.transient(), "{stops:?} is not sent again");
         }
         assert_eq!(crate::ai::failure::code_of("Bedrock converse: ThrottlingException"), Code::RateLimited, "other providers' errors are read as before");
@@ -698,7 +719,7 @@ pub(crate) mod tests {
     /// the service, and never offers another model by itself.
     #[test]
     fn each_refusal_has_its_sentence_in_both_languages() {
-        for code in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::Suspended, Code::Paused] {
+        for code in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::CapReached, Code::Suspended, Code::Paused] {
             let en = crate::ai::failure::reason_text(code, NAME, "chat", None, UiLanguage::En);
             let zh = crate::ai::failure::reason_text(code, NAME, "chat", None, UiLanguage::ZhHk);
             assert!(en.contains(NAME) && zh.contains(NAME), "{code:?}");
@@ -706,7 +727,7 @@ pub(crate) mod tests {
             assert!(zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{code:?}: {zh}");
             assert!(!zh.chars().any(|c| "嘅咗唔係冇啲喺嚟".contains(c)), "{code:?} is written Chinese: {zh}");
         }
-        assert!(crate::ai::failure::reason_text(Code::CreditUsed, NAME, "chat", None, UiLanguage::En).contains("credit is used up"));
+        assert!(crate::ai::failure::reason_text(Code::CreditUsed, NAME, "chat", None, UiLanguage::En).contains("trial credit is used up"));
         assert!(crate::ai::failure::reason_text(Code::SignedOut, NAME, "chat", None, UiLanguage::En).starts_with("Sign in"));
     }
 

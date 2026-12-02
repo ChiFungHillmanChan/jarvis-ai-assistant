@@ -318,7 +318,7 @@ pub struct JarvisAiCredit {
     /// Whether the account may use JARVIS AI now.
     #[serde(default)]
     pub entitled: bool,
-    /// "trial", "pro", "grant_trial", "complimentary", "suspended" or "none".
+    /// "grant_trial", "complimentary", "suspended" or "none" today.
     #[serde(default)]
     pub state: String,
     #[serde(alias = "usedMicros", default)]
@@ -1423,7 +1423,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(fake_server(listener, vec![
-            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":{"entitled":true,"source":"trial","state":"trial","periodKey":"trial","periodEndsAt":null,"usedMicros":1500000,"includedMicros":20000000,"capMicros":20000000,"hardStop":true,"paused":false,"accessRequestedAt":null}}"#.into()),
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":{"entitled":true,"source":"grant","state":"grant_trial","periodKey":"gauto-trial","periodEndsAt":"2027-01-01T09:30:00.000Z","usedMicros":250000,"includedMicros":1000000,"capMicros":1000000,"hardStop":true,"paused":false,"accessRequestedAt":null}}"#.into()),
+            // A trial that ended.
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":{"entitled":false,"source":null,"state":"none","periodKey":null,"periodEndsAt":null,"usedMicros":0,"includedMicros":0,"capMicros":0,"hardStop":true,"paused":false,"accessRequestedAt":null}}"#.into()),
             (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":{"usedMicros":"a lot"}}"#.into()),
             (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":null}"#.into()),
             (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0}"#.into()),
@@ -1432,8 +1434,10 @@ mod tests {
         session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
 
         let status = session.status(true).await;
-        assert_eq!(status.jarvis_ai, Some(JarvisAiCredit { entitled: true, state: "trial".into(), used_micros: 1_500_000, cap_micros: 20_000_000, paused: false, period_ends_at: None }));
-        assert_eq!(serde_json::to_value(&status).unwrap()["jarvis_ai"], serde_json::json!({"entitled": true, "state": "trial", "used_micros": 1_500_000, "cap_micros": 20_000_000, "paused": false, "period_ends_at": null}));
+        let ends = "2027-01-01T09:30:00.000Z";
+        assert_eq!(status.jarvis_ai, Some(JarvisAiCredit { entitled: true, state: "grant_trial".into(), used_micros: 250_000, cap_micros: 1_000_000, paused: false, period_ends_at: Some(ends.into()) }));
+        assert_eq!(serde_json::to_value(&status).unwrap()["jarvis_ai"], serde_json::json!({"entitled": true, "state": "grant_trial", "used_micros": 250_000, "cap_micros": 1_000_000, "paused": false, "period_ends_at": ends}));
+        assert_eq!(session.status(true).await.jarvis_ai, Some(JarvisAiCredit { state: "none".into(), ..JarvisAiCredit::default() }), "a trial that ended");
         for shape in ["one this build does not know", "null", "none sent"] {
             let status = session.status(true).await;
             assert_eq!((status.tier.as_deref(), status.jarvis_ai.clone()), (Some("free"), None), "{shape}");

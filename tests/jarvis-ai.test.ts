@@ -2,7 +2,7 @@ import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
-import { NOT_OFFERED, creditLine, disclosure, offered, signInAndUse, status, type JarvisAiCredit, type JarvisAiStatus } from '../src/lib/jarvis-ai-service.ts';
+import { NOT_AVAILABLE, NOT_OFFERED, creditLine, disclosure, offered, refusalLine, signInAndUse, status, type JarvisAiCredit, type JarvisAiStatus } from '../src/lib/jarvis-ai-service.ts';
 import { jarvisAiAvailable } from '../src/settings/ai-choice.ts';
 import { gateScreen } from '../src/lib/paywall.ts';
 import { providerLabel } from '../src/lib/usage.ts';
@@ -14,15 +14,16 @@ afterEach(() => clearMocks());
 
 const en = (english: string) => english;
 const zh = (_english: string, chinese: string) => chinese;
-const trial: JarvisAiCredit = { entitled: true, state: 'trial', used_micros: 1_500_000, cap_micros: 20_000_000, paused: false, period_ends_at: null };
+// The server's automatic trial (GET /me `jarvisAi`), a quarter of it used.
+const trial: JarvisAiCredit = { entitled: true, state: 'grant_trial', used_micros: 250_000, cap_micros: 1_000_000, paused: false, period_ends_at: '2027-01-01T09:30:00.000Z' };
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
-/** A backend that answers jarvis_ai_status with `now` and records every command. */
-function backend(now: JarvisAiStatus, answers: Record<string, (args: unknown) => unknown> = {}) {
+/** A backend that answers jarvis_ai_status with `now` (a list: one answer per call, the last one repeated) and records every command. */
+function backend(now: JarvisAiStatus | JarvisAiStatus[], answers: Record<string, (args: unknown) => unknown> = {}) {
   const calls: { command: string; args: unknown }[] = [];
   mockIPC((command, args) => {
     calls.push({ command, args });
-    if (command === 'jarvis_ai_status') return now;
+    if (command === 'jarvis_ai_status') return Array.isArray(now) ? (now.length > 1 ? now.shift() : now[0]) : now;
     if (answers[command]) return answers[command](args);
     throw new Error(`unexpected command: ${command}`);
   });
@@ -34,7 +35,7 @@ test('the free build offers no JARVIS AI: no card, no sign-in, nothing chosen', 
   assert.equal(await offered(), false);
   assert.equal(jarvisAiAvailable(await status()), false);
   assert.equal(jarvisAiAvailable(null), false, 'not read yet is no card either');
-  await assert.rejects(signInAndUse());
+  await assert.rejects(signInAndUse(), error => error === NOT_AVAILABLE);
   assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status', 'jarvis_ai_status', 'jarvis_ai_status'], 'neither account_sign_in nor choose_ai was called');
 });
 
@@ -65,8 +66,25 @@ test('signed out: the browser sign-in comes first, then JARVIS AI is chosen thro
   assert.deepEqual(calls, [
     { command: 'jarvis_ai_status', args: { refresh: false } },
     { command: 'account_sign_in', args: { provider: 'google' } },
+    { command: 'jarvis_ai_status', args: { refresh: false } },
     { command: 'choose_ai', args: { choice: { provider: 'jarvis_ai' } } },
   ]);
+});
+
+test('a server that reports no JARVIS AI for the account that signed in: nothing is chosen, and the line says so', async () => {
+  const account = { available: true, signed_in: true, email: 'a@example.com' };
+  const calls = backend([
+    { offered: true, signed_in: false, in_use: false, credit: null },
+    { offered: false, signed_in: true, in_use: false, credit: null },
+  ], { account_sign_in: () => account });
+  const error = await signInAndUse().then(() => null, reason => reason);
+  assert.equal(error, NOT_AVAILABLE);
+  assert.ok(!calls.some(call => call.command === 'choose_ai'));
+  assert.equal(await offered(), false, 'first-run setup and Settings get the same answer');
+  assert.equal(refusalLine(error, en), 'JARVIS AI is not available for this account right now.');
+  assert.equal(refusalLine(error, zh), '這個帳戶目前未能使用 JARVIS AI。');
+  assert.equal(refusalLine('not_signed_in', zh), '登入未完成，請再試一次。');
+  assert.equal(refusalLine('anything else', en), null);
 });
 
 test('signed in: no sign-in, and the caller\'s own way of saving a choice is used', async () => {
@@ -93,17 +111,18 @@ test('a cancelled or failed sign-in chooses nothing', async () => {
 });
 
 test('a test request the server refuses rejects with its reason, and nothing more is tried', async () => {
-  const refused = JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code: 'not_entitled', message: 'This account cannot use JARVIS AI yet.' } } });
+  const refused = JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code: 'not_entitled', message: 'This account has no JARVIS AI credit to use.' } } });
   const calls = backend({ offered: true, signed_in: true, in_use: false, credit: null }, { choose_ai: () => { throw refused; } });
   await assert.rejects(signInAndUse(), error => String(error) === refused);
   assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status', 'choose_ai']);
 });
 
 test('the credit line is the server\'s figures, to the cent, in both languages', () => {
-  assert.equal(creditLine(trial, en), 'US$18.50 of US$20.00 JARVIS AI credit left.');
-  assert.equal(creditLine(trial, zh), 'JARVIS AI 額度尚餘 US$18.50（共 US$20.00）。');
-  assert.equal(creditLine({ ...trial, used_micros: 19_999_999 }, en), 'US$0.00 of US$20.00 JARVIS AI credit left.');
-  for (const used of [20_000_000, 20_000_001, 99_000_000]) {
+  assert.equal(creditLine(trial, en), 'US$0.75 of US$1.00 JARVIS AI credit left.');
+  assert.equal(creditLine(trial, zh), 'JARVIS AI 額度尚餘 US$0.75（共 US$1.00）。');
+  assert.equal(creditLine({ ...trial, used_micros: 999_999 }, en), 'US$0.00 of US$1.00 JARVIS AI credit left.');
+  // Used up, the server still reports the trial as entitled: the figures say so.
+  for (const used of [1_000_000, 1_000_001, 99_000_000]) {
     assert.equal(creditLine({ ...trial, used_micros: used }, en), 'Your JARVIS AI credit is used up.');
     assert.equal(creditLine({ ...trial, used_micros: used }, zh), '你的 JARVIS AI 額度已用完。');
   }
@@ -116,8 +135,10 @@ test('the credit line says why an account cannot use the service', () => {
   assert.equal(creditLine({ ...trial, paused: true }, zh), 'JARVIS AI 目前暫停服務。');
   assert.equal(creditLine({ ...trial, entitled: false, state: 'suspended' }, en), 'JARVIS AI is suspended on this account.');
   assert.equal(creditLine({ ...trial, entitled: false, state: 'suspended' }, zh), '這個帳戶的 JARVIS AI 已被暫停。');
-  assert.equal(creditLine({ ...trial, entitled: false, state: 'none' }, en), 'This account cannot use JARVIS AI yet.');
-  assert.equal(creditLine({ ...trial, entitled: false, state: 'none' }, zh), '這個帳戶暫時未能使用 JARVIS AI。');
+  // A trial that ended: entitled false, state "none", no figures to rely on.
+  const ended: JarvisAiCredit = { entitled: false, state: 'none', used_micros: 0, cap_micros: 0, paused: false, period_ends_at: null };
+  assert.equal(creditLine(ended, en), 'This account has no JARVIS AI credit to use.');
+  assert.equal(creditLine(ended, zh), '這個帳戶沒有可用的 JARVIS AI 額度。');
 });
 
 test('the disclosure is one plain sentence: through JARVIS\'s server to AWS Bedrock, content not stored, usage figures kept', () => {
@@ -141,6 +162,7 @@ test('the Settings card: sign in when signed out, use it when signed in, the dis
   assert.match(card, /disclosure\(text\)/);
   assert.match(card, /creditLine\(status\.credit, text\)/);
   assert.match(card, /SIGN_IN_CANCELLED/, 'a cancelled sign-in is no error');
+  assert.match(card, /refusalLine\(e, text\) \?\? saveErrorLine\(e, text\)/, 'its own refusals are worded in both languages');
   assert.doesNotMatch(card, /<select|access_token|Bearer/);
   // Written Chinese, never colloquial Cantonese.
   for (const source of [card, read('../src/lib/jarvis-ai-service.ts')]) assert.doesNotMatch(source, /[嘅咗唔係冇啲喺嚟]/);

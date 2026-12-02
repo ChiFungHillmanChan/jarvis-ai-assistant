@@ -2947,7 +2947,7 @@ pub(crate) mod jarvis_wire {
 
     /// The server's last event: why the reply stopped and what it billed.
     pub(super) fn done(stop: &str, input: i64, output: i64, billed: i64) -> Value {
-        json!({"type": "done", "stopReason": stop, "modelId": SERVER_MODEL, "inputTokens": input, "outputTokens": output, "billedMicros": billed, "period": {"key": "2026-12", "usedMicros": billed, "capMicros": 20_000_000}})
+        json!({"type": "done", "stopReason": stop, "modelId": SERVER_MODEL, "inputTokens": input, "outputTokens": output, "billedMicros": billed, "period": {"key": "gauto-trial", "usedMicros": billed, "capMicros": 1_000_000}})
     }
 
     pub(super) fn refusal(status: u16, code: &str) -> Reply {
@@ -3176,24 +3176,30 @@ pub(crate) mod jarvis_wire {
     /// would have to reach Gemini's own address, which a test refuses.
     #[tokio::test]
     async fn each_refusal_code() {
-        let cases: [(u16, &str, Code, usize); 13] = [
-            (400, "bad_request", Code::BadRequest, 1),
-            (401, "unauthenticated", Code::SignedOut, 2),
-            (402, "not_entitled", Code::NotEntitled, 1),
-            (402, "cap_reached", Code::CreditUsed, 1),
-            (402, "trial_credit_used", Code::CreditUsed, 1),
-            (403, "suspended", Code::Suspended, 1),
+        // In the order the server checks them (infra/README.md).
+        let cases: [(u16, &str, Code, usize); 14] = [
             (404, "not_found", Code::NotFound, 1),
-            (409, "duplicate_request", Code::Failed, 1),
+            (401, "unauthenticated", Code::SignedOut, 2),
+            // The server could not check the token just now: server
+            // trouble, sent once more, and never a reason to sign in again.
+            (503, "upstream_error", Code::ServerError, 2),
+            (400, "bad_request", Code::BadRequest, 1),
+            (403, "suspended", Code::Suspended, 1),
+            (402, "not_entitled", Code::NotEntitled, 1),
+            (503, "paused", Code::Paused, 1),
+            (402, "trial_credit_used", Code::CreditUsed, 1),
+            (402, "cap_reached", Code::CapReached, 1),
             (429, "rate_limited", Code::RateLimited, 2),
-            (500, "upstream_error", Code::ServerError, 2),
+            (409, "duplicate_request", Code::Failed, 1),
             (502, "model_unavailable", Code::ServerError, 2),
             (502, "upstream_error", Code::ServerError, 2),
-            (503, "paused", Code::Paused, 1),
+            (500, "upstream_error", Code::ServerError, 2),
         ];
         let db = crate::db::test_database();
         for (status, code, expected, requests) in cases {
-            let mut on = on((0..4).map(|_| refusal(status, code)).collect()).await;
+            // `cap_reached` alone carries two more fields; nothing is read from them.
+            let reply = |_| if code == "cap_reached" { Reply::json(status, json!({"error": code, "capMicros": 5_000_000, "periodEndsAt": "2026-12-31T16:00:00.000Z"})) } else { refusal(status, code) };
+            let mut on = on((0..4).map(reply).collect()).await;
             on.router.set_gemini_key("sk-fixture-not-real");
             let (sent, reply) = on.chat(&db).await;
             let card = card(reply);
@@ -3205,7 +3211,52 @@ pub(crate) mod jarvis_wire {
             let ids: std::collections::HashSet<String> = on.server.seen().iter().map(request_id).collect();
             assert_eq!(ids.len(), sent, "{status} {code}: a new id for every request");
             assert!(rows(&db).is_empty(), "{status} {code}");
+            // Only a 401 is answered with a newer token.
+            assert_eq!(on.offered.account.renewals.load(std::sync::atomic::Ordering::SeqCst), usize::from(status == 401), "{status} {code}");
         }
+    }
+
+    /// The three ways an account has nothing left to spend, each with its
+    /// own sentence in both languages.
+    #[test]
+    fn the_three_402_refusals_each_say_their_own_thing() {
+        let text = |code: &str, language| failure::reason_text(failure::code_of(&format!("JARVIS AI refused: {code}")), "JARVIS AI", "chat", None, language);
+        let (en, zh) = (crate::ai::bedrock::UiLanguage::En, crate::ai::bedrock::UiLanguage::ZhHk);
+        assert_eq!(text("not_entitled", en), "This account has no JARVIS AI credit to use: the trial has ended, or none was granted. You can use your own API key instead: open Settings, Your AI.");
+        assert_eq!(text("not_entitled", zh), "這個帳戶沒有可用的 JARVIS AI 額度：試用期已結束，或尚未獲發額度。你可改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。");
+        assert_eq!(text("cap_reached", en), "Your JARVIS AI allowance for this period is used up, so JARVIS AI has stopped until the next period starts. Until then, use your own API key: open Settings, Your AI.");
+        assert_eq!(text("cap_reached", zh), "你在本期的 JARVIS AI 額度已用完，JARVIS AI 會在下一期開始時恢復服務。在此之前，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。");
+        assert!(text("trial_credit_used", en).contains("trial credit is used up"));
+    }
+
+    /// Mail sorting waits and sends a rate-limited request again (a new id
+    /// each time) instead of failing the email; a limit that stays is the
+    /// usual refusal. Mail analysis, which the user waits on, does not wait.
+    #[tokio::test]
+    async fn a_rate_limited_sort_waits_and_is_sent_again() {
+        let db = crate::db::test_database();
+        crate::ai::mail_policy::test_support::use_ai(&db, "jarvis_ai", None);
+        let sort = || Request { system: "Sort this email.", user: "Subject: Invoice", json: true, max_tokens: 500, feature: cost::Feature::MailSort };
+        // The server's own 429, then the bare one a full Lambda gives.
+        let on = on(vec![refusal(429, "rate_limited"), Reply::raw(429, "text/plain", b"Too Many Requests".to_vec()), Reply::sse(&[delta("{\"category\": \"action\"}"), done("end_turn", 12, 3, 50)])]).await;
+        let sorted = complete(&on.router, &db, sort()).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&sorted.text).unwrap(), json!({"category": "action"}));
+        let seen = on.server.seen();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.iter().map(request_id).collect::<std::collections::HashSet<_>>().len(), 3, "a new id for every attempt");
+        assert_eq!(rows(&db), vec![billed_row("mail_sort", 12, 3, 50)]);
+
+        // A limit that stays: three attempts, and the router's one resend
+        // makes three more. Nothing loops.
+        let limited = self::on((0..8).map(|_| refusal(429, "rate_limited")).collect()).await;
+        let error = complete(&limited.router, &db, sort()).await.unwrap_err();
+        assert!(error.contains("JARVIS AI"), "{error}");
+        assert_eq!(limited.server.seen().len(), 6);
+
+        let analysis = self::on((0..4).map(|_| refusal(429, "rate_limited")).collect()).await;
+        let error = complete(&analysis.router, &db, Request { system: "", user: "Subject: Invoice", json: false, max_tokens: 2_000, feature: cost::Feature::MailAnalysis }).await;
+        assert_eq!(card(error.map(|done| done.text))["code"], "rate_limited");
+        assert_eq!(analysis.server.seen().len(), 2, "the router's one resend only");
     }
 
     /// Running out of credit, in both languages: the sentence says so and
@@ -3217,8 +3268,8 @@ pub(crate) mod jarvis_wire {
         let error = on.turn("Hi", &db, false).await.reply.unwrap_err();
         assert_eq!(error, "JARVIS AI refused: trial_credit_used");
         let text = |language| failure::reason_text(failure::code_of(&error), "JARVIS AI", "chat", None, language);
-        assert_eq!(text(crate::ai::bedrock::UiLanguage::En), "Your JARVIS AI credit is used up, so JARVIS AI has stopped. To keep going, use your own API key: open Settings, Your AI.");
-        assert_eq!(text(crate::ai::bedrock::UiLanguage::ZhHk), "你的 JARVIS AI 額度已用完，JARVIS AI 已停止服務。如要繼續使用，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。");
+        assert_eq!(text(crate::ai::bedrock::UiLanguage::En), "Your JARVIS AI trial credit is used up, so JARVIS AI has stopped. To keep going, use your own API key: open Settings, Your AI.");
+        assert_eq!(text(crate::ai::bedrock::UiLanguage::ZhHk), "你的 JARVIS AI 試用額度已用完，JARVIS AI 已停止服務。如要繼續使用，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。");
     }
 
     /// A reply that is not the server's own (a gateway's page, a body with
@@ -3335,7 +3386,7 @@ pub(crate) mod jarvis_wire {
     #[tokio::test]
     async fn a_completion_out_of_credit_is_not_sent_elsewhere() {
         let db = crate::db::test_database();
-        let mut on = on((0..4).map(|_| refusal(402, "cap_reached")).collect()).await;
+        let mut on = on((0..4).map(|_| refusal(402, "trial_credit_used")).collect()).await;
         on.router.set_gemini_key("sk-fixture-not-real");
         let error = complete(&on.router, &db, Request { system: "", user: "Summarise.", json: false, max_tokens: 500, feature: cost::Feature::MailAnalysis }).await.unwrap_err();
         assert_eq!(card(Err(error))["code"], "credit_used");

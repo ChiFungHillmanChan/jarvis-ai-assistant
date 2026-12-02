@@ -51,10 +51,14 @@ pub enum Code {
     /// JARVIS AI: nobody is signed in to the JARVIS account, or the session
     /// ended.
     SignedOut,
-    /// JARVIS AI: the account has no access to the service.
+    /// JARVIS AI: the account has no credit to use (a trial that ended, or
+    /// none granted).
     NotEntitled,
-    /// JARVIS AI: the account's credit is used up.
+    /// JARVIS AI: the account's trial credit is used up.
     CreditUsed,
+    /// JARVIS AI: the account's allowance for this period is used up; it
+    /// has one again when the next period starts.
+    CapReached,
     /// JARVIS AI: the service is suspended on this account.
     Suspended,
     /// JARVIS AI: the service is paused for everyone.
@@ -300,12 +304,16 @@ pub(crate) fn reason_text(code: Code, name: &str, key: &str, status: Option<u16>
         Code::GoogleContent => super::mail_policy::not_for_google_content(name, language),
         Code::SignedOut => language.pick(format!("Sign in to your JARVIS account to use {name}: open Settings, Your AI."), format!("請先登入 JARVIS 帳戶，才可使用 {name}：請開啟「設定」的「你的 AI」。")),
         Code::NotEntitled => language.pick(
-            format!("This account cannot use {name} yet. You can use your own API key instead: open Settings, Your AI."),
-            format!("這個帳戶暫時未能使用 {name}。你可改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+            format!("This account has no {name} credit to use: the trial has ended, or none was granted. You can use your own API key instead: open Settings, Your AI."),
+            format!("這個帳戶沒有可用的 {name} 額度：試用期已結束，或尚未獲發額度。你可改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
         ),
         Code::CreditUsed => language.pick(
-            format!("Your {name} credit is used up, so {name} has stopped. To keep going, use your own API key: open Settings, Your AI."),
-            format!("你的 {name} 額度已用完，{name} 已停止服務。如要繼續使用，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+            format!("Your {name} trial credit is used up, so {name} has stopped. To keep going, use your own API key: open Settings, Your AI."),
+            format!("你的 {name} 試用額度已用完，{name} 已停止服務。如要繼續使用，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::CapReached => language.pick(
+            format!("Your {name} allowance for this period is used up, so {name} has stopped until the next period starts. Until then, use your own API key: open Settings, Your AI."),
+            format!("你在本期的 {name} 額度已用完，{name} 會在下一期開始時恢復服務。在此之前，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
         ),
         Code::Suspended => language.pick(
             format!("{name} is suspended on this account. You can use your own API key instead: open Settings, Your AI."),

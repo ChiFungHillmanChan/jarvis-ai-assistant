@@ -5,7 +5,7 @@
 //! docs/superpowers/plans/2026-09-26-choose-one-ai.md
 use crate::ai::bedrock::UiLanguage;
 use crate::ai::{compat, complete, jarvis_proxy, AiRouter, ProviderChainEntry, KEY_SERVICE};
-use crate::auth::cognito::{AccountStatus, CognitoSession, JarvisAiCredit};
+use crate::auth::cognito::{AccountStatus, CognitoSession, JarvisAiCredit, PlanChecked};
 use crate::db::Database;
 use crate::security::keychain::KeychainStore;
 use serde::{Deserialize, Serialize};
@@ -201,7 +201,8 @@ pub fn current_ai(db: State<'_, Arc<Database>>) -> Result<Option<CurrentAi>, Str
 /// offer it everything is false and nothing is asked of any server.
 #[derive(Debug, Default, Serialize, PartialEq)]
 pub struct JarvisAiStatus {
-    /// This build and the registry offer the service.
+    /// This build and the registry offer the service, and the server has
+    /// not answered for this account without it.
     pub offered: bool,
     pub signed_in: bool,
     /// JARVIS AI is the one AI in use.
@@ -212,7 +213,11 @@ pub struct JarvisAiStatus {
 
 fn jarvis_ai_status_from(account: AccountStatus, chain: &[ProviderChainEntry]) -> JarvisAiStatus {
     let in_use = chain.iter().find(|entry| entry.enabled).is_some_and(jarvis_proxy::is_row);
-    JarvisAiStatus { offered: true, signed_in: account.signed_in, in_use, credit: account.jarvis_ai.filter(|_| account.signed_in) }
+    // The server answered for this account and reported no JARVIS AI (its
+    // environment has none, or it could not read it): not offered, as in a
+    // build without it. An account already using it keeps its card.
+    let none_reported = account.signed_in && account.plan_checked == PlanChecked::Live && account.jarvis_ai.is_none();
+    JarvisAiStatus { offered: in_use || !none_reported, signed_in: account.signed_in, in_use, credit: account.jarvis_ai.filter(|_| account.signed_in) }
 }
 
 /// JARVIS AI for Settings and setup: offered or not, signed in or not, in
@@ -400,11 +405,18 @@ mod tests {
     fn jarvis_ai_status_reports_use_and_the_servers_credit() {
         let _offered = jarvis_proxy::tests::offer("http://127.0.0.1:9");
         let row = entry_for(&choice("jarvis_ai", None, None)).unwrap();
-        let credit = JarvisAiCredit { entitled: true, state: "trial".into(), used_micros: 1_500_000, cap_micros: 20_000_000, paused: false, period_ends_at: None };
-        let signed_in = AccountStatus { available: true, signed_in: true, jarvis_ai: Some(credit.clone()), ..AccountStatus::default() };
+        let credit = JarvisAiCredit { entitled: true, state: "grant_trial".into(), used_micros: 250_000, cap_micros: 1_000_000, paused: false, period_ends_at: Some("2027-01-01T09:30:00.000Z".into()) };
+        let signed_in = AccountStatus { available: true, signed_in: true, plan_checked: PlanChecked::Live, jarvis_ai: Some(credit.clone()), ..AccountStatus::default() };
         assert_eq!(jarvis_ai_status_from(signed_in.clone(), std::slice::from_ref(&row)), JarvisAiStatus { offered: true, signed_in: true, in_use: true, credit: Some(credit) });
         let gemini = entry_for(&choice("gemini", None, None)).unwrap();
-        assert!(!jarvis_ai_status_from(signed_in, &[gemini]).in_use);
+        assert!(!jarvis_ai_status_from(signed_in.clone(), std::slice::from_ref(&gemini)).in_use);
+        // The server answered without it (`jarvisAi: null`): not offered,
+        // unless the account already uses it. Offline is not that answer.
+        let none_reported = AccountStatus { jarvis_ai: None, ..signed_in };
+        assert_eq!(jarvis_ai_status_from(none_reported.clone(), std::slice::from_ref(&gemini)), JarvisAiStatus { offered: false, signed_in: true, in_use: false, credit: None });
+        assert!(jarvis_ai_status_from(none_reported.clone(), std::slice::from_ref(&row)).offered);
+        let offline = AccountStatus { plan_checked: PlanChecked::NotChecked, ..none_reported };
+        assert!(jarvis_ai_status_from(offline, &[gemini]).offered);
         let signed_out = AccountStatus { available: true, ..AccountStatus::default() };
         assert_eq!(jarvis_ai_status_from(signed_out, &[row]), JarvisAiStatus { offered: true, signed_in: false, in_use: true, credit: None });
     }
