@@ -185,8 +185,12 @@ tokio::task_local! {
 /// Marks `turn` as a spoken exchange: its requests are sent as the server's
 /// `voice` workload. Typed chat also streams to the voice, so the channel
 /// alone cannot tell the two apart.
-pub(crate) async fn voice_turn<T>(turn: impl std::future::Future<Output = T>) -> T {
-    VOICE_TURN.scope((), turn).await
+///
+/// The turn is boxed: held by value it doubled the size of every future that
+/// awaits a spoken exchange, past the limit the "Large futures guard" in CI
+/// enforces (see `clippy.toml`).
+pub(crate) fn voice_turn<T>(turn: impl std::future::Future<Output = T>) -> impl std::future::Future<Output = T> {
+    VOICE_TURN.scope((), Box::pin(turn))
 }
 
 tokio::task_local! {

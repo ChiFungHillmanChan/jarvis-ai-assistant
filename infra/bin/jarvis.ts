@@ -7,6 +7,7 @@ import { ObservabilityStack } from '../lib/observability-stack';
 import { PaymentStack } from '../lib/payment-stack';
 import { AuditStack } from '../lib/audit-stack';
 import { RegistryStack } from '../lib/registry-stack';
+import { AiProxyStack } from '../lib/ai-proxy-stack';
 
 const app = new cdk.App();
 
@@ -49,12 +50,17 @@ new ObservabilityStack(app, `Jarvis-${env}-Observability`, {
   syncBucketName: data.syncBucketName,
 });
 
+// Sandbox only: the Bedrock budget and kill switch exist only there, so dev/prod get a proxy in a later PR together with their own.
+const aiProxyEnabled = env === 'sandbox';
+
 const payment = new PaymentStack(app, `Jarvis-${env}-Payment`, {
   ...stackProps,
   envName: env,
   userMetaTable: data.userMetaTable,
   userPool: auth.userPool,
   userPoolClient: auth.userPoolClient,
+  aiAutoTrial: aiProxyEnabled,
+  aiTables: data.aiTables,
 });
 
 new AuditStack(app, `Jarvis-${env}-Audit`, {
@@ -74,4 +80,8 @@ if (env !== 'sandbox') {
     githubRepo: ctx.githubRepo,
   });
   registry.addDependency(payment);
+}
+
+if (aiProxyEnabled) {
+  new AiProxyStack(app, `Jarvis-${env}-AiProxy`, { ...stackProps, envName: env, kmsKey: auth.dataKey, userPool: auth.userPool, userPoolClient: auth.userPoolClient, userMetaTable: data.userMetaTable, aiTables: data.aiTables, billingAlertEmail: ctx.billingAlertEmail });
 }

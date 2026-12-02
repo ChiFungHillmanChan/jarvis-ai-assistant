@@ -31,8 +31,13 @@ function load(file, cache, cdkLib) {
   return loaded.exports;
 }
 
-exports.appStackIds = function appStackIds(envName) {
-  const context = { ...JSON.parse(fs.readFileSync(path.join(root, 'cdk.json'), 'utf8')).context, env: envName, 'aws:cdk:bundling-stacks': [] };
+// The Payment stack refuses to synthesise without its Stripe ids, so the app is built with fixture ids by default.
+const STRIPE_FIXTURE = { stripeProPriceId: 'price_fixture_pro', stripeTeamPriceId: 'price_fixture_team', stripePortalConfigurationId: 'bpc_fixture' };
+
+// Constructs the app for one env and hands it to `read` before the temporary output directory is removed.
+// `extraContext` stands for the --context flags of a cdk command; pass {} for a command that gives none.
+function withApp(envName, read, extraContext = STRIPE_FIXTURE) {
+  const context = { ...JSON.parse(fs.readFileSync(path.join(root, 'cdk.json'), 'utf8')).context, env: envName, 'aws:cdk:bundling-stacks': [], ...extraContext };
   const outdir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-app-stacks-test-'));
   let app;
   class FixtureApp extends cdk.App {
@@ -44,8 +49,20 @@ exports.appStackIds = function appStackIds(envName) {
   const cdkLib = new Proxy(cdk, { get: (target, key) => (key === 'App' ? FixtureApp : target[key]) });
   try {
     load(path.join(root, 'bin/jarvis.ts'), new Map(), cdkLib);
-    return app.node.children.filter((child) => cdk.Stack.isStack(child)).map((stack) => stack.node.id);
+    return read(app);
   } finally {
     fs.rmSync(outdir, { recursive: true, force: true });
   }
+}
+
+exports.appStackIds = function appStackIds(envName, extraContext) {
+  return withApp(envName, (app) => app.node.children.filter((child) => cdk.Stack.isStack(child)).map((stack) => stack.node.id), extraContext);
+};
+
+/** Environment variable names of the /me function as bin/jarvis.ts wires it for one env. */
+exports.meFunctionEnvironment = function meFunctionEnvironment(envName) {
+  return withApp(envName, (app) => {
+    const fn = app.node.findChild(`Jarvis-${envName}-Payment`).node.findChild('MeFn');
+    return cdk.Stack.of(fn).resolve(fn.node.defaultChild.environment).variables;
+  });
 };

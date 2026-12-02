@@ -6,7 +6,10 @@ use super::{
     store,
 };
 use crate::{
-    auth::google::GoogleAuth, db::Database, integrations::gmail, security::keychain::KeychainStore,
+    auth::google::{same_account, GoogleAuth, WRONG_ACCOUNT},
+    db::Database,
+    integrations::gmail,
+    security::keychain::KeychainStore,
 };
 
 const KEYCHAIN_SERVICE: &str = "com.jarvis.mail";
@@ -88,7 +91,7 @@ async fn refresh(db: &Database, auth: &GoogleAuth, account_id: &str) -> Result<S
             // Only a new consent fixes this. Say so, and show the mailbox as
             // disconnected instead of "connected" with a dead credential.
             let _ = store::set_connected(db, account_id, false);
-            "Google 授權已過期或已被撤銷。請按「連接 Gmail 帳戶」重新連接此信箱；本機郵件會保留。".to_string()
+            "Google 授權已過期或已被撤銷。請按此信箱的「重新連接」；本機郵件會保留。".to_string()
         } else {
             "信箱登入更新失敗，請檢查網絡後重試。".to_string()
         }
@@ -188,12 +191,23 @@ async fn gmail_get<T: DeserializeOwned>(path: &str, token: &str, params: &[(&str
     }
 }
 
-pub async fn connect(db: &Database, state: &MailSyncState) -> Result<MailAccount, String> {
+/// Connect a mailbox. `reconnect` is the id of a mailbox to sign in again:
+/// Google's page opens on its address instead of the account chooser, and a
+/// sign-in that ends on any other account changes nothing (`WRONG_ACCOUNT`).
+/// `main` is the Assistant's Google connection, which a revocation must spare.
+pub async fn connect(
+    db: &Database,
+    state: &MailSyncState,
+    main: &GoogleAuth,
+    reconnect: Option<&str>,
+) -> Result<MailAccount, String> {
     let _operation = state.operation.lock().await;
+    let expected = reconnect.map(|id| store::get_account(db, id)).transpose()?;
     let auth = auth_instance()?;
-    auth.start_auth_flow_with_account_selection(MAILBOX_SCOPES.iter().map(|s| s.to_string()).collect())
-    .await
-    .map_err(|_| "Google 登入未完成或已取消，請重試。".to_string())?;
+    let scopes = MAILBOX_SCOPES.iter().map(|s| s.to_string()).collect();
+    auth.start_mailbox_flow(scopes, expected.as_ref().map(|account| account.email.as_str()))
+        .await
+        .map_err(|_| "Google 登入未完成或已取消，請重試。".to_string())?;
     // Google's consent screen lets the user untick Calendar and keep mail.
     let calendar = auth
         .granted_scopes
@@ -211,13 +225,44 @@ pub async fn connect(db: &Database, state: &MailSyncState) -> Result<MailAccount
     if email.is_empty() {
         return Err("Google 未提供信箱地址，請重新連接。".to_string());
     }
-    let previous = store::find_account_by_email(db, &email)?;
+    store_connection(db, main, &auth, expected.as_ref(), &email, calendar).await
+}
+
+/// Record a finished mailbox sign-in for `email`. `expected` is the mailbox
+/// being reconnected, if any: a sign-in for another account stores nothing,
+/// so a wrong click in the browser cannot add a second mailbox and leave the
+/// first one dead.
+async fn store_connection(
+    db: &Database,
+    main: &GoogleAuth,
+    auth: &GoogleAuth,
+    expected: Option<&MailAccount>,
+    email: &str,
+    calendar: bool,
+) -> Result<MailAccount, String> {
+    if expected.is_some_and(|account| !same_account(&account.email, email)) {
+        // JARVIS keeps no token from this sign-in. Revoke what it just
+        // granted, unless JARVIS still uses that account.
+        let grant = auth.refresh_token.lock().ok().and_then(|t| t.clone()).or_else(|| auth.get_access_token());
+        if let Some(grant) = grant.filter(|_| !grant_in_use(db, main, email)) {
+            if let Err(e) = crate::auth::google::revoke_grant(&grant).await {
+                log::warn!("[mail] {}", e);
+            }
+        }
+        return Err(WRONG_ACCOUNT.to_string());
+    }
+    let previous = match expected {
+        Some(account) => Some(account.clone()),
+        None => store::find_account_by_email(db, email)?,
+    };
+    // A reconnected mailbox keeps its address as stored.
+    let email = previous.as_ref().map_or(email, |account| account.email.as_str());
     let id = previous
         .as_ref()
         .map(|account| account.id.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    persist_refresh(&auth, &id)?;
-    match store::upsert_account(db, &id, &email, true)
+    persist_refresh(auth, &id)?;
+    match store::upsert_account(db, &id, email, true)
         .and_then(|_| store::set_calendar(db, &id, calendar))
         .and_then(|_| store::get_account(db, &id))
     {
@@ -231,6 +276,17 @@ pub async fn connect(db: &Database, state: &MailSyncState) -> Result<MailAccount
             Err(error)
         }
     }
+}
+
+/// Whether JARVIS still depends on its grant for `email`: a connected mailbox
+/// is on that account, or it is the Assistant's. Google revokes per OAuth
+/// client and account, so revoking there would sign that out as well. What
+/// cannot be confirmed counts as in use, as in `revoke_unless_shared`.
+fn grant_in_use(db: &Database, main: &GoogleAuth, email: &str) -> bool {
+    let mailbox = store::list_accounts(db)
+        .map(|accounts| accounts.iter().any(|a| a.connected && same_account(&a.email, email)))
+        .unwrap_or(true);
+    mailbox || (main.is_linked() && super::additional::main_email(db).is_none_or(|m| same_account(&m, email)))
 }
 
 /// Revoke a mailbox's grant at Google before its credential is deleted, so a
@@ -259,7 +315,7 @@ async fn revoke_unless_shared(db: &Database, main: &GoogleAuth, account_id: &str
             None => None,
         };
         match main_email {
-            Some(email) if !email.eq_ignore_ascii_case(&account.email) => {}
+            Some(email) if !same_account(&email, &account.email) => {}
             Some(_) => {
                 log::info!("[mail] mailbox is the assistant's Google account; grant kept");
                 return;
@@ -376,7 +432,7 @@ pub(crate) async fn mailbox_session(db: &Database, account_id: &str) -> Result<(
             // mailbox as disconnected, or the background sync fails on it
             // every tick.
             let _ = store::set_connected(db, account_id, false);
-            "找不到此信箱的憑證，請按「連接 Gmail 帳戶」重新連接；本機郵件會保留。".to_string()
+            "找不到此信箱的憑證，請按此信箱的「重新連接」；本機郵件會保留。".to_string()
         } else {
             "未能讀取信箱憑證，請解鎖 macOS 鑰匙圈或重新連接。".to_string()
         }
@@ -948,6 +1004,150 @@ mod tests {
         // Repeated disconnect is valid even when its credential is already gone.
         disconnect(&db, &state, &main, &a).await.unwrap();
         KeychainStore::delete(KEYCHAIN_SERVICE, &b).unwrap();
+    }
+
+    /// A mailbox sign-in as it comes back from Google, with its own grant.
+    fn signed_in(refresh: &str) -> GoogleAuth {
+        let auth = GoogleAuth::new_empty();
+        *auth.refresh_token.lock().unwrap() = Some(refresh.to_string());
+        auth
+    }
+
+    /// The bug: a dead or disconnected mailbox could only be brought back
+    /// through the generic connect. Reconnecting it restores that mailbox:
+    /// same id, local mail kept, a new credential, and no second mailbox.
+    #[tokio::test]
+    async fn reconnecting_a_mailbox_restores_the_same_one_with_its_mail() {
+        let (db, a, b) = two_accounts();
+        let (state, main) = (MailSyncState::new(), GoogleAuth::new_empty());
+        disconnect(&db, &state, &main, &a).await.unwrap();
+        let expected = store::get_account(&db, &a).unwrap();
+        assert!(!expected.connected);
+
+        let grant = uuid::Uuid::new_v4().to_string();
+        let account = store_connection(&db, &main, &signed_in(&grant), Some(&expected), "First@Example.com", true).await.unwrap();
+        assert_eq!((account.id.as_str(), account.email.as_str()), (a.as_str(), "first@example.com"));
+        assert!(account.connected && account.calendar);
+        assert_eq!(account.message_count, 1, "local mail is kept");
+        assert_eq!(KeychainStore::get(KEYCHAIN_SERVICE, &a).unwrap(), grant);
+        assert_eq!(store::list_accounts(&db).unwrap().len(), 2, "no second mailbox");
+        assert!(!crate::auth::google::REVOKED_IN_TESTS.lock().unwrap().contains(&grant));
+        for id in [a, b] {
+            KeychainStore::delete(KEYCHAIN_SERVICE, &id).unwrap();
+        }
+    }
+
+    /// Google's page opens on the mailbox's address, but the user can still
+    /// pick another account there. Then nothing changes: no second mailbox,
+    /// no credential, and the grant just given is revoked.
+    #[tokio::test]
+    async fn a_reconnect_that_ended_on_another_account_changes_nothing() {
+        let (db, a, b) = two_accounts();
+        let (state, main) = (MailSyncState::new(), GoogleAuth::new_empty());
+        disconnect(&db, &state, &main, &a).await.unwrap();
+        let expected = store::get_account(&db, &a).unwrap();
+
+        let grant = uuid::Uuid::new_v4().to_string();
+        let result = store_connection(&db, &main, &signed_in(&grant), Some(&expected), "stranger@example.com", true).await;
+        assert_eq!(result.err().as_deref(), Some(WRONG_ACCOUNT));
+        assert_eq!(store::list_accounts(&db).unwrap().len(), 2, "no second mailbox");
+        assert!(!store::get_account(&db, &a).unwrap().connected, "still the one to reconnect");
+        assert!(KeychainStore::is_not_found(&KeychainStore::get(KEYCHAIN_SERVICE, &a).unwrap_err()), "no credential stored");
+        assert!(crate::auth::google::REVOKED_IN_TESTS.lock().unwrap().contains(&grant), "JARVIS keeps no grant for that account");
+        KeychainStore::delete(KEYCHAIN_SERVICE, &b).unwrap();
+    }
+
+    /// Google revokes per app and account. When the account chosen by
+    /// mistake is one JARVIS still uses (another connected mailbox, or the
+    /// Assistant's account), revoking would sign that out, so it is left.
+    #[tokio::test]
+    async fn a_wrong_account_that_jarvis_still_uses_is_not_revoked() {
+        let (db, a, b) = two_accounts();
+        let state = MailSyncState::new();
+        disconnect(&db, &state, &GoogleAuth::new_empty(), &a).await.unwrap();
+        let expected = store::get_account(&db, &a).unwrap();
+        let revoked = |grant: &String| crate::auth::google::REVOKED_IN_TESTS.lock().unwrap().contains(grant);
+
+        // Another connected mailbox.
+        let grant = uuid::Uuid::new_v4().to_string();
+        let result = store_connection(&db, &GoogleAuth::new_empty(), &signed_in(&grant), Some(&expected), "second@example.com", true).await;
+        assert_eq!(result.err().as_deref(), Some(WRONG_ACCOUNT));
+        assert!(!revoked(&grant));
+        assert_eq!(KeychainStore::get(KEYCHAIN_SERVICE, &b).unwrap(), "second-test-refresh", "its credential is untouched");
+
+        // The Assistant's account, and one whose address is not on record.
+        let main = GoogleAuth::signed_in_for_tests(&["https://www.googleapis.com/auth/calendar.events"]);
+        let grant = uuid::Uuid::new_v4().to_string();
+        let result = store_connection(&db, &main, &signed_in(&grant), Some(&expected), "me@example.com", true).await;
+        assert_eq!(result.err().as_deref(), Some(WRONG_ACCOUNT));
+        assert!(!revoked(&grant), "the Assistant's address is unconfirmed: keep");
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO user_preferences (key, value) VALUES (?1, 'me@example.com')",
+            [super::super::additional::MAIN_EMAIL_KEY],
+        ).unwrap();
+        let _ = store_connection(&db, &main, &signed_in(&grant), Some(&expected), "ME@example.com", true).await;
+        assert!(!revoked(&grant), "the Assistant's own account");
+        let _ = store_connection(&db, &main, &signed_in(&grant), Some(&expected), "stranger@example.com", true).await;
+        assert!(revoked(&grant), "an account JARVIS does not use");
+        assert_eq!(store::list_accounts(&db).unwrap().len(), 2);
+        KeychainStore::delete(KEYCHAIN_SERVICE, &b).unwrap();
+    }
+
+    /// Google can spell one account two ways (googlemail.com and gmail.com).
+    /// That is the mailbox being reconnected, not another account: refusing
+    /// it would also revoke the grant the user had just given. The same goes
+    /// for every revocation guard.
+    #[tokio::test]
+    async fn one_account_under_two_spellings_is_reconnected_and_never_revoked() {
+        let db = crate::db::test_database();
+        let (alex, other) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+        store::upsert_account(&db, &alex, "alex@googlemail.com", false).unwrap();
+        store::upsert_account(&db, &other, "other@example.com", false).unwrap();
+        let revoked = |grant: &String| crate::auth::google::REVOKED_IN_TESTS.lock().unwrap().contains(grant);
+
+        let expected = store::get_account(&db, &alex).unwrap();
+        let grant = uuid::Uuid::new_v4().to_string();
+        let account = store_connection(&db, &GoogleAuth::new_empty(), &signed_in(&grant), Some(&expected), "alex@gmail.com", true).await.unwrap();
+        assert_eq!((account.id.as_str(), account.email.as_str()), (alex.as_str(), "alex@googlemail.com"));
+        assert!(account.connected);
+        assert!(!revoked(&grant));
+        assert_eq!(store::list_accounts(&db).unwrap().len(), 2, "no second mailbox");
+
+        // Reconnecting the other mailbox ends on Alex's account by mistake:
+        // refused, but the grant Alex's connected mailbox uses is kept.
+        let expected = store::get_account(&db, &other).unwrap();
+        let grant = uuid::Uuid::new_v4().to_string();
+        let result = store_connection(&db, &GoogleAuth::new_empty(), &signed_in(&grant), Some(&expected), "Alex@Gmail.com", true).await;
+        assert_eq!(result.err().as_deref(), Some(WRONG_ACCOUNT));
+        assert!(!revoked(&grant), "a connected mailbox is on that account");
+
+        // Likewise the Assistant's account, recorded under the other spelling.
+        let main = GoogleAuth::signed_in_for_tests(&["https://www.googleapis.com/auth/calendar.events"]);
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO user_preferences (key, value) VALUES (?1, 'me@googlemail.com')",
+            [super::super::additional::MAIN_EMAIL_KEY],
+        ).unwrap();
+        let result = store_connection(&db, &main, &signed_in(&grant), Some(&expected), "me@gmail.com", true).await;
+        assert_eq!(result.err().as_deref(), Some(WRONG_ACCOUNT));
+        assert!(!revoked(&grant), "the Assistant's own account");
+        KeychainStore::delete(KEYCHAIN_SERVICE, &alex).unwrap();
+    }
+
+    /// The generic connect keeps its behaviour: any account may be chosen. A
+    /// new address is a new mailbox; a known one is that mailbox again.
+    #[tokio::test]
+    async fn connecting_without_a_mailbox_in_mind_accepts_any_account() {
+        let (db, a, b) = two_accounts();
+        let main = GoogleAuth::new_empty();
+        let added = store_connection(&db, &main, &signed_in("third-test-refresh"), None, "third@example.com", false).await.unwrap();
+        assert!(added.connected && !added.calendar);
+        assert_eq!(store::list_accounts(&db).unwrap().len(), 3);
+        let again = store_connection(&db, &main, &signed_in("first-again"), None, "first@example.com", true).await.unwrap();
+        assert_eq!(again.id, a);
+        assert_eq!(store::list_accounts(&db).unwrap().len(), 3);
+        for id in [a, b, added.id] {
+            KeychainStore::delete(KEYCHAIN_SERVICE, &id).unwrap();
+        }
     }
 
     /// Gmail is optional for the Assistant now, so its address may come from
