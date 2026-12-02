@@ -1,0 +1,623 @@
+import { denial, hkMonth } from './entitlement';
+import type { Denial, Plan } from './entitlement';
+
+/**
+ * Prepaid top-up credit: the money rules, as pure functions. Each planner takes the user's credit state as read
+ * and returns the writes to make (a Mutation) or null when there is nothing to write. Nothing here reads a
+ * clock, a table or Stripe, so every rule is tested without them. credit-store.ts applies a Mutation in one
+ * DynamoDB transaction guarded by the account version, so two planners never act on the same state.
+ *
+ * Units: US$ micros (1,000,000 = US$1) and HK cents, always whole numbers. The HK$ per US$ rate is an integer
+ * times 10,000 (78000 = 7.80). No function here uses a fraction.
+ */
+
+const E8 = 100_000_000n;
+
+function whole(value: number, name: string): bigint {
+  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`${name} must be a whole number, zero or more`);
+  return BigInt(value);
+}
+
+function rate(rateE4: number): bigint {
+  if (!Number.isSafeInteger(rateE4) || rateE4 <= 0) throw new RangeError('rate must be a positive whole number');
+  return BigInt(rateE4);
+}
+
+/** US$ micros bought by an amount of HK cents: HK$ / rate, rounded down. */
+export function hkdCentsToMicros(cents: number, rateE4: number): number {
+  return Number((whole(cents, 'cents') * E8) / rate(rateE4));
+}
+
+/**
+ * HK cents shown for an amount of US$ micros at a lot's rate, to the nearest cent. The purchase rounded the
+ * micros down by less than one micro, so an unspent lot shows exactly what was paid.
+ */
+export function microsToHkdCents(micros: number, rateE4: number): number {
+  return Number((whole(micros, 'micros') * rate(rateE4) + E8 / 2n) / E8);
+}
+
+/** "63.20" for 6320 cents. */
+export function formatHkd(cents: number): string {
+  whole(cents, 'cents');
+  return `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, '0')}`;
+}
+
+/** "7.8000" for 78000. */
+export function formatRate(rateE4: number): string {
+  rate(rateE4);
+  return `${Math.floor(rateE4 / 10_000)}.${String(rateE4 % 10_000).padStart(4, '0')}`;
+}
+
+/**
+ * The same day and time `months` calendar months later, in UTC. A day the target month does not have becomes
+ * that month's last day (29 February + 12 months = 28 February).
+ */
+export function addMonths(iso: string, months: number): string {
+  const from = new Date(iso);
+  if (Number.isNaN(from.getTime()) || !Number.isSafeInteger(months) || months < 0) throw new RangeError('invalid date or months');
+  const target = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + months, 1, from.getUTCHours(), from.getUTCMinutes(), from.getUTCSeconds(), from.getUTCMilliseconds()));
+  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+  target.setUTCDate(Math.min(from.getUTCDate(), lastDay));
+  return target.toISOString();
+}
+
+/** One purchase of credit. The lot id is the Stripe Checkout session id. */
+export interface Lot {
+  lotId: string;
+  paymentIntentId: string | null;
+  hkdPaidCents: number;
+  /** The rate the lot was bought at; it never changes. */
+  rateE4: number;
+  /** Credit bought: hkdPaidCents at rateE4, rounded down. */
+  usdMicros: number;
+  remainingMicros: number;
+  /** HK cents of refunds and lost disputes applied to this lot, and the credit deducted for them. */
+  refundedCents: number;
+  refundedMicros: number;
+  /** Credit the expiry job zeroed, and how much of that a later refund has since accounted for. */
+  expiredMicros: number;
+  expiredReturnedMicros: number;
+  /** Part of the purchase that paid a debt instead of becoming credit. */
+  debtPaidMicros: number;
+  purchasedAt: string;
+  expiresAt: string;
+}
+
+export interface Hold { lotId: string; micros: number }
+
+/** Credit held for one request in flight. It holds request metadata only: never a prompt or a reply. */
+export interface Reservation {
+  requestId: string;
+  createdAt: string;
+  periodKey: string;
+  /** The most this request may take from the monthly allowance, fixed when it was admitted. */
+  allowanceMicros: number;
+  /** Lots in spend order; settlement debits them in this order. */
+  holds: Hold[];
+  totalMicros: number;
+  workload: string;
+  modelId: string;
+  requestBytes: number;
+  maxTokens: number;
+  appVersion: string | null;
+}
+
+export interface CreditState {
+  /** 0 until the account row exists. Every write raises it by one. */
+  version: number;
+  debtMicros: number;
+  /** Ids of open disputes. JARVIS AI is suspended while there is one. */
+  disputes: string[];
+  lots: Lot[];
+  reservations: Reservation[];
+}
+
+export const EMPTY_STATE: CreditState = { version: 0, debtMicros: 0, disputes: [], lots: [], reservations: [] };
+
+export type HistoryKind = 'purchase' | 'debt_settlement' | 'refund' | 'refund_shortfall' | 'debt' | 'expiry' | 'dispute_opened' | 'dispute_won' | 'dispute_lost';
+
+/** One ledger line. `ref` makes the line unique within its kind; amounts are magnitudes, the kind gives the direction. */
+export interface HistoryEntry {
+  kind: HistoryKind;
+  at: string;
+  ref: string;
+  lotId: string | null;
+  usdMicros: number;
+  hkdCents: number | null;
+  /** The Checkout session, refund, dispute or request that caused the line. */
+  sourceId: string;
+}
+
+export type NoticeKind = 'refund' | 'expiry' | 'dispute_opened' | 'dispute_won' | 'dispute_lost';
+
+export interface Notice {
+  kind: NoticeKind;
+  at: string;
+  ref: string;
+  lotId: string | null;
+  /** Refunded, expired or disputed amount. */
+  hkdCents: number;
+  /** Refunds only: credit already used from that purchase that was taken from the rest of the balance. */
+  takenHkdCents: number;
+  /** Refunds only: what could not be taken and is now owed. */
+  debtMicros: number;
+  debtHkdCents: number;
+}
+
+export type FlagKind =
+  | 'dispute_opened' | 'dispute_lost' | 'dispute_status_unknown' | 'debt_recorded' | 'refund_exceeds_purchase'
+  | 'unfunded_spend' | 'stale_reservation' | 'payment_mismatch' | 'refund_not_hkd' | 'refund_reversed';
+
+/** Something the founder must look at. Details are ids and amounts only. */
+export interface Flag { kind: FlagKind; ref: string; at: string; details: Record<string, string | number | null> }
+
+export interface RefundRecord {
+  refundId: string;
+  kind: 'refund' | 'dispute_lost';
+  lotId: string;
+  hkdCents: number;
+  usdMicros: number;
+  fromLotMicros: number;
+  fromExpiredMicros: number;
+  fromOtherLotsMicros: number;
+  debtMicros: number;
+  appliedAt: string;
+}
+
+export type DisputeStatus = 'open' | 'won' | 'lost' | 'warning_closed';
+
+export interface DisputeRecord {
+  disputeId: string;
+  lotId: string;
+  hkdCents: number;
+  status: DisputeStatus;
+  openedAt: string | null;
+  closedAt: string | null;
+}
+
+/** Everything one transaction writes for a user. Lots are whole rows; `createdLot` names the one that must not exist yet. */
+export interface Mutation {
+  debtMicros: number;
+  disputes: string[];
+  lots: Lot[];
+  createdLot: string | null;
+  reserve: Reservation | null;
+  release: string[];
+  history: HistoryEntry[];
+  notices: Notice[];
+  flags: Flag[];
+  refund: RefundRecord | null;
+  dispute: DisputeRecord | null;
+}
+
+/** Whole numbers only, compared as instants: both come from toISOString, but a hand-written row must not misorder. */
+const time = (iso: string): number => Date.parse(iso);
+
+export const isExpired = (lot: Lot, now: Date): boolean => now.getTime() >= time(lot.expiresAt);
+
+/** Lots that can be spent, in spend order: earliest expiry first, then earliest purchase, then id. */
+export function spendOrder(lots: Lot[], now: Date): Lot[] {
+  return lots
+    .filter(lot => lot.remainingMicros > 0 && !isExpired(lot, now))
+    .sort((a, b) => time(a.expiresAt) - time(b.expiresAt) || time(a.purchasedAt) - time(b.purchasedAt) || (a.lotId < b.lotId ? -1 : a.lotId > b.lotId ? 1 : 0));
+}
+
+/** Credit held by requests in flight, per lot; `except` leaves one request's own holds out. */
+function heldByLot(reservations: Reservation[], except?: string): Map<string, number> {
+  const held = new Map<string, number>();
+  for (const reservation of reservations) {
+    if (reservation.requestId === except) continue;
+    for (const hold of reservation.holds) held.set(hold.lotId, (held.get(hold.lotId) ?? 0) + hold.micros);
+  }
+  return held;
+}
+
+/** Credit not used and not expired, including what requests in flight are holding. */
+export function balanceMicros(state: CreditState, now: Date): number {
+  return spendOrder(state.lots, now).reduce((sum, lot) => sum + lot.remainingMicros, 0);
+}
+
+/** Credit a new request could reserve now: the balance less what requests in flight are holding. */
+export function spendableMicros(state: CreditState, now: Date): number {
+  const held = heldByLot(state.reservations);
+  return spendOrder(state.lots, now).reduce((sum, lot) => sum + Math.max(0, lot.remainingMicros - (held.get(lot.lotId) ?? 0)), 0);
+}
+
+export type LotStatus = 'active' | 'depleted' | 'expired' | 'refunded';
+
+export function lotStatus(lot: Lot, now: Date): LotStatus {
+  if (lot.refundedCents >= lot.hkdPaidCents) return 'refunded';
+  if (isExpired(lot, now)) return 'expired';
+  return lot.remainingMicros > 0 ? 'active' : 'depleted';
+}
+
+/** A working copy of the state that records what a planner changed. */
+class Draft {
+  debtMicros: number;
+  disputes: string[];
+  createdLot: string | null = null;
+  reserve: Reservation | null = null;
+  release: string[] = [];
+  history: HistoryEntry[] = [];
+  notices: Notice[] = [];
+  flags: Flag[] = [];
+  refund: RefundRecord | null = null;
+  dispute: DisputeRecord | null = null;
+  private readonly lots = new Map<string, Lot>();
+  private readonly touched = new Set<string>();
+  private reservations: Reservation[];
+
+  constructor(state: CreditState) {
+    this.debtMicros = state.debtMicros;
+    this.disputes = [...state.disputes];
+    for (const lot of state.lots) this.lots.set(lot.lotId, { ...lot });
+    this.reservations = state.reservations;
+  }
+
+  /** A lot to read. */
+  peek(lotId: string): Lot | undefined { return this.lots.get(lotId); }
+  /** A lot to change: it will be written. */
+  edit(lotId: string): Lot {
+    const lot = this.lots.get(lotId);
+    if (!lot) throw new Error('unknown lot');
+    this.touched.add(lotId);
+    return lot;
+  }
+  add(lot: Lot): void { this.lots.set(lot.lotId, lot); this.touched.add(lot.lotId); this.createdLot = lot.lotId; }
+  drop(requestId: string): void { this.release.push(requestId); this.reservations = this.reservations.filter(r => r.requestId !== requestId); }
+  all(): Lot[] { return [...this.lots.values()]; }
+  /** Holds of every request still in flight after this mutation. */
+  held(): Map<string, number> { return heldByLot(this.reservations); }
+
+  /** Lots with credit no request is holding, in spend order, each with that free amount. */
+  free(now: Date, except?: string): { lot: Lot; micros: number }[] {
+    const held = this.held();
+    return spendOrder(this.all(), now)
+      .filter(lot => lot.lotId !== except)
+      .map(lot => ({ lot, micros: lot.remainingMicros - (held.get(lot.lotId) ?? 0) }))
+      .filter(entry => entry.micros > 0);
+  }
+
+  /**
+   * A debt is paid as soon as there is credit no request is holding: from a new purchase, or from what a
+   * finished request did not use. One ledger line per lot touched.
+   */
+  payDebt(now: Date, sourceId: string): void {
+    for (const { lot, micros } of this.free(now)) {
+      if (this.debtMicros === 0) return;
+      const paid = Math.min(this.debtMicros, micros);
+      this.edit(lot.lotId).remainingMicros -= paid;
+      this.debtMicros -= paid;
+      this.history.push({ kind: 'debt_settlement', at: now.toISOString(), ref: `${sourceId}#${lot.lotId}`, lotId: lot.lotId, usdMicros: paid, hkdCents: microsToHkdCents(paid, lot.rateE4), sourceId });
+    }
+  }
+
+  finish(): Mutation {
+    return {
+      debtMicros: this.debtMicros, disputes: this.disputes,
+      lots: [...this.touched].map(id => this.lots.get(id)!), createdLot: this.createdLot,
+      reserve: this.reserve, release: this.release,
+      history: this.history, notices: this.notices, flags: this.flags, refund: this.refund, dispute: this.dispute,
+    };
+  }
+}
+
+export type AdmissionDenial = Denial | 'settle_balance' | 'insufficient_credit';
+
+export type Admission =
+  | { ok: false; code: AdmissionDenial; balanceMicros?: number; requiredMicros?: number }
+  | {
+    ok: true;
+    /** Where the request's usage is counted: the plan's period, or the Hong Kong month when only top-up credit pays. */
+    periodKey: string;
+    /** The most the request may take from the allowance. */
+    allowanceMicros: number;
+    /** Credit to reserve before the model is called. 0 means the allowance covers the request's maximum cost. */
+    lotMicros: number;
+    /** True when the reservation must cover lotMicros in full, false when it takes what is spendable. */
+    exact: boolean;
+  };
+
+/**
+ * Whether a request may proceed and how it is paid: the monthly allowance first, then top-up lots.
+ *
+ * While some allowance is left the request is admitted as before top-ups existed, and lots are reserved only for
+ * the part of its maximum cost the allowance cannot cover. With no allowance left (or no plan), the lots must
+ * cover the whole maximum cost, or the request is refused.
+ */
+export function admit(plan: Plan, usedMicros: number, state: CreditState, maxCostMicros: number, paused: boolean, now: Date): Admission {
+  if (plan.state === 'suspended' || state.disputes.length > 0) return { ok: false, code: 'suspended' };
+  if (state.debtMicros > 0) return { ok: false, code: 'settle_balance' };
+  const refused = denial(plan, usedMicros, paused);
+  const spendable = spendableMicros(state, now);
+  if (refused === null) {
+    const allowance = plan.capMicros - usedMicros;
+    return { ok: true, periodKey: plan.periodKey!, allowanceMicros: allowance, lotMicros: Math.min(Math.max(0, maxCostMicros - allowance), spendable), exact: false };
+  }
+  if (refused === 'paused' || refused === 'suspended') return { ok: false, code: refused };
+  // The plan gives nothing (none, or its allowance is used up). Without top-up credit the answer is the plan's own.
+  if (balanceMicros(state, now) === 0) return { ok: false, code: refused };
+  if (paused) return { ok: false, code: 'paused' };
+  if (spendable < maxCostMicros) return { ok: false, code: 'insufficient_credit', balanceMicros: spendable, requiredMicros: maxCostMicros };
+  return { ok: true, periodKey: plan.periodKey ?? hkMonth(now).key, allowanceMicros: 0, lotMicros: maxCostMicros, exact: true };
+}
+
+export interface ReserveRequest {
+  requestId: string;
+  periodKey: string;
+  allowanceMicros: number;
+  lotMicros: number;
+  exact: boolean;
+  workload: string;
+  modelId: string;
+  requestBytes: number;
+  maxTokens: number;
+  appVersion: string | null;
+}
+
+export type ReservePlan =
+  | { ok: false; code: 'suspended' | 'settle_balance' | 'insufficient_credit'; balanceMicros?: number; requiredMicros?: number }
+  /** `reservation` is null when nothing needed holding (only possible when `exact` is false). */
+  | { ok: true; reservation: Reservation | null; mutation: Mutation | null };
+
+/** Holds credit for one request across lots in spend order. It never holds more than is spendable. */
+export function planReserve(state: CreditState, request: ReserveRequest, now: Date): ReservePlan {
+  const existing = state.reservations.find(r => r.requestId === request.requestId);
+  // A retry after a write whose answer was lost: the hold is already there.
+  if (existing) return { ok: true, reservation: existing, mutation: null };
+  if (state.disputes.length > 0) return { ok: false, code: 'suspended' };
+  if (state.debtMicros > 0) return { ok: false, code: 'settle_balance' };
+  const draft = new Draft(state);
+  const free = draft.free(now);
+  const spendable = free.reduce((sum, entry) => sum + entry.micros, 0);
+  if (request.exact && spendable < request.lotMicros) return { ok: false, code: 'insufficient_credit', balanceMicros: spendable, requiredMicros: request.lotMicros };
+  let left = Math.min(request.lotMicros, spendable);
+  if (left === 0) return { ok: true, reservation: null, mutation: null };
+  const holds: Hold[] = [];
+  for (const { lot, micros } of free) {
+    if (left === 0) break;
+    const take = Math.min(left, micros);
+    holds.push({ lotId: lot.lotId, micros: take });
+    left -= take;
+  }
+  const reservation: Reservation = {
+    requestId: request.requestId, createdAt: now.toISOString(), periodKey: request.periodKey, allowanceMicros: request.allowanceMicros,
+    holds, totalMicros: holds.reduce((sum, hold) => sum + hold.micros, 0),
+    workload: request.workload, modelId: request.modelId, requestBytes: request.requestBytes, maxTokens: request.maxTokens, appVersion: request.appVersion,
+  };
+  draft.reserve = reservation;
+  return { ok: true, reservation, mutation: draft.finish() };
+}
+
+/** How one request's billed cost was paid. */
+export interface Split {
+  /** Counted against the monthly allowance, including any part past it that no lot was held for. */
+  allowanceMicros: number;
+  /** Taken from top-up lots. */
+  topupMicros: number;
+  /** Cost beyond what was held, for a request with no allowance: charged to nobody and flagged. */
+  unfundedMicros: number;
+  lots: Hold[];
+}
+
+/**
+ * Settles a request: the allowance first (up to what was fixed at admission), then the held lots in order, and
+ * the rest of each hold is released. A lot is never debited beyond its hold. Returns null when the reservation
+ * no longer exists (already settled, released or swept).
+ */
+export function planSettle(state: CreditState, requestId: string, billedMicros: number, now: Date): { mutation: Mutation; split: Split } | null {
+  const reservation = state.reservations.find(r => r.requestId === requestId);
+  if (!reservation) return null;
+  whole(billedMicros, 'billedMicros');
+  const draft = new Draft(state);
+  const fromAllowance = Math.min(billedMicros, reservation.allowanceMicros);
+  let left = Math.min(billedMicros - fromAllowance, reservation.totalMicros);
+  const beyond = billedMicros - fromAllowance - left;
+  const lots: Hold[] = [];
+  for (const hold of reservation.holds) {
+    if (left === 0) break;
+    const lot = draft.edit(hold.lotId);
+    const take = Math.min(left, hold.micros, lot.remainingMicros);
+    if (take === 0) continue;
+    lot.remainingMicros -= take;
+    lots.push({ lotId: hold.lotId, micros: take });
+    left -= take;
+  }
+  const topupMicros = lots.reduce((sum, hold) => sum + hold.micros, 0);
+  // `left` is above 0 only if a held lot no longer has the credit, which no planner allows. It is never charged.
+  const overAllowance = reservation.allowanceMicros > 0 ? beyond : 0;
+  const unfundedMicros = billedMicros - fromAllowance - overAllowance - topupMicros;
+  if (unfundedMicros > 0) draft.flags.push({ kind: 'unfunded_spend', ref: requestId, at: now.toISOString(), details: { requestId, billedMicros, heldMicros: reservation.totalMicros, unfundedMicros } });
+  draft.drop(requestId);
+  draft.payDebt(now, requestId);
+  return { mutation: draft.finish(), split: { allowanceMicros: fromAllowance + overAllowance, topupMicros, unfundedMicros, lots } };
+}
+
+/** Releases a request's hold without charging anything (the model was never reached, or it produced nothing). */
+export function planRelease(state: CreditState, requestId: string, now: Date): Mutation | null {
+  if (!state.reservations.some(r => r.requestId === requestId)) return null;
+  const draft = new Draft(state);
+  draft.drop(requestId);
+  draft.payDebt(now, requestId);
+  return draft.finish();
+}
+
+/** A hold older than this belongs to a request that can no longer be running (the proxy's limit is 300 seconds). */
+export const STALE_RESERVATION_MS = 15 * 60_000;
+
+export const isStale = (reservation: Reservation, now: Date): boolean => now.getTime() - time(reservation.createdAt) >= STALE_RESERVATION_MS;
+
+/**
+ * Resolves a hold left by a request that crashed or timed out: charges the given estimate as a settlement would
+ * and flags it. Null when the reservation is gone or not yet stale.
+ */
+export function planSweep(state: CreditState, requestId: string, estimatedMicros: number, now: Date): { mutation: Mutation; split: Split; reservation: Reservation } | null {
+  const reservation = state.reservations.find(r => r.requestId === requestId);
+  if (!reservation || !isStale(reservation, now)) return null;
+  const settled = planSettle(state, requestId, estimatedMicros, now)!;
+  settled.mutation.flags.push({ kind: 'stale_reservation', ref: requestId, at: now.toISOString(), details: { requestId, heldMicros: reservation.totalMicros, estimatedMicros, createdAt: reservation.createdAt } });
+  return { ...settled, reservation };
+}
+
+export interface Purchase {
+  /** The Checkout session id. */
+  lotId: string;
+  paymentIntentId: string | null;
+  hkdPaidCents: number;
+  rateE4: number;
+  purchasedAt: string;
+  expiryMonths: number;
+}
+
+/**
+ * Creates the lot for a paid session. Null when the lot exists already (the same event again, or the other
+ * paid event of the same session). A debt is paid first; the rest becomes the lot's credit.
+ */
+export function planPurchase(state: CreditState, purchase: Purchase, now: Date): Mutation | null {
+  if (state.lots.some(lot => lot.lotId === purchase.lotId)) return null;
+  const usdMicros = hkdCentsToMicros(purchase.hkdPaidCents, purchase.rateE4);
+  if (usdMicros <= 0) throw new RangeError('a purchase must buy some credit');
+  const draft = new Draft(state);
+  const debtPaid = Math.min(draft.debtMicros, usdMicros);
+  draft.add({
+    lotId: purchase.lotId, paymentIntentId: purchase.paymentIntentId, hkdPaidCents: purchase.hkdPaidCents, rateE4: purchase.rateE4,
+    usdMicros, remainingMicros: usdMicros - debtPaid, refundedCents: 0, refundedMicros: 0, expiredMicros: 0, expiredReturnedMicros: 0,
+    debtPaidMicros: debtPaid, purchasedAt: purchase.purchasedAt, expiresAt: addMonths(purchase.purchasedAt, purchase.expiryMonths),
+  });
+  draft.history.push({ kind: 'purchase', at: purchase.purchasedAt, ref: purchase.lotId, lotId: purchase.lotId, usdMicros, hkdCents: purchase.hkdPaidCents, sourceId: purchase.lotId });
+  if (debtPaid > 0) {
+    draft.debtMicros -= debtPaid;
+    draft.history.push({ kind: 'debt_settlement', at: now.toISOString(), ref: `${purchase.lotId}#${purchase.lotId}`, lotId: purchase.lotId, usdMicros: debtPaid, hkdCents: microsToHkdCents(debtPaid, purchase.rateE4), sourceId: purchase.lotId });
+  }
+  return draft.finish();
+}
+
+export interface Deduction {
+  /** The Stripe refund id, or the dispute id for a lost dispute. */
+  refundId: string;
+  kind: 'refund' | 'dispute_lost';
+  lotId: string;
+  hkdCents: number;
+}
+
+/**
+ * Removes the credit a refund (or a lost dispute) paid back, converted at the lot's own rate. From the lot
+ * first; what the lot no longer has comes from the user's other lots, earliest expiry first; what is still
+ * missing becomes a debt. Credit a request in flight is holding is left alone: if that request does not use
+ * it, it pays the debt when the request settles.
+ */
+function deduct(draft: Draft, deduction: Deduction, now: Date): void {
+  const at = now.toISOString();
+  const lot = draft.edit(deduction.lotId);
+  const refundedCents = lot.refundedCents + deduction.hkdCents;
+  if (refundedCents > lot.hkdPaidCents) {
+    draft.flags.push({ kind: 'refund_exceeds_purchase', ref: deduction.refundId, at, details: { refundId: deduction.refundId, lotId: lot.lotId, hkdCents: deduction.hkdCents, alreadyRefundedCents: lot.refundedCents, hkdPaidCents: lot.hkdPaidCents } });
+  }
+  const counted = Math.min(refundedCents, lot.hkdPaidCents);
+  // Worked out on the running total, so partial refunds that add up to the whole purchase remove exactly the whole credit.
+  const target = counted === lot.hkdPaidCents ? lot.usdMicros : hkdCentsToMicros(counted, lot.rateE4);
+  const usdMicros = target - lot.refundedMicros;
+  const held = draft.held().get(lot.lotId) ?? 0;
+  const fromLot = Math.min(usdMicros, Math.max(0, lot.remainingMicros - held));
+  lot.remainingMicros -= fromLot;
+  // Credit that expired unused was never spent: a refund of it takes nothing from the rest of the balance.
+  const fromExpired = Math.min(usdMicros - fromLot, lot.expiredMicros - lot.expiredReturnedMicros);
+  lot.expiredReturnedMicros += fromExpired;
+  lot.refundedCents = counted;
+  lot.refundedMicros = target;
+  draft.history.push({ kind: deduction.kind === 'refund' ? 'refund' : 'dispute_lost', at, ref: deduction.refundId, lotId: lot.lotId, usdMicros, hkdCents: deduction.hkdCents, sourceId: deduction.refundId });
+
+  let shortfall = usdMicros - fromLot - fromExpired;
+  let fromOthers = 0;
+  for (const { lot: other, micros } of draft.free(now, lot.lotId)) {
+    if (shortfall === 0) break;
+    const take = Math.min(shortfall, micros);
+    draft.edit(other.lotId).remainingMicros -= take;
+    shortfall -= take;
+    fromOthers += take;
+    draft.history.push({ kind: 'refund_shortfall', at, ref: `${deduction.refundId}#${other.lotId}`, lotId: other.lotId, usdMicros: take, hkdCents: microsToHkdCents(take, other.rateE4), sourceId: deduction.refundId });
+  }
+  if (shortfall > 0) {
+    draft.debtMicros += shortfall;
+    draft.history.push({ kind: 'debt', at, ref: deduction.refundId, lotId: lot.lotId, usdMicros: shortfall, hkdCents: microsToHkdCents(shortfall, lot.rateE4), sourceId: deduction.refundId });
+    draft.flags.push({ kind: 'debt_recorded', ref: deduction.refundId, at, details: { refundId: deduction.refundId, lotId: lot.lotId, debtMicros: shortfall } });
+  }
+  draft.refund = {
+    refundId: deduction.refundId, kind: deduction.kind, lotId: lot.lotId, hkdCents: deduction.hkdCents, usdMicros,
+    fromLotMicros: fromLot, fromExpiredMicros: fromExpired, fromOtherLotsMicros: fromOthers, debtMicros: shortfall, appliedAt: at,
+  };
+  draft.notices.push({
+    kind: deduction.kind === 'refund' ? 'refund' : 'dispute_lost', at, ref: deduction.refundId, lotId: lot.lotId, hkdCents: deduction.hkdCents,
+    takenHkdCents: microsToHkdCents(fromOthers, lot.rateE4), debtMicros: shortfall, debtHkdCents: microsToHkdCents(shortfall, lot.rateE4),
+  });
+}
+
+/** Applies a refund once. `applied` says whether the refund's record exists already; null means nothing to write. */
+export function planRefund(state: CreditState, deduction: Deduction, applied: boolean, now: Date): Mutation | null {
+  if (applied) return null;
+  if (!state.lots.some(lot => lot.lotId === deduction.lotId)) throw new Error('refund for a lot that does not exist');
+  whole(deduction.hkdCents, 'hkdCents');
+  const draft = new Draft(state);
+  deduct(draft, deduction, now);
+  return draft.finish();
+}
+
+export interface DisputeEvent { disputeId: string; lotId: string; hkdCents: number }
+
+/**
+ * A dispute was opened: JARVIS AI is suspended for the user until it closes. Nothing happens when the dispute
+ * is known already, open or closed (the same event again, or `created` arriving after `closed`).
+ */
+export function planDisputeOpened(state: CreditState, event: DisputeEvent, known: DisputeRecord | null, now: Date): Mutation | null {
+  if (known) return null;
+  const at = now.toISOString();
+  const draft = new Draft(state);
+  if (!draft.disputes.includes(event.disputeId)) draft.disputes.push(event.disputeId);
+  draft.dispute = { disputeId: event.disputeId, lotId: event.lotId, hkdCents: event.hkdCents, status: 'open', openedAt: at, closedAt: null };
+  draft.history.push({ kind: 'dispute_opened', at, ref: event.disputeId, lotId: event.lotId, usdMicros: 0, hkdCents: event.hkdCents, sourceId: event.disputeId });
+  draft.notices.push({ kind: 'dispute_opened', at, ref: event.disputeId, lotId: event.lotId, hkdCents: event.hkdCents, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
+  draft.flags.push({ kind: 'dispute_opened', ref: event.disputeId, at, details: { disputeId: event.disputeId, lotId: event.lotId, hkdCents: event.hkdCents } });
+  return draft.finish();
+}
+
+/**
+ * A dispute closed: the suspension ends. Lost is treated as a refund of the disputed amount; won and
+ * warning_closed change no credit. Nothing happens when the dispute is closed already.
+ */
+export function planDisputeClosed(state: CreditState, event: DisputeEvent & { outcome: Exclude<DisputeStatus, 'open'> }, known: DisputeRecord | null, deducted: boolean, now: Date): Mutation | null {
+  if (known && known.status !== 'open') return null;
+  const at = now.toISOString();
+  const draft = new Draft(state);
+  draft.disputes = draft.disputes.filter(id => id !== event.disputeId);
+  draft.dispute = { disputeId: event.disputeId, lotId: event.lotId, hkdCents: event.hkdCents, status: event.outcome, openedAt: known?.openedAt ?? null, closedAt: at };
+  if (event.outcome === 'lost') {
+    // The deduction writes the ledger line and the notice for a lost dispute.
+    if (!deducted) deduct(draft, { refundId: event.disputeId, kind: 'dispute_lost', lotId: event.lotId, hkdCents: event.hkdCents }, now);
+    draft.flags.push({ kind: 'dispute_lost', ref: event.disputeId, at, details: { disputeId: event.disputeId, lotId: event.lotId, hkdCents: event.hkdCents } });
+  } else {
+    draft.history.push({ kind: 'dispute_won', at, ref: event.disputeId, lotId: event.lotId, usdMicros: 0, hkdCents: event.hkdCents, sourceId: event.disputeId });
+    draft.notices.push({ kind: 'dispute_won', at, ref: event.disputeId, lotId: event.lotId, hkdCents: event.hkdCents, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
+  }
+  return draft.finish();
+}
+
+/**
+ * Zeroes lots whose expiry has passed and writes one audit line and one notice per lot. A lot a request in
+ * flight is holding is left for the next run: it cannot be spent by a new request either way.
+ */
+export function planExpiry(state: CreditState, now: Date): Mutation | null {
+  const draft = new Draft(state);
+  const held = draft.held();
+  const at = now.toISOString();
+  for (const stored of state.lots) {
+    if (!isExpired(stored, now) || stored.remainingMicros === 0 || (held.get(stored.lotId) ?? 0) > 0) continue;
+    const lot = draft.edit(stored.lotId);
+    const expired = lot.remainingMicros;
+    const hkdCents = microsToHkdCents(expired, lot.rateE4);
+    lot.expiredMicros += expired;
+    lot.remainingMicros = 0;
+    draft.history.push({ kind: 'expiry', at, ref: lot.lotId, lotId: lot.lotId, usdMicros: expired, hkdCents, sourceId: lot.lotId });
+    draft.notices.push({ kind: 'expiry', at, ref: lot.lotId, lotId: lot.lotId, hkdCents, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
+  }
+  return draft.history.length > 0 ? draft.finish() : null;
+}
