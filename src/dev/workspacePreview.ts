@@ -49,9 +49,13 @@ export function installWorkspacePreview() {
   const firstRun = homeFlags.has('first-run');
   // Add &jarvis for the JARVIS AI option, where the sign-in and its test succeed; &jarvis=refused for an
   // account the service refuses, &jarvis=unavailable for one it has nothing for, &jarvis=unfinished for a
-  // sign-in the browser never finishes. Cancel sign-in ends the wait. No server is asked.
+  // sign-in the browser never finishes, &jarvis=expired for someone signed in whose session the service no
+  // longer accepts. Cancel sign-in ends the wait. No server is asked.
   const jarvisAi = homeFlags.get('jarvis');
-  let jarvisAiSignedIn = false;
+  let jarvisAiExpired = jarvisAi === 'expired';
+  let jarvisAiSignedIn = jarvisAiExpired;
+  // A refused test request as the backend sends it (ai/failure.rs): its sentence in the interface language.
+  const jarvisAiRefused = (code: string, en: string, zh: string) => JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code, provider_reason: null, message: saved.ui_locale === 'zh-HK' ? zh : en } } });
   let endSignIn: (() => void) | null = null;
   const localDay = (iso: string) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
   const homeBrief = { date: shift(0), shown_at: day + ' 08:30:00', trigger: 'scheduled', local: [now.toDateString(), 'Meetings: 4 today', '  09:30　Standup', '  11:00　Evoke pilot check-in', 'Tasks: 1 overdue, 1 due today', 'Mail: 3 unread'].join('\n'), summary: 'Four meetings today. **Reply to Jordan about the quote** before the onboarding review.', summary_pending: false, summary_error: null };
@@ -220,8 +224,8 @@ export function installWorkspacePreview() {
       // Nothing is sent or saved: the preview answers as if the test passed and keeps no key.
       case 'choose_ai': { const c = args.choice;
         if (c.provider === 'jarvis_ai') {
-          // The backend's sentence for an account without credit (ai/failure.rs), in the interface language.
-          if (jarvisAi === 'refused') throw JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code: 'not_entitled', provider_reason: null, message: saved.ui_locale === 'zh-HK' ? '這個帳戶目前沒有可用的 JARVIS AI 額度。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。' : 'No JARVIS AI credit is available for this account right now. Try again later, or use your own API key: open Settings, Your AI.' } } });
+          if (jarvisAiExpired) { jarvisAiExpired = false; jarvisAiSignedIn = false; throw jarvisAiRefused('signed_out', 'Sign in to your JARVIS account to use JARVIS AI: open Settings, Your AI.', '請先登入 JARVIS 帳戶，才可使用 JARVIS AI：請開啟「設定」的「你的 AI」。'); }
+          if (jarvisAi === 'refused') throw jarvisAiRefused('not_entitled', 'No JARVIS AI credit is available for this account right now. Try again later, or use your own API key: open Settings, Your AI.', '這個帳戶目前沒有可用的 JARVIS AI 額度。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。');
           currentAiValue = { provider: 'jarvis_ai', label: 'JARVIS AI', model: null, base_url: null }; return currentAiValue;
         }
         const label = c.provider === 'compatible' ? 'Sample service' : c.provider === 'ollama' ? 'Ollama' : c.provider === 'gemini' ? 'Gemini' : c.provider === 'claude' ? 'Claude' : 'OpenAI'; currentAiValue = { provider: c.provider, label, model: c.model ?? null, base_url: c.baseUrl ?? null }; return currentAiValue; }
