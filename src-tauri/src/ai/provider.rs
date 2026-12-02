@@ -86,6 +86,11 @@ pub(crate) enum Event {
     /// an error ends it. A wire that reports nothing for a request without
     /// figures (Bedrock) stores nothing for it.
     Usage(Usage),
+    /// The request's usage as the service billed it itself (JARVIS AI):
+    /// the model that ran, its tokens and the cost in micro-US$, all the
+    /// server's figures. Sent in place of `Usage`, once, when the server
+    /// reports them; a request that reports none stores nothing.
+    Billed { model: String, usage: Usage, micro: i64 },
     /// The request finished; why, in the provider's words.
     Done { stop: Option<String> },
 }
@@ -128,6 +133,11 @@ pub(crate) enum Metering {
     /// One row per request, as soon as it is answered, against the model id
     /// it was sent with (Bedrock, the founder's P02 rule).
     Request { provider: String, model: String },
+    /// One row per request the service billed itself ([`Event::Billed`]):
+    /// stored with the model and the cost the server reported, never priced
+    /// here (JARVIS AI). `model` names the service in an error; the row
+    /// carries the model that ran.
+    Billed { provider: String, model: String },
 }
 
 /// The outcome of one call the model asked for.
@@ -368,12 +378,13 @@ pub(crate) struct Events<'a> {
     texts: Vec<String>,
     calls: Vec<Call>,
     usage: Option<Usage>,
+    billed: Option<(String, Usage, i64)>,
     stop: Option<String>,
 }
 
 impl<'a> Events<'a> {
     fn new(window: &'a (dyn Window + Sync), voice: Option<&'a tokio::sync::mpsc::Sender<TtsCommand>>) -> Self {
-        Events { window, voice, responding: false, announced: HashSet::new(), texts: Vec::new(), calls: Vec::new(), usage: None, stop: None }
+        Events { window, voice, responding: false, announced: HashSet::new(), texts: Vec::new(), calls: Vec::new(), usage: None, billed: None, stop: None }
     }
 
     pub(crate) fn send(&mut self, event: Event) {
@@ -398,13 +409,21 @@ impl<'a> Events<'a> {
             }
             Event::ToolCall(call) => self.calls.push(call),
             Event::Usage(usage) => self.usage = Some(usage),
+            Event::Billed { model, usage, micro } => self.billed = Some((model, usage, micro)),
             Event::Done { stop } => self.stop = stop,
         }
     }
 
-    fn finish(self) -> (Round, Option<Usage>) {
-        (Round { texts: self.texts, calls: self.calls, stop: self.stop }, self.usage)
+    fn finish(self) -> (Round, Metered) {
+        (Round { texts: self.texts, calls: self.calls, stop: self.stop }, Metered { usage: self.usage, billed: self.billed })
     }
+}
+
+/// What one request reported of its usage: the figures to price here, or
+/// what the service billed itself (model, usage, micro-US$).
+struct Metered {
+    usage: Option<Usage>,
+    billed: Option<(String, Usage, i64)>,
 }
 
 /// What a chat turn runs with, besides the request.
@@ -428,7 +447,7 @@ impl Meter {
     fn new(metering: Metering) -> Self {
         let turn = match &metering {
             Metering::Turn { provider, model } | Metering::AnsweredTurn { provider, model } => Some(super::cost::TurnUsage::new(provider, model)),
-            Metering::Request { .. } => None,
+            Metering::Request { .. } | Metering::Billed { .. } => None,
         };
         Meter { metering, turn, started_at: std::time::Instant::now() }
     }
@@ -440,17 +459,29 @@ impl Meter {
     /// One request answered. A per-request wire stores it now, as a tool
     /// request when its calls will run (`tools::execute_tool` marks the turn
     /// only once a tool runs, after this row).
-    fn request(&mut self, db: &crate::db::Database, workload: Workload, usage: Option<Usage>, calls: usize, final_round: bool, latency_ms: i64) {
+    fn request(&mut self, db: &crate::db::Database, workload: Workload, metered: Metered, calls: usize, final_round: bool, latency_ms: i64) {
+        let Metered { usage, billed } = metered;
         if let Some(turn) = self.turn.as_mut() {
             let usage = usage.unwrap_or_default();
             turn.add_request(usage.input, usage.output, usage.cache_read, usage.cache_write);
             return;
         }
-        let Metering::Request { provider, model } = &self.metering else { return };
-        note_tools_to_run(calls, final_round);
-        match usage {
-            Some(usage) => record_request(db, provider, workload, model, usage, latency_ms),
-            None => log::warn!("{provider} reply carried no usage figures; no usage row stored"),
+        match &self.metering {
+            Metering::Request { provider, model } => {
+                note_tools_to_run(calls, final_round);
+                match usage {
+                    Some(usage) => record_request(db, provider, workload, model, usage, latency_ms),
+                    None => log::warn!("{provider} reply carried no usage figures; no usage row stored"),
+                }
+            }
+            Metering::Billed { provider, .. } => {
+                note_tools_to_run(calls, final_round);
+                match billed {
+                    Some(billed) => record_billed(db, provider, workload, billed, latency_ms),
+                    None => log::warn!("{provider} reply carried no usage figures; no usage row stored"),
+                }
+            }
+            _ => {}
         }
     }
 
@@ -458,7 +489,8 @@ impl Meter {
     /// billed. A turn on this Mac is stored only when it succeeds. A request
     /// stored on its own is stored when its reply carried usage (AWS bills a
     /// reply that holds no message); a refused one carries none.
-    fn failed(&mut self, db: &crate::db::Database, workload: Workload, usage: Option<Usage>, latency_ms: i64) {
+    fn failed(&mut self, db: &crate::db::Database, workload: Workload, metered: Option<Metered>, latency_ms: i64) {
+        let Metered { usage, billed } = metered.unwrap_or(Metered { usage: None, billed: None });
         let turn_latency = self.elapsed();
         match (&self.metering, self.turn.take()) {
             (Metering::Turn { .. }, Some(mut turn)) => {
@@ -470,6 +502,11 @@ impl Meter {
             (Metering::Request { provider, model }, _) => {
                 if let Some(usage) = usage {
                     record_request(db, provider, workload, model, usage, latency_ms);
+                }
+            }
+            (Metering::Billed { provider, .. }, _) => {
+                if let Some(billed) = billed {
+                    record_billed(db, provider, workload, billed, latency_ms);
                 }
             }
             _ => {}
@@ -505,6 +542,12 @@ pub(crate) fn note_tools_to_run(calls: usize, final_round: bool) {
 /// turn.
 pub(crate) fn record_request(db: &crate::db::Database, provider: &str, workload: Workload, model: &str, usage: Usage, latency_ms: i64) {
     super::cost::record_inference(db, provider, super::cost::current_feature(), workload, model, usage.input, usage.output, usage.cache_read, usage.cache_write, latency_ms);
+}
+
+/// One request's row as the service billed it, under the feature of the
+/// request that started the turn.
+fn record_billed(db: &crate::db::Database, provider: &str, workload: Workload, (model, usage, micro): (String, Usage, i64), latency_ms: i64) {
+    super::cost::record_billed(db, provider, super::cost::current_feature(), workload, &model, usage.input, usage.output, micro, latency_ms);
 }
 
 /// One chat turn on `wire`: rounds of requests and tool calls until the
@@ -601,7 +644,7 @@ pub(crate) fn refused_sentence(language: super::bedrock::UiLanguage) -> String {
 /// its own for a reply with neither text nor a call. Its usage is stored as
 /// a failed turn's: what was billed, and nothing for a model on this Mac.
 fn nothing_said<W: Wire>(wire: &W, stop: Option<&str>) -> String {
-    let (Metering::Turn { provider, model } | Metering::AnsweredTurn { provider, model } | Metering::Request { provider, model }) = wire.metering();
+    let (Metering::Turn { provider, model } | Metering::AnsweredTurn { provider, model } | Metering::Request { provider, model } | Metering::Billed { provider, model }) = wire.metering();
     format!("{provider} ({model}) returned no text (stop={})", stop.unwrap_or("none"))
 }
 
@@ -615,7 +658,7 @@ async fn one_request<W: Wire>(wire: &W, conversation: &mut W::Conversation, tool
     let sent_at = std::time::Instant::now();
     let mut events = Events::new(turn.window, turn.voice.as_ref());
     let result = wire.round(conversation, final_round, &mut events).await;
-    let (mut round, usage) = events.finish();
+    let (mut round, metered) = events.finish();
     let rules = wire.schema_rules();
     round.calls = round.calls.into_iter().map(|call| rules.arguments(tools, call)).collect();
     let latency_ms = sent_at.elapsed().as_millis() as i64;
@@ -623,7 +666,7 @@ async fn one_request<W: Wire>(wire: &W, conversation: &mut W::Conversation, tool
         if error.idle {
             turn.window.send("chat-state", json!({"state": "idle"}));
         }
-        meter.failed(turn.db, turn.workload, usage, latency_ms);
+        meter.failed(turn.db, turn.workload, Some(metered), latency_ms);
         return Err(error.message);
     }
     // The last round runs no tool, on every wire; nor does a round with a
@@ -639,7 +682,7 @@ async fn one_request<W: Wire>(wire: &W, conversation: &mut W::Conversation, tool
     }
     let refused = at_limit || (!final_round && unfinished > 0);
     let runs = !final_round && !refused && wire.runs_calls(conversation, &round);
-    meter.request(turn.db, turn.workload, usage, if runs { round.calls.len() } else { 0 }, final_round, latency_ms);
+    meter.request(turn.db, turn.workload, metered, if runs { round.calls.len() } else { 0 }, final_round, latency_ms);
     Ok((round, runs, refused))
 }
 

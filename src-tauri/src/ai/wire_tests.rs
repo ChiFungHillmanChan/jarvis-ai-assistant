@@ -2925,6 +2925,501 @@ mod local_wire {
 }
 
 // ---------------------------------------------------------------------------
+// JARVIS AI (the managed service, behind JARVIS's own server)
+// ---------------------------------------------------------------------------
+
+pub(crate) mod jarvis_wire {
+    use super::*;
+    use crate::ai::complete::{complete, Request};
+    use crate::ai::failure::{self, Code};
+    use crate::ai::jarvis_proxy::{self, tests::{offer, Offered}};
+
+    /// The model the fixture server says ran. No request names one.
+    pub(super) const SERVER_MODEL: &str = "qwen.qwen3-32b-v1:0";
+
+    pub(super) fn delta(text: &str) -> Value {
+        json!({"type": "delta", "text": text})
+    }
+
+    pub(super) fn tool_use(id: &str, name: &str, input: Value) -> Value {
+        json!({"type": "tool_use", "toolUseId": id, "name": name, "input": input})
+    }
+
+    /// The server's last event: why the reply stopped and what it billed.
+    pub(super) fn done(stop: &str, input: i64, output: i64, billed: i64) -> Value {
+        json!({"type": "done", "stopReason": stop, "modelId": SERVER_MODEL, "inputTokens": input, "outputTokens": output, "billedMicros": billed, "period": {"key": "2026-12", "usedMicros": billed, "capMicros": 20_000_000}})
+    }
+
+    pub(super) fn refusal(status: u16, code: &str) -> Reply {
+        Reply::json(status, json!({"error": code}))
+    }
+
+    /// The saved row, as Settings writes it.
+    pub(super) fn row() -> ProviderChainEntry {
+        ProviderChainEntry { position: 0, provider_type: "jarvis_ai".into(), endpoint_id: None, model_id: None, enabled: true, base_url: None }
+    }
+
+    /// The row one request is stored as: the server's model, tokens and
+    /// charge, whatever the price list here would say.
+    pub(super) fn billed_row(feature: &str, input: i64, output: i64, billed: i64) -> Row {
+        Row {
+            provider: "jarvis_ai".into(),
+            feature: feature.into(),
+            model: SERVER_MODEL.into(),
+            input,
+            output,
+            cache_read: 0,
+            cache_write: 0,
+            cost: Some(billed),
+            price_unknown: false,
+            registry_version: crate::ai::registry::current().version as i64,
+        }
+    }
+
+    /// The service offered at a loopback server that sends `replies`.
+    struct On {
+        server: Loopback,
+        router: AiRouter,
+        offered: Offered,
+    }
+
+    async fn on(replies: Vec<Reply>) -> On {
+        let server = serve(replies).await;
+        let offered = offer(&server.base);
+        let mut router = AiRouter::new("gemini_primary");
+        router.set_provider_chain(vec![row()]);
+        On { server, router, offered }
+    }
+
+    impl On {
+        async fn turn(&self, text: &str, db: &crate::db::Database, approve: bool) -> Turn {
+            run_turn(&self.router, row(), &[("user", text)], db, Workload::Tools, approve).await
+        }
+
+        /// A chat turn as the router sends it (`run_chosen`): what it
+        /// returned, and how many requests reached the server.
+        async fn chat(&self, db: &crate::db::Database) -> (usize, Result<String, String>) {
+            let window = Window::default();
+            let ledger = SideEffectLedger::new();
+            let auth = Arc::new(crate::auth::google::GoogleAuth::new_empty());
+            let configured = self.router.configured(db).await;
+            let messages: Vec<(String, String)> = vec![("user".into(), "Hi".into())];
+            let (messages, window_ref, auth_ref, ledger_ref, router_ref) = (&messages, &window, &auth, &ledger, &self.router);
+            let reply = cost::with_feature(
+                cost::Feature::Chat,
+                crate::ai::run_chosen(
+                    Some(row()),
+                    None,
+                    &configured,
+                    cost::Feature::Chat,
+                    Workload::Tools,
+                    &ledger,
+                    crate::ai::bedrock::UiLanguage::En,
+                    &crate::ai::resends_inside,
+                    &|_| true,
+                    |_, _| {},
+                    move |row| router_ref.send_one(row, messages.clone(), db, auth_ref, window_ref, None, Workload::Tools, ledger_ref),
+                ),
+            )
+            .await;
+            (self.server.seen().len(), reply)
+        }
+    }
+
+    fn card(reply: Result<String, String>) -> Value {
+        let error = reply.expect_err("the turn failed");
+        failure::parse(&error).unwrap_or_else(|| panic!("not a card: {error}"))
+    }
+
+    fn request_id(seen: &Seen) -> String {
+        let id = seen.body["requestId"].as_str().expect("a requestId").to_string();
+        assert!(uuid::Uuid::parse_str(&id).is_ok(), "a UUID: {id}");
+        id
+    }
+
+    /// A text stream: shown and spoken as it comes; the request in full;
+    /// one row with the model, the tokens and the charge the server gave.
+    #[tokio::test]
+    async fn a_text_stream() {
+        let on = on(vec![Reply::sse(&[delta("Hello "), delta("there."), done("end_turn", 100, 10, 321)])]).await;
+        let db = crate::db::test_database();
+        let turn = on.turn("Hi", &db, false).await;
+        assert_eq!(turn.reply.as_deref(), Ok("Hello there."));
+        let tokens: Vec<String> = turn.window_lines().into_iter().filter(|line| line.starts_with("chat-token")).collect();
+        assert_eq!(tokens, vec![token("Hello "), token("there."), token_done()]);
+        assert_eq!(turn.voice, vec!["text: Hello ", "text: there."]);
+
+        let seen = on.server.seen();
+        assert_eq!(seen.len(), 1);
+        let request = &seen[0];
+        assert_eq!((request.method.as_str(), request.path.as_str()), ("POST", "/v1/converse"));
+        assert_eq!(request.header("authorization"), Some("Bearer fixture-token-1"));
+        assert_eq!(request.header("x-jarvis-app-version"), Some(env!("CARGO_PKG_VERSION")));
+        let body = &request.body;
+        request_id(request);
+        // No model, no price, no address: the server decides those.
+        let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["maxTokens", "messages", "requestId", "system", "tools", "workload"]);
+        assert_eq!(body["workload"], "chat");
+        assert_eq!(body["maxTokens"], 4096, "Bedrock's limit stands in while the registry gives the service none");
+        assert_eq!(body["messages"], json!([{"role": "user", "content": [{"text": "Hi"}]}]));
+        // Today's date reaches the model on this path (the time line).
+        assert_app_system_prompt(body["system"].as_str().expect("the system prompt is a string"));
+        // Every tool the app has, as toolSpec entries and nothing else.
+        let offered = body["tools"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = offered.iter().map(|tool| tool["toolSpec"]["name"].as_str().unwrap()).collect();
+        let app_tools = tools::get_tool_definitions();
+        assert_eq!(names, app_tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>());
+        assert!(offered.iter().all(|tool| tool.as_object().unwrap().len() == 1 && tool["toolSpec"]["inputSchema"]["json"].is_object()), "toolSpec only: the server takes no cache point");
+        assert!(names.len() <= 40, "the server's limit");
+
+        assert_eq!(rows(&db), vec![billed_row("chat", 100, 10, 321)]);
+    }
+
+    /// A tool call: approved, it runs once; its result goes back in
+    /// Converse's blocks after the model's own message; each request has
+    /// its own id and its own row.
+    #[tokio::test]
+    async fn a_tool_call() {
+        let args = json!({"content": "Kenny is my accountant"});
+        let on = on(vec![
+            Reply::sse(&[delta("One moment."), tool_use("call_1", "remember", args.clone()), done("tool_use", 100, 10, 321)]),
+            Reply::sse(&[delta("Saved it."), done("end_turn", 150, 5, 400)]),
+        ])
+        .await;
+        let db = crate::db::test_database();
+        let turn = on.turn("Remember Kenny is my accountant", &db, true).await;
+        assert_eq!(turn.reply.as_deref(), Ok("Saved it."));
+        assert_eq!(memories(&db), vec!["Kenny is my accountant"]);
+        assert_eq!(turn.ledger.count(), 1);
+        assert!(turn.window_lines().contains(&tool_call("remember")), "{:?}", turn.window_lines());
+
+        let seen = on.server.seen();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(request_id(&seen[0]), request_id(&seen[1]), "a new id for every request");
+        let messages = seen[1].body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1], json!({"role": "assistant", "content": [{"text": "One moment."}, {"toolUse": {"toolUseId": "call_1", "name": "remember", "input": args}}]}));
+        assert_eq!(messages[2], json!({"role": "user", "content": [{"toolResult": {"toolUseId": "call_1", "content": [{"text": remembered("Kenny is my accountant").await}], "status": "success"}}]}));
+        assert_eq!(seen[1].body["tools"], seen[0].body["tools"], "the same tools in each round");
+        assert_eq!(rows(&db), vec![billed_row("tools", 100, 10, 321), billed_row("tools", 150, 5, 400)]);
+    }
+
+    /// Input that is not an object is not a call's arguments: the call does
+    /// not run and the turn ends with the sentence that nothing was done.
+    #[tokio::test]
+    async fn a_call_whose_input_is_not_an_object_does_not_run() {
+        let on = on(vec![Reply::sse(&[tool_use("call_1", "remember", json!("Kenny is my accountant")), done("tool_use", 100, 10, 321)])]).await;
+        let db = crate::db::test_database();
+        let turn = on.turn("Remember Kenny is my accountant", &db, true).await;
+        assert_eq!(turn.reply, Ok(refusal_sentence(&db)));
+        assert!(memories(&db).is_empty());
+        assert_eq!((turn.ledger.count(), on.server.seen().len()), (0, 1));
+    }
+
+    /// An `error` event part-way: the turn fails, nothing is stored (the
+    /// server reported no charge), and the router does not send it again by
+    /// itself: part of the reply may have been billed.
+    #[tokio::test]
+    async fn a_mid_stream_error() {
+        let stream = || Reply::sse(&[delta("Hel"), json!({"type": "error", "code": "upstream_error"})]);
+        let on = on(vec![stream(), stream()]).await;
+        let db = crate::db::test_database();
+        let turn = on.turn("Hi", &db, false).await;
+        assert_eq!(turn.reply, Err("JARVIS AI stream error: upstream_error".to_string()));
+        assert!(rows(&db).is_empty());
+        drop(on);
+
+        let on = self::on(vec![stream(), stream()]).await;
+        let (requests, reply) = on.chat(&db).await;
+        let card = card(reply);
+        assert_eq!((requests, card["code"].clone()), (1, json!("failed")), "{card}");
+        assert_eq!(card["message"], "JARVIS AI could not complete this request. Try again, or pick another model.");
+        // A code the server does not send is not passed on.
+        let on = self::on(vec![Reply::sse(&[json!({"type": "error", "code": "MAIL-CANARY Kenny owes"})])]).await;
+        assert_eq!(on.turn("Hi", &db, false).await.reply, Err("JARVIS AI stream error: other".to_string()));
+    }
+
+    /// A connection that drops, or a stream that ends without `done`: a
+    /// failure, with nothing stored and nothing sent again.
+    #[tokio::test]
+    async fn a_dropped_connection() {
+        let db = crate::db::test_database();
+        for reply in [|| Reply::sse(&[delta("Hel")]).cut_short(), || Reply::sse(&[delta("Hello there.")])] {
+            let on = on(vec![reply(), reply()]).await;
+            let turn = on.turn("Hi", &db, false).await;
+            assert_eq!(turn.reply, Err("JARVIS AI stream ended before the reply was complete".to_string()));
+            assert!(rows(&db).is_empty());
+            drop(on);
+            let on = self::on(vec![reply(), reply()]).await;
+            let (requests, reply) = on.chat(&db).await;
+            assert_eq!((requests, card(reply)["code"].clone()), (1, json!("failed")));
+        }
+    }
+
+    /// Nothing answers at the address: no connection, sent once more like
+    /// any unreachable service, and the address is not in the error.
+    #[tokio::test]
+    async fn an_unreachable_server() {
+        let on = on(vec![]).await;
+        let db = crate::db::test_database();
+        let turn = on.turn("Hi", &db, false).await;
+        assert_eq!(turn.reply, Err("JARVIS AI refused: unreachable".to_string()));
+        let (_, reply) = on.chat(&db).await;
+        assert_eq!(card(reply)["code"], "unreachable");
+    }
+
+    /// Each refusal the server sends: its own failure and sentence, nothing
+    /// stored, and only limits and server trouble sent once more (with a
+    /// new id). Nothing is sent to any other AI: the Gemini key saved here
+    /// would have to reach Gemini's own address, which a test refuses.
+    #[tokio::test]
+    async fn each_refusal_code() {
+        let cases: [(u16, &str, Code, usize); 13] = [
+            (400, "bad_request", Code::BadRequest, 1),
+            (401, "unauthenticated", Code::SignedOut, 2),
+            (402, "not_entitled", Code::NotEntitled, 1),
+            (402, "cap_reached", Code::CreditUsed, 1),
+            (402, "trial_credit_used", Code::CreditUsed, 1),
+            (403, "suspended", Code::Suspended, 1),
+            (404, "not_found", Code::NotFound, 1),
+            (409, "duplicate_request", Code::Failed, 1),
+            (429, "rate_limited", Code::RateLimited, 2),
+            (500, "upstream_error", Code::ServerError, 2),
+            (502, "model_unavailable", Code::ServerError, 2),
+            (502, "upstream_error", Code::ServerError, 2),
+            (503, "paused", Code::Paused, 1),
+        ];
+        let db = crate::db::test_database();
+        for (status, code, expected, requests) in cases {
+            let mut on = on((0..4).map(|_| refusal(status, code)).collect()).await;
+            on.router.set_gemini_key("sk-fixture-not-real");
+            let (sent, reply) = on.chat(&db).await;
+            let card = card(reply);
+            assert_eq!(card["code"], serde_json::to_value(expected).unwrap(), "{status} {code}: {card}");
+            // A 401 is answered with one newer token, not with a resend.
+            assert_eq!(sent, requests, "{status} {code}");
+            assert_eq!(card["message"], failure::reason_text(expected, "JARVIS AI", "chat", None, crate::ai::bedrock::UiLanguage::En), "{status} {code}");
+            assert_eq!(card["model"]["label"], "JARVIS AI", "{status} {code}");
+            let ids: std::collections::HashSet<String> = on.server.seen().iter().map(request_id).collect();
+            assert_eq!(ids.len(), sent, "{status} {code}: a new id for every request");
+            assert!(rows(&db).is_empty(), "{status} {code}");
+        }
+    }
+
+    /// Running out of credit, in both languages: the sentence says so and
+    /// says what to do; JARVIS switches to nothing by itself.
+    #[tokio::test]
+    async fn out_of_credit_says_so_in_both_languages() {
+        let db = crate::db::test_database();
+        let on = on(vec![refusal(402, "trial_credit_used")]).await;
+        let error = on.turn("Hi", &db, false).await.reply.unwrap_err();
+        assert_eq!(error, "JARVIS AI refused: trial_credit_used");
+        let text = |language| failure::reason_text(failure::code_of(&error), "JARVIS AI", "chat", None, language);
+        assert_eq!(text(crate::ai::bedrock::UiLanguage::En), "Your JARVIS AI credit is used up, so JARVIS AI has stopped. To keep going, use your own API key: open Settings, Your AI.");
+        assert_eq!(text(crate::ai::bedrock::UiLanguage::ZhHk), "你的 JARVIS AI 額度已用完，JARVIS AI 已停止服務。如要繼續使用，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。");
+    }
+
+    /// A reply that is not the server's own (a gateway's page, a body with
+    /// a code the server does not send): read by its status, and nothing
+    /// of the body is kept.
+    #[tokio::test]
+    async fn a_reply_that_names_no_known_code_is_read_by_its_status() {
+        let db = crate::db::test_database();
+        for (reply, error, code) in [
+            (Reply::raw(503, "text/html", b"<html>MAIL-CANARY Service Unavailable</html>".to_vec()), "JARVIS AI API error 503: ", Code::ServerError),
+            (Reply::json(429, json!({"message": "MAIL-CANARY too many"})), "JARVIS AI API error 429: ", Code::RateLimited),
+            (Reply::json(403, json!({"error": "MAIL-CANARY Kenny owes"})), "JARVIS AI refused: other", Code::Failed),
+            (Reply::json(402, json!({"error": {"code": "cap_reached"}})), "JARVIS AI refused: other", Code::Failed),
+        ] {
+            let on = on(vec![reply]).await;
+            let got = on.turn("Hi", &db, false).await.reply.unwrap_err();
+            assert_eq!((got.as_str(), failure::code_of(&got)), (error, code));
+        }
+    }
+
+    /// A 401 that succeeds after one newer token: the same request again
+    /// with the new token and a new id, and the user sees only the answer.
+    #[tokio::test]
+    async fn a_401_succeeds_after_one_token_refresh() {
+        let on = on(vec![refusal(401, "unauthenticated"), Reply::sse(&[delta("Hello."), done("end_turn", 100, 10, 321)])]).await;
+        let db = crate::db::test_database();
+        let turn = on.turn("Hi", &db, false).await;
+        assert_eq!(turn.reply.as_deref(), Ok("Hello."));
+        let seen = on.server.seen();
+        assert_eq!(seen.iter().map(|request| request.header("authorization").unwrap()).collect::<Vec<_>>(), vec!["Bearer fixture-token-1", "Bearer fixture-token-2"]);
+        assert_ne!(request_id(&seen[0]), request_id(&seen[1]));
+        assert_eq!(seen[0].body["messages"], seen[1].body["messages"]);
+        assert_eq!(on.offered.account.renewals.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(rows(&db), vec![billed_row("chat", 100, 10, 321)]);
+    }
+
+    /// A second 401: the turn says to sign in, after one renewal only, and
+    /// the account is not signed out for it. With nobody signed in, nothing
+    /// is sent at all.
+    #[tokio::test]
+    async fn a_second_401_asks_to_sign_in_and_signs_nobody_out() {
+        use crate::ai::jarvis_proxy::Account;
+        let on = on((0..4).map(|_| refusal(401, "unauthenticated")).collect()).await;
+        let db = crate::db::test_database();
+        let error = on.turn("Hi", &db, false).await.reply.unwrap_err();
+        assert_eq!((error.as_str(), failure::code_of(&error)), ("JARVIS AI refused: unauthenticated", Code::SignedOut));
+        assert_eq!(on.server.seen().len(), 2);
+        assert_eq!(on.offered.account.renewals.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(on.offered.account.access_token().await.is_ok(), "still signed in");
+
+        on.offered.account.sign_out();
+        let error = on.turn("Hi", &db, false).await.reply.unwrap_err();
+        assert_eq!((error.as_str(), failure::code_of(&error)), ("JARVIS AI refused: signed_out", Code::SignedOut));
+        assert_eq!(on.server.seen().len(), 2, "nothing was sent");
+    }
+
+    /// A spoken exchange is the server's `voice` workload, with the tools;
+    /// a typed one is `chat`, though both stream to the voice.
+    #[tokio::test]
+    async fn a_spoken_exchange_is_the_voice_workload() {
+        let reply = || Reply::sse(&[delta("Hello."), done("end_turn", 100, 10, 321)]);
+        let on = on(vec![reply(), reply()]).await;
+        let db = crate::db::test_database();
+        assert_eq!(jarvis_proxy::voice_turn(on.turn("Hi", &db, false)).await.reply.as_deref(), Ok("Hello."));
+        assert_eq!(on.turn("Hi", &db, false).await.reply.as_deref(), Ok("Hello."));
+        let seen = on.server.seen();
+        assert_eq!((seen[0].body["workload"].clone(), seen[1].body["workload"].clone()), (json!("voice"), json!("chat")));
+        assert_eq!(seen[0].body["tools"], seen[1].body["tools"]);
+        assert!(seen[0].body["tools"]["tools"].as_array().is_some_and(|tools| !tools.is_empty()));
+    }
+
+    /// Mail analysis and sorting go out without a consent card (the
+    /// registry marks the service's data terms safe), each as its own
+    /// workload with no tools, with today's date, and stored as billed.
+    #[tokio::test]
+    async fn mail_goes_out_without_a_consent_card() {
+        let db = crate::db::test_database();
+        crate::ai::mail_policy::test_support::use_ai(&db, "jarvis_ai", None);
+        let on = on(vec![
+            Reply::sse(&[delta("Kenny asks for the invoice "), delta("to be paid by Friday."), done("end_turn", 10, 2, 45)]),
+            Reply::sse(&[delta("```json\n{\"category\": \"action\"}\n```"), done("end_turn", 12, 3, 50)]),
+        ])
+        .await;
+        assert!(crate::ai::mail_policy::allowed(&db, &row()).is_ok(), "no consent card");
+        assert!(crate::ai::mail_policy::check(&db).is_ok(), "the saved choice may receive mail");
+        let mail = "From: kenny@example.com\nSubject: Invoice\n\nPlease pay by Friday.";
+
+        let done = complete(&on.router, &db, Request { system: "", user: mail, json: false, max_tokens: 2_000, feature: cost::Feature::MailAnalysis }).await.unwrap();
+        assert_eq!(done.text, "Kenny asks for the invoice to be paid by Friday.");
+        assert_eq!((done.provider.as_str(), done.model.as_str(), done.cost_micro, done.price_unknown), ("JARVIS AI", SERVER_MODEL, Some(45), false));
+
+        let sorted = complete(&on.router, &db, Request { system: "Sort this email.", user: mail, json: true, max_tokens: 500, feature: cost::Feature::MailSort }).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&sorted.text).unwrap(), json!({"category": "action"}), "the object, without its code fence");
+
+        let seen = on.server.seen();
+        assert_eq!(seen.len(), 2);
+        let today = chrono::Local::now().format("Today's date is %Y-%m-%d").to_string();
+        for (request, workload, max_tokens) in [(&seen[0], "mail_analysis", 2_000), (&seen[1], "mail_sort", 500)] {
+            assert_eq!(request.path, "/v1/converse");
+            let body = &request.body;
+            assert_eq!((body["workload"].clone(), body["maxTokens"].clone()), (json!(workload), json!(max_tokens)));
+            assert!(body.get("tools").is_none(), "{workload}: the server takes no tools here");
+            assert_eq!(body["messages"], json!([{"role": "user", "content": [{"text": mail}]}]));
+            assert!(body["system"].as_str().unwrap().contains(&today), "{workload}: {}", body["system"]);
+        }
+        assert!(!seen[0].body["system"].as_str().unwrap().contains(crate::ai::bedrock::JSON_INSTRUCTION));
+        let system = seen[1].body["system"].as_str().unwrap();
+        assert!(system.starts_with("Sort this email.\n\n") && system.ends_with(crate::ai::bedrock::JSON_INSTRUCTION), "{system}");
+        assert_eq!(rows(&db), vec![billed_row("mail_analysis", 10, 2, 45), billed_row("mail_sort", 12, 3, 50)]);
+    }
+
+    /// A completion out of credit: the card says so, once; the request is
+    /// not sent again and no other AI is tried.
+    #[tokio::test]
+    async fn a_completion_out_of_credit_is_not_sent_elsewhere() {
+        let db = crate::db::test_database();
+        let mut on = on((0..4).map(|_| refusal(402, "cap_reached")).collect()).await;
+        on.router.set_gemini_key("sk-fixture-not-real");
+        let error = complete(&on.router, &db, Request { system: "", user: "Summarise.", json: false, max_tokens: 500, feature: cost::Feature::MailAnalysis }).await.unwrap_err();
+        assert_eq!(card(Err(error))["code"], "credit_used");
+        assert_eq!(on.server.seen().len(), 1);
+        assert!(rows(&db).is_empty());
+    }
+
+    /// A reply whose `done` carries no figures is answered, and nothing is
+    /// stored: no row is made up.
+    #[tokio::test]
+    async fn a_reply_without_figures_stores_nothing() {
+        let on = on(vec![Reply::sse(&[delta("Hello."), json!({"type": "done", "stopReason": "end_turn"})])]).await;
+        let db = crate::db::test_database();
+        assert_eq!(on.turn("Hi", &db, false).await.reply.as_deref(), Ok("Hello."));
+        assert!(rows(&db).is_empty());
+    }
+
+    /// Nothing of the request, the reply or the token is logged, on a turn
+    /// that answers and on one the server refuses.
+    #[tokio::test]
+    async fn nothing_of_the_request_the_reply_or_the_token_is_logged() {
+        let on = on(vec![
+            Reply::sse(&[delta("REPLY-MARKER "), tool_use("call_1", "list_tasks", json!({})), done("tool_use", 100, 10, 321)]),
+            Reply::sse(&[delta("REPLY-MARKER done."), done("end_turn", 100, 10, 321)]),
+            refusal(401, "unauthenticated"),
+            refusal(402, "cap_reached"),
+            Reply::sse(&[delta("REPLY-MARKER"), json!({"type": "error", "code": "upstream_error"})]),
+            // A line that is not an event is skipped, and logged by its
+            // length only.
+            Reply::raw(200, "text/event-stream", format!("data: {}\n\ndata: {{REPLY-MARKER not an event\n\ndata: {}\n\n", delta("REPLY-MARKER"), done("end_turn", 1, 1, 1)).into_bytes()),
+        ])
+        .await;
+        let db = crate::db::test_database();
+        let logged = crate::test_log::capture(|| async {
+            assert!(on.turn("PROMPT-MARKER what are my tasks?", &db, true).await.reply.is_ok());
+            assert!(on.turn("PROMPT-MARKER", &db, true).await.reply.is_err());
+            assert!(on.turn("PROMPT-MARKER", &db, true).await.reply.is_err());
+            assert!(on.turn("PROMPT-MARKER", &db, true).await.reply.is_ok());
+        })
+        .await;
+        assert_eq!(on.server.seen().len(), 6);
+        assert!(logged.iter().any(|line| line == "JARVIS AI stream error: upstream_error"), "{logged:?}");
+        assert!(logged.iter().any(|line| line.starts_with("JARVIS AI stream event did not parse (")), "{logged:?}");
+        for secret in ["fixture-token", "PROMPT-MARKER", "REPLY-MARKER", "Bearer"] {
+            assert!(!logged.iter().any(|line| line.contains(secret)), "{secret}: {logged:?}");
+        }
+    }
+
+    /// The free build, and any build that does not offer the service: a
+    /// saved `jarvis_ai` row is no provider. It is not among the configured
+    /// rows, it supports no feature, it may receive no mail, and a request
+    /// to it is refused before any address is looked up.
+    #[tokio::test]
+    async fn a_build_that_does_not_offer_it_sends_nothing() {
+        let db = crate::db::test_database();
+        crate::ai::mail_policy::test_support::use_ai(&db, "jarvis_ai", None);
+        let mut router = AiRouter::new("gemini_primary");
+        router.set_provider_chain(vec![row()]);
+        assert!(!jarvis_proxy::offered());
+        assert!(router.configured(&db).await.is_empty());
+        assert_eq!(crate::ai::mail_policy::registry_provider(&row()), None);
+        assert!(crate::ai::mail_policy::allowed(&db, &row()).is_err());
+        for key in ["chat", "tools", "mail_analysis", "mail_sort", "briefing"] {
+            let resolved = crate::ai::capability::resolve(key, &row(), &[]);
+            assert!(matches!(resolved, crate::ai::capability::Resolved::Unsupported(ref unsupported) if unsupported.reason == crate::ai::capability::Reason::UnknownProvider), "{key}: {resolved:?}");
+        }
+        let turn = run_turn(&router, row(), &[("user", "Hi")], &db, Workload::Tools, false).await;
+        assert_eq!(turn.reply, Err("Unknown provider type: jarvis_ai".to_string()));
+        let error = complete(&router, &db, Request { system: "", user: "Hi", json: false, max_tokens: 100, feature: cost::Feature::Other }).await.unwrap_err();
+        assert_eq!(card(Err(error))["code"], "no_model", "the card for a row this build does not know");
+        assert!(rows(&db).is_empty());
+
+        // Offered, a row that names an address is still no JARVIS AI row:
+        // nothing goes to the address it names.
+        let on = on(vec![]).await;
+        let elsewhere = ProviderChainEntry { base_url: Some("https://elsewhere.example.test/v1".into()), ..row() };
+        assert_eq!(crate::ai::mail_policy::registry_provider(&elsewhere), None);
+        let turn = run_turn(&on.router, elsewhere, &[("user", "Hi")], &db, Workload::Tools, false).await;
+        assert_eq!(turn.reply, Err("Unknown provider type: jarvis_ai".to_string()));
+        assert!(on.server.seen().is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The parity matrix (P07): each feature that reaches a model, run the same
 // way on every wire. The wire sections above pin each request in full; these
 // tests hold the features to one behaviour across them.
@@ -2944,9 +3439,16 @@ mod parity {
         Bedrock,
         /// Best effort: a model on a local server that calls tools itself.
         Local,
+        /// JARVIS AI: the managed service, behind JARVIS's own server.
+        JarvisAi,
     }
 
-    const ALL: [W; 6] = [W::OpenAi, W::Compatible, W::Claude, W::Gemini, W::Bedrock, W::Local];
+    const ALL: [W; 7] = [W::OpenAi, W::Compatible, W::Claude, W::Gemini, W::Bedrock, W::Local, W::JarvisAi];
+
+    /// What the JARVIS AI fixtures say a streamed request and a plain one
+    /// were billed: the server's figures, which no price list here gives.
+    const BILLED: i64 = 321;
+    const BILLED_PLAIN: i64 = 45;
 
     const KEY: &str = "sk-fixture-parity-not-real";
     const COMPAT_MODEL: &str = "unlisted-chat-1";
@@ -2960,15 +3462,18 @@ mod parity {
         entry: ProviderChainEntry,
         provider: String,
         _pointed: Option<PointedAt>,
+        _offered: Option<crate::ai::jarvis_proxy::tests::Offered>,
     }
 
     impl On {
         /// The rows requests of these figures are stored as: one per turn,
-        /// or one per request on Bedrock.
+        /// or one per request on Bedrock and on JARVIS AI, whose rows carry
+        /// what the server billed.
         fn rows(&self, feature: &str, model: &str, requests: &[(i64, i64)]) -> Vec<Row> {
             let figures: Vec<(i64, i64, i64, i64)> = requests.iter().map(|&(input, output)| (input, output, 0, 0)).collect();
             match self.wire {
                 W::Bedrock => figures.iter().map(|request| priced_row(&self.provider, feature, model, &[*request])).collect(),
+                W::JarvisAi => requests.iter().map(|&(input, output)| jarvis_wire::billed_row(feature, input, output, if (input, output) == (10, 2) { BILLED_PLAIN } else { BILLED })).collect(),
                 W::Local => vec![Row {
                     provider: "local".into(),
                     feature: feature.into(),
@@ -3003,7 +3508,9 @@ mod parity {
                 enabled: true,
                 base_url,
             };
+            let offered = (self == W::JarvisAi).then(|| crate::ai::jarvis_proxy::tests::offer(&base));
             let (entry, pointed) = match self {
+                W::JarvisAi => (jarvis_wire::row(), None),
                 W::OpenAi => {
                     router.set_openai_key(KEY);
                     (row("openai", None, None, None), Some(point_at(&format!("{base}/v1"))))
@@ -3043,7 +3550,7 @@ mod parity {
             };
             router.set_provider_chain(vec![entry.clone()]);
             let provider = cost::provider_id(&entry.provider_type, entry.base_url.as_deref());
-            On { wire: self, server, router, entry, provider, _pointed: pointed }
+            On { wire: self, server, router, entry, provider, _pointed: pointed, _offered: offered }
         }
 
         /// A streamed answer, in two pieces, of 100 tokens in and 10 out.
@@ -3077,6 +3584,12 @@ mod parity {
                     ("messageStop", json!({"stopReason": "end_turn"})),
                     ("metadata", json!({"usage": {"inputTokens": 100, "outputTokens": 10, "totalTokens": 110}})),
                 ]),
+                // The server sends no empty piece.
+                W::JarvisAi => {
+                    let mut events: Vec<Value> = [head, tail].into_iter().filter(|piece| !piece.is_empty()).map(jarvis_wire::delta).collect();
+                    events.push(jarvis_wire::done("end_turn", 100, 10, BILLED));
+                    Reply::sse(&events)
+                }
             }
         }
 
@@ -3099,6 +3612,7 @@ mod parity {
                     ("messageStop", json!({"stopReason": "end_turn"})),
                     ("metadata", json!({"usage": {"inputTokens": 100, "outputTokens": 0, "totalTokens": 100}})),
                 ]),
+                W::JarvisAi => Reply::sse(&[jarvis_wire::done("end_turn", 100, 0, BILLED)]),
             }
         }
 
@@ -3133,6 +3647,7 @@ mod parity {
                     ("messageStop", json!({"stopReason": "tool_use"})),
                     ("metadata", json!({"usage": {"inputTokens": 100, "outputTokens": 10, "totalTokens": 110}})),
                 ]),
+                W::JarvisAi => Reply::sse(&[jarvis_wire::tool_use("call_1", name, args), jarvis_wire::done("tool_use", 100, 10, BILLED)]),
             }
         }
 
@@ -3140,6 +3655,9 @@ mod parity {
         /// they streamed, and stops for tools or, `at_limit`, at the output
         /// limit. Gemini sends each call whole, so only at the limit: its
         /// call cut part-way is a chunk that does not parse (`gemini_wire`).
+        /// JARVIS AI's server sends each call's input parsed, so only at
+        /// the limit too: input it cannot parse ends its stream with an
+        /// error (`jarvis_wire`).
         fn cut(self, said: &str, name: &str, arguments: &str, at_limit: bool) -> Reply {
             match self {
                 W::OpenAi => {
@@ -3174,6 +3692,14 @@ mod parity {
                     ("messageStop", json!({"stopReason": if at_limit { "max_tokens" } else { "tool_use" }})),
                     ("metadata", json!({"usage": {"inputTokens": 100, "outputTokens": 10, "totalTokens": 110}})),
                 ]),
+                W::JarvisAi => {
+                    assert!(at_limit, "the server sends each call whole");
+                    let mut events = vec![jarvis_wire::tool_use("call_1", name, serde_json::from_str::<Value>(arguments).unwrap()), jarvis_wire::done("max_tokens", 100, 10, BILLED)];
+                    if !said.is_empty() {
+                        events.insert(0, jarvis_wire::delta(said));
+                    }
+                    Reply::sse(&events)
+                }
                 W::Gemini => {
                     assert!(at_limit, "Gemini sends each call whole");
                     let mut parts = vec![json!({"functionCall": {"name": name, "args": serde_json::from_str::<Value>(arguments).unwrap()}})];
@@ -3223,10 +3749,12 @@ mod parity {
                     ("metadata", json!({"usage": {"inputTokens": 100, "outputTokens": 10, "totalTokens": 110}})),
                 ]),
                 W::Gemini => unreachable!("Gemini sends each call whole"),
+                W::JarvisAi => unreachable!("the server sends each call whole"),
             }
         }
 
-        /// A plain completion's reply (not streamed), of 10 tokens in and 2
+        /// A plain completion's reply (not streamed, except from JARVIS AI's
+        /// server, which has one streaming endpoint), of 10 tokens in and 2
         /// out.
         fn completes(self, text: &str) -> Reply {
             match self {
@@ -3241,6 +3769,7 @@ mod parity {
                     200,
                     json!({"output": {"message": {"role": "assistant", "content": [{"text": text}]}}, "stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12}, "metrics": {"latencyMs": 5}}),
                 ),
+                W::JarvisAi => Reply::sse(&[jarvis_wire::delta(text), jarvis_wire::done("end_turn", 10, 2, BILLED_PLAIN)]),
             }
         }
 
@@ -3261,7 +3790,7 @@ mod parity {
                     .flat_map(|c| items(&c["parts"]))
                     .filter_map(|part| part["functionResponse"]["response"]["result"].as_str().map(str::to_string))
                     .collect(),
-                W::Bedrock => items(&body["messages"])
+                W::Bedrock | W::JarvisAi => items(&body["messages"])
                     .iter()
                     .flat_map(|m| items(&m["content"]))
                     .filter_map(|block| block["toolResult"]["content"][0]["text"].as_str().map(str::to_string))
@@ -3278,6 +3807,7 @@ mod parity {
                 W::Claude => names(&body["tools"], "/name"),
                 W::Gemini => names(&body["tools"][0]["functionDeclarations"], "/name"),
                 W::Bedrock => names(&body["toolConfig"]["tools"], "/toolSpec/name"),
+                W::JarvisAi => names(&body["tools"]["tools"], "/toolSpec/name"),
             }
         }
 
@@ -3298,13 +3828,18 @@ mod parity {
                     .collect(),
                 W::Claude => items(&body["messages"]).iter().flat_map(|m| items(&m["content"])).filter(|block| block["type"] == "tool_use").map(|block| (block["name"].as_str().unwrap().to_string(), block["input"].clone())).collect(),
                 W::Gemini => items(&body["contents"]).iter().flat_map(|c| items(&c["parts"])).filter(|part| part["functionCall"].is_object()).map(|part| (part["functionCall"]["name"].as_str().unwrap().to_string(), part["functionCall"]["args"].clone())).collect(),
-                W::Bedrock => items(&body["messages"]).iter().flat_map(|m| items(&m["content"])).filter(|block| block["toolUse"].is_object()).map(|block| (block["toolUse"]["name"].as_str().unwrap().to_string(), block["toolUse"]["input"].clone())).collect(),
+                W::Bedrock | W::JarvisAi => items(&body["messages"]).iter().flat_map(|m| items(&m["content"])).filter(|block| block["toolUse"].is_object()).map(|block| (block["toolUse"]["name"].as_str().unwrap().to_string(), block["toolUse"]["input"].clone())).collect(),
             }
         }
 
-        /// The model a request named.
+        /// The model a request named. A request to JARVIS AI names none:
+        /// the server chooses, and its rows carry the model it says ran.
         fn model_sent(self, seen: &Seen) -> String {
             match self {
+                W::JarvisAi => {
+                    assert!(seen.body.get("model").is_none(), "no request names a model");
+                    jarvis_wire::SERVER_MODEL.to_string()
+                }
                 W::Gemini => seen.path.split("/models/").nth(1).unwrap().split(':').next().unwrap().to_string(),
                 W::Bedrock => seen.path.trim_start_matches("/model/").split('/').next().unwrap().to_string(),
                 _ => seen.body["model"].as_str().unwrap().to_string(),
@@ -3319,6 +3854,7 @@ mod parity {
                 W::Claude => "/v1/messages".into(),
                 W::Gemini => format!("/v1beta/models/{model}:generateContent"),
                 W::Bedrock => format!("/model/{model}/converse"),
+                W::JarvisAi => "/v1/converse".into(),
             }
         }
 
@@ -3332,6 +3868,7 @@ mod parity {
                 W::Claude => in_words(body["system"].as_str()),
                 W::Gemini => body["generationConfig"]["responseMimeType"] == "application/json",
                 W::Bedrock => body["system"].as_array().is_some_and(|blocks| blocks.iter().any(|block| in_words(block["text"].as_str()))),
+                W::JarvisAi => in_words(body["system"].as_str()),
             }
         }
     }

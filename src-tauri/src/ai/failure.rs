@@ -48,6 +48,17 @@ pub enum Code {
     /// The request needed Gmail or Calendar content, which is not sent to
     /// this service (P06, Google Limited Use).
     GoogleContent,
+    /// JARVIS AI: nobody is signed in to the JARVIS account, or the session
+    /// ended.
+    SignedOut,
+    /// JARVIS AI: the account has no access to the service.
+    NotEntitled,
+    /// JARVIS AI: the account's credit is used up.
+    CreditUsed,
+    /// JARVIS AI: the service is suspended on this account.
+    Suspended,
+    /// JARVIS AI: the service is paused for everyone.
+    Paused,
 }
 
 impl Code {
@@ -217,6 +228,10 @@ pub fn status_code(status: u16, body_lower: &str) -> Code {
 /// complete.rs carry it: JARVIS's own sentences (complete.rs, bedrock.rs),
 /// Bedrock's error codes, or "<provider> API error <status>: <body>".
 pub fn code_of(err: &str) -> Code {
+    // JARVIS AI's server names its refusal: nothing is guessed from words.
+    if let Some(code) = super::jarvis_proxy::refusal_code(own(err)) {
+        return code;
+    }
     let lower = own(err).to_lowercase();
     let any = |marks: &[&str]| marks.iter().any(|m| lower.contains(m));
     if any(&["api key configured", "credentials are not set up", "credentials not configured", "could not read your saved aws credentials", "未能讀取已儲存的 aws 憑證"]) || (lower.contains("尚未設定") && (lower.contains("密鑰") || lower.contains("憑證"))) {
@@ -283,6 +298,23 @@ pub(crate) fn reason_text(code: Code, name: &str, key: &str, status: Option<u16>
         Code::Unsupported => language.pick(format!("{name} cannot be used for {feature}. Pick a model that supports it."), format!("{name} 不支援{feature}，請改用支援這項功能的模型。")),
         Code::NoModel => language.pick(format!("{name} has no model for {feature}. Pick a model that supports it."), format!("{name} 沒有可用於{feature}的模型，請改用支援這項功能的模型。")),
         Code::GoogleContent => super::mail_policy::not_for_google_content(name, language),
+        Code::SignedOut => language.pick(format!("Sign in to your JARVIS account to use {name}: open Settings, Your AI."), format!("請先登入 JARVIS 帳戶，才可使用 {name}：請開啟「設定」的「你的 AI」。")),
+        Code::NotEntitled => language.pick(
+            format!("This account cannot use {name} yet. You can use your own API key instead: open Settings, Your AI."),
+            format!("這個帳戶暫時未能使用 {name}。你可改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::CreditUsed => language.pick(
+            format!("Your {name} credit is used up, so {name} has stopped. To keep going, use your own API key: open Settings, Your AI."),
+            format!("你的 {name} 額度已用完，{name} 已停止服務。如要繼續使用，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::Suspended => language.pick(
+            format!("{name} is suspended on this account. You can use your own API key instead: open Settings, Your AI."),
+            format!("這個帳戶的 {name} 已被暫停。你可改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::Paused => language.pick(
+            format!("{name} is paused for now. Try again later, or use your own API key: open Settings, Your AI."),
+            format!("{name} 目前暫停服務。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
     }
 }
 

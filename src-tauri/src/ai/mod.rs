@@ -12,6 +12,7 @@ pub mod cost;
 pub mod disabled;
 pub mod usage;
 pub mod gemini;
+pub(crate) mod jarvis_proxy;
 pub mod local;
 pub mod openai;
 pub(crate) mod openai_responses;
@@ -1053,6 +1054,9 @@ impl AiRouter {
             let present = match (entry.provider_type.as_str(), entry.base_url.as_deref()) {
                 ("openai", Some(base)) => self.compat_key(base).await.is_some(),
                 ("local", _) => entry.endpoint_id.as_deref().is_some_and(|id| self.find_endpoint(id).is_some()),
+                // JARVIS AI has no key: it is there when it is the saved
+                // choice in a build that offers it.
+                (jarvis_proxy::PROVIDER, _) => jarvis_proxy::is_row(entry),
                 (provider_type, _) => keyed(provider_type),
             };
             if present {
@@ -1230,6 +1234,12 @@ impl AiRouter {
 
                 let chat = local::LocalChat::new(endpoint.clone(), detected_cap, context_length, tool_override.as_deref());
                 provider::chat(&openai::OpenAiWire::local(chat, model_id), chat_request(db, messages, None), turn).await
+            }
+            // JARVIS's own server, with the signed-in account's token. The
+            // server picks the model; the row's address is never read.
+            jarvis_proxy::PROVIDER if jarvis_proxy::is_row(&entry) => {
+                let wire = jarvis_proxy::JarvisWire::new(cost::current_feature())?;
+                provider::chat(&wire, chat_request(db, messages, None), turn).await
             }
             unknown => Err(format!("Unknown provider type: {}", unknown)),
         }

@@ -310,9 +310,13 @@ pub fn run() {
             let keep_awake = std::sync::Arc::new(system::keep_awake::KeepAwakeState::from_db(&db_arc));
             system::keep_awake::KeepAwakeState::watch(std::sync::Arc::clone(&keep_awake));
             app.manage(keep_awake);
-            app.manage(std::sync::Arc::new(auth::cognito::CognitoSession::new(
-                auth::cognito::CognitoConfig::from_env(),
-            )));
+            let account = std::sync::Arc::new(
+                auth::cognito::CognitoSession::new(auth::cognito::CognitoConfig::from_env()).accounts_only(auth::cognito::accounts_only_build()),
+            );
+            // JARVIS AI signs its requests with this account; a build without
+            // account settings or the service's address offers none.
+            ai::jarvis_proxy::init(std::sync::Arc::clone(&account));
+            app.manage(account);
             // A tray that fails to build is a missing menu bar icon, not a
             // reason to abort startup with an invisible panic.
             if let Err(e) = tray::create_tray(app) {
@@ -544,6 +548,7 @@ pub fn run() {
             commands::local_llm::update_provider_chain,
             commands::ai_choice::choose_ai,
             commands::ai_choice::current_ai,
+            commands::ai_choice::jarvis_ai_status,
             commands::ai_choice::list_ai_models,
             ai::models::ai_models,
             ai::disabled::disabled_models,
@@ -703,6 +708,7 @@ mod tests {
             "commands::account::account_status",
             "commands::account::account_sign_in",
             "commands::account::account_sign_out",
+            "commands::ai_choice::jarvis_ai_status",
         ] {
             assert!(handler_block.contains(command), "{command} must be registered in generate_handler!");
         }
