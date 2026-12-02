@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateBillingReleaseConfig } from '../scripts/release-billing-config.mjs';
+import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { validateAccountsReleaseConfig, validateBillingReleaseConfig } from '../scripts/release-billing-config.mjs';
 
 const configured = {
   JARVIS_PAYMENT_API: 'https://payments.example.test',
@@ -44,4 +46,76 @@ test('raw endpoint syntax must survive the desktop URL concatenation', () => {
     }
   }
   assert.deepEqual(validateBillingReleaseConfig({ ...configured, JARVIS_COGNITO_DOMAIN: 'HTTPS://auth.example.test' }), ['JARVIS_COGNITO_DOMAIN']);
+});
+
+const accounts = { ...configured, JARVIS_AI_PROXY_URL: 'https://ai.example.test' };
+
+test('an accounts build needs the three account settings and the JARVIS AI address', () => {
+  assert.deepEqual(validateAccountsReleaseConfig(accounts), []);
+  assert.deepEqual(validateAccountsReleaseConfig(configured), ['JARVIS_AI_PROXY_URL'], 'sign-in with nothing to use it for is not shipped');
+  assert.deepEqual(validateAccountsReleaseConfig({ JARVIS_AI_PROXY_URL: accounts.JARVIS_AI_PROXY_URL }), ['JARVIS_PAYMENT_API', 'JARVIS_COGNITO_DOMAIN', 'JARVIS_COGNITO_CLIENT_ID']);
+  for (const value of ['', ' ', 'null', 'http://ai.example.test', 'https://user:secret@ai.example.test', 'https://ai.example.test?token=secret', 'https://ai.example.test/#x', 'https://ai.example.test/\n', 'not a url']) {
+    assert.deepEqual(validateAccountsReleaseConfig({ ...accounts, JARVIS_AI_PROXY_URL: value }), ['JARVIS_AI_PROXY_URL'], JSON.stringify(value));
+  }
+  assert.deepEqual(validateBillingReleaseConfig(accounts), [], 'the billing check does not ask for it');
+});
+
+/**
+ * The mode block of release.sh, run as the script runs it: what each mode
+ * leaves in the environment for the build, and which mode it announced. The
+ * dev .env can hold every value, so each run starts with all of them set.
+ */
+function releaseMode(flags: Record<string, string>, held: Record<string, string> = { ...accounts, JARVIS_ACCOUNTS_ONLY: '1' }) {
+  const script = readFileSync(new URL('../scripts/release.sh', import.meta.url), 'utf8');
+  const block = script.slice(script.indexOf('RELEASE_MODES=0'), script.indexOf('echo "==> 0/10'));
+  assert.ok(block.includes('JARVIS_RELEASE_ACCOUNTS'), 'the mode block was found');
+  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\nenv | { grep '^JARVIS_' || true; } | sort`], {
+    cwd: new URL('..', import.meta.url), encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '', ...held, ...flags },
+  });
+  const build = Object.fromEntries(run.stdout.split('\n').filter(line => line.startsWith('JARVIS_') && !line.startsWith('JARVIS_RELEASE_')).map(line => line.split('=', 2)));
+  return { status: run.status, build, said: run.stdout.split('\n').find(line => line.startsWith('==>')) ?? '', err: run.stderr };
+}
+
+test('the default release is the free build, whatever the .env holds', () => {
+  for (const flags of [{}, { JARVIS_RELEASE_FREE: '1' }, { JARVIS_RELEASE_ACCOUNTS: '0' }, { JARVIS_RELEASE_ACCOUNTS: 'true' }]) {
+    const { status, build, said } = releaseMode(flags);
+    assert.equal(status, 0);
+    assert.deepEqual(build, {}, 'no account setting, no JARVIS AI address, no accounts-only flag');
+    assert.match(said, /Free build/);
+  }
+});
+
+test('a billing release is what it was: accounts, paywall and checkout, and no JARVIS AI', () => {
+  const { status, build, said } = releaseMode({ JARVIS_RELEASE_BILLING: '1' });
+  assert.equal(status, 0);
+  assert.deepEqual(build, configured, 'the JARVIS AI address and the accounts-only flag are cleared');
+  assert.match(said, /Billing build/);
+});
+
+test('JARVIS_RELEASE_ACCOUNTS=1 builds accounts and JARVIS AI without the paywall', () => {
+  const { status, build, said } = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1' }, accounts);
+  assert.equal(status, 0);
+  assert.deepEqual(build, { ...accounts, JARVIS_ACCOUNTS_ONLY: '1' }, 'the script itself sets the accounts-only flag');
+  assert.match(said, /Accounts build/);
+});
+
+test('an accounts release stops before anything is built when a setting is missing, naming it without its value', () => {
+  const { status, said, err } = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1' }, { ...configured, JARVIS_AI_PROXY_URL: 'http://sensitive-invalid-value' });
+  assert.notEqual(status, 0);
+  assert.equal(said, '');
+  assert.match(err, /JARVIS_AI_PROXY_URL/);
+  assert.doesNotMatch(err, /sensitive-invalid-value/);
+});
+
+test('two release modes at once are refused', () => {
+  for (const flags of [
+    { JARVIS_RELEASE_BILLING: '1', JARVIS_RELEASE_FREE: '1' },
+    { JARVIS_RELEASE_BILLING: '1', JARVIS_RELEASE_ACCOUNTS: '1' },
+    { JARVIS_RELEASE_FREE: '1', JARVIS_RELEASE_ACCOUNTS: '1' },
+  ]) {
+    const { status, build, said } = releaseMode(flags);
+    assert.equal(status, 1, JSON.stringify(flags));
+    assert.deepEqual([build, said], [{}, '']);
+  }
 });

@@ -30,7 +30,7 @@ cd "${REPO_ROOT}"
 [ -z "$(git status --porcelain)" ] || { echo "commit or stash first"; exit 1; }
 
 # Source .env so option_env! macros (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
-# JARVIS_PAYMENT_API and public Cognito settings) get baked into the release binary at compile time. dotenvy
+# JARVIS_PAYMENT_API, public Cognito settings and JARVIS_AI_PROXY_URL) get baked into the release binary at compile time. dotenvy
 # at runtime is enough for `tauri dev`, but a packaged DMG has no .env to read —
 # these values must be in the env when `tauri build` runs. `set -a` exports every
 # variable the file defines, which is what option_env! reads.
@@ -55,18 +55,35 @@ fi
 # it the build is free whatever the .env holds (the dev .env carries sandbox
 # values), so all three are cleared and option_env! bakes none of them in.
 # JARVIS_RELEASE_FREE=1 is still accepted and means the same as leaving billing off.
-if [ "${JARVIS_RELEASE_BILLING:-}" = "1" ] && [ "${JARVIS_RELEASE_FREE:-}" = "1" ]; then
-  echo "Set JARVIS_RELEASE_BILLING=1 or JARVIS_RELEASE_FREE=1, not both."
+#
+# JARVIS_RELEASE_ACCOUNTS=1 is the third mode, opt-in too: account sign-in and
+# JARVIS AI (the managed AI service, at JARVIS_AI_PROXY_URL), with no paywall
+# gate and no checkout. JARVIS_ACCOUNTS_ONLY=1 is what tells the app so; it is
+# set here and nowhere else. The other two modes clear it and the JARVIS AI
+# address, so a billing build and a free build are exactly what they were
+# before this mode existed, whatever the .env holds.
+RELEASE_MODES=0
+for mode in "${JARVIS_RELEASE_BILLING:-}" "${JARVIS_RELEASE_FREE:-}" "${JARVIS_RELEASE_ACCOUNTS:-}"; do
+  if [ "${mode}" = "1" ]; then RELEASE_MODES=$((RELEASE_MODES + 1)); fi
+done
+if [ "${RELEASE_MODES}" -gt 1 ]; then
+  echo "Set only one of JARVIS_RELEASE_BILLING=1, JARVIS_RELEASE_FREE=1 and JARVIS_RELEASE_ACCOUNTS=1."
   exit 1
 fi
 if [ "${JARVIS_RELEASE_BILLING:-}" = "1" ]; then
   # A payment endpoint alone leaves Account hidden in downloaded builds. Stop
   # before version changes or uploads if the complete public configuration is absent.
   export JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID
+  unset JARVIS_AI_PROXY_URL JARVIS_ACCOUNTS_ONLY
   node scripts/release-billing-config.mjs
   echo "==> Billing build: account sign-in, paywall and checkout are included"
+elif [ "${JARVIS_RELEASE_ACCOUNTS:-}" = "1" ]; then
+  export JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID JARVIS_AI_PROXY_URL
+  export JARVIS_ACCOUNTS_ONLY=1
+  node scripts/release-billing-config.mjs accounts
+  echo "==> Accounts build: account sign-in and JARVIS AI are included; the paywall and checkout are left out"
 else
-  unset JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID
+  unset JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID JARVIS_AI_PROXY_URL JARVIS_ACCOUNTS_ONLY
   echo "==> Free build: account sign-in and checkout are left out"
 fi
 
