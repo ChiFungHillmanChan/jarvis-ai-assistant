@@ -440,6 +440,26 @@ fn select_openai_key(
 #[cfg(test)]
 mod tests {
     use super::select_openai_key;
+    use tauri::Manager;
+
+    /// The Reconnect buttons send the mailbox's id. The command must act on
+    /// it: an id that is not a mailbox is refused before any sign-in starts.
+    /// Ignoring the id would run the generic sign-in on Google's chooser,
+    /// which is the bug this argument fixes.
+    #[tokio::test]
+    async fn connecting_a_mailbox_by_id_is_for_that_mailbox_only() {
+        let app = tauri::test::mock_app();
+        let db = std::sync::Arc::new(crate::db::test_database());
+        let not_a_mailbox = crate::mail::store::get_account(&db, "no-such-mailbox").unwrap_err();
+        app.manage(db);
+        app.manage(crate::mail::sync::MailSyncState::new());
+        app.manage(std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty()));
+        let connecting = super::mail_connect_account(app.state(), app.state(), app.state(), Some("no-such-mailbox".to_string()));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(20), connecting)
+            .await
+            .expect("an unknown mailbox is refused at once; no sign-in may start");
+        assert_eq!(result.err(), Some(not_a_mailbox), "refused for the id it was given");
+    }
 
     /// Google's Limited Use rules (DECISIONS, P06 "Google Limited Use",
     /// 2026-11-17) for the two mail paths on the chosen AI. Analysis and AI

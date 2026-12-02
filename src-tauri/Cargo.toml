@@ -71,6 +71,10 @@ regex = "1"
 tauri-plugin-window-state = "2"
 tauri-plugin-deep-link = "2"
 
+[dev-dependencies]
+# tauri::test's mock app, so a test can call a command with its State.
+tauri = { version = "2", features = ["test"] }
+
 [profile.release]
 opt-level = 3
 lto = true
