@@ -1,14 +1,15 @@
 import type { Text } from '../lib/mail-presentation';
 import type { UiLocale } from '../i18n/catalog';
 import type { PaymentState } from '../lib/account-monitor.ts';
-import { balanceLabel, debtMicros, dollars, hkd, type CreditLot, type CreditNotice, type HistoryRow, type JarvisAiCredit, type Page, type UsageRow } from '../lib/jarvis-ai-service.ts';
+import { allowanceHkd, balanceLabel, billedHkd, debtHkd, debtMicros, dollars, hkd, hkdFor, type CreditLot, type CreditNotice, type HistoryRow, type JarvisAiCredit, type Page, type UsageRow } from '../lib/jarvis-ai-service.ts';
 import { featureLabel, formatUsd } from '../lib/usage.ts';
 
 // Settings > Usage, the JARVIS AI part: what the account's credit reads as,
 // from the server's own figures (GET /me, /usage, /billing/history). An HK$
-// amount is the server's string, shown as sent; the server counts everything
-// else in micro-US$, shown in US$. No amount is converted between the two
-// here, and no price is worked out on this Mac.
+// amount is the server's string, shown as sent. The server counts in
+// micro-US$, and a figure it sent no HK$ amount for (a server from before
+// them) is shown in US$. No amount is converted between the two here, none
+// is added to or taken from another, and no price is worked out on this Mac.
 
 /** Micro-US$ as the request table shows US$: small amounts keep their decimals. */
 export function usd(micros: number): string {
@@ -33,6 +34,9 @@ export function timeLabel(iso: string, locale: UiLocale): string {
   return date.toLocaleString(localeTag(locale), { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+/** An amount that is none, or zero as the server writes it. */
+const nothing = (amount: string | null) => !amount || /^0+(\.0+)?$/.test(amount);
+
 export interface Figure { key: 'balance' | 'allowance' | 'debt'; label: string; value: string; hint: string }
 
 /**
@@ -53,32 +57,43 @@ export function creditFigures(credit: JarvisAiCredit, locale: UiLocale, text: Te
   const allowance = credit.allowance;
   if (allowance && allowance.included_usd_micros > 0) {
     const left = allowance.included_usd_micros - allowance.used_usd_micros;
-    const used = usd(allowance.used_usd_micros);
-    const included = usd(allowance.included_usd_micros);
+    const inHkd = allowanceHkd(credit);
+    const used = inHkd ? hkd(inHkd.used) : usd(allowance.used_usd_micros);
+    const included = inHkd ? hkd(inHkd.included) : usd(allowance.included_usd_micros);
     const resets = allowance.resets_at ? dayLabel(allowance.resets_at, locale) : null;
+    // In the server's HK$, what is left is its own figure. In US$ it is rounded down to the cent, like the credit line: never more than there is.
+    const some = inHkd
+      ? (nothing(inHkd.left) ? text('Less than HK$0.01', '不足 HK$0.01') : hkd(inHkd.left))
+      : left < 10_000 ? text('Less than US$0.01', '不足 US$0.01') : dollars(left);
     figures.push({
       key: 'allowance',
       label: text('Allowance left', '本期額度尚餘'),
-      // Rounded down to the cent, like the credit line: never more than there is.
-      value: left <= 0 ? text('Used up', '已用完') : left < 10_000 ? text('Less than US$0.01', '不足 US$0.01') : dollars(left),
+      value: left <= 0 ? text('Used up', '已用完') : some,
       hint: text(`${used} of ${included} used.`, `已使用 ${used}（共 ${included}）。`) + (resets ? text(` Resets ${resets}.`, `${resets} 重設。`) : ''),
     });
   }
   if (credit.state === 'debt' || debtMicros(credit) > 0) {
+    // The account's own figure, which the server rounds up; never an amount from a notice, which is the history of one event.
+    const owed = debtHkd(credit);
+    const micros = debtMicros(credit);
     figures.push({
       key: 'debt',
       label: text('Amount owing', '欠款'),
-      value: debtMicros(credit) > 0 ? usd(debtMicros(credit)) : '–',
+      value: owed && (micros > 0 || !nothing(owed)) ? hkdFor(micros, owed, text) : micros > 0 ? usd(micros) : '–',
       hint: text('Your next top-up pays this off first. JARVIS AI is stopped until it is cleared.', '下一次增值會先償還欠款。欠款還清前，JARVIS AI 會停止服務。'),
     });
   }
   return figures;
 }
 
-/** The server's rate for this period, as it wrote it; empty when it sent none. */
+/**
+ * The server's rate for this period, as it wrote it, for a page that shows
+ * the allowance in US$. Empty when it sent no rate, and when the allowance
+ * is shown in the server's own HK$.
+ */
 export function rateNote(credit: JarvisAiCredit, text: Text): string {
   const rate = credit.allowance?.hkd_rate;
-  if (!rate) return '';
+  if (!rate || allowanceHkd(credit)) return '';
   return text(
     `US$ amounts are as the server counts them. Its rate for this period: HK$${rate} per US$1.`,
     `美元金額為伺服器的計算結果。本期匯率：每 1 美元兌 HK$${rate}。`,
@@ -127,17 +142,21 @@ export function lotLine(lot: CreditLot, locale: UiLocale, text: Text): LotLine {
   return { id: lot.id, bought: dayLabel(lot.purchased_at, locale), paid: hkd(lot.hkd_paid), left: hkd(lot.remaining_hkd), status };
 }
 
-const nothing = (amount: string | null) => !amount || /^0+(\.0+)?$/.test(amount);
-
 /**
  * One notice as a sentence, with only the amounts the server sent. A kind
- * this version does not know is a general line: it is never left out.
+ * this version does not know is a general line: it is never left out. A
+ * notice is the history of one event: what it recorded as owing is said as
+ * what happened then (its figure can differ from the account's by a cent,
+ * and reads "0.00" for a small one), never as what is owed now.
  */
 export function noticeLine(notice: CreditNotice, text: Text): string {
-  const amount = notice.hkd ? hkd(notice.hkd) : null;
+  // A small debt's own notice can carry "0.00": said without an amount.
+  const amount = notice.hkd && !(notice.kind === 'debt' && nothing(notice.hkd)) ? hkd(notice.hkd) : null;
   // What a refund took from other credit, and what could not be taken back.
   const taken = nothing(notice.taken_hkd) ? '' : text(` Of the credit from that purchase already used, ${hkd(notice.taken_hkd!)} was taken back from your balance.`, `該次購買已使用的額度中，${hkd(notice.taken_hkd!)} 已從你的餘額扣回。`);
-  const owing = nothing(notice.debt_hkd) ? '' : text(` ${hkd(notice.debt_hkd!)} is still owing.`, `尚欠 ${hkd(notice.debt_hkd!)}。`);
+  const owing = !nothing(notice.debt_hkd)
+    ? text(` An amount owing of ${hkd(notice.debt_hkd!)} was recorded then.`, `當時記下一筆 ${hkd(notice.debt_hkd!)} 的欠款。`)
+    : (notice.debt_usd_micros ?? 0) > 0 ? text(' An amount owing of less than HK$0.01 was recorded then.', '當時記下一筆不足 HK$0.01 的欠款。') : '';
   switch (notice.kind) {
     case 'refund':
       return (amount ? text(`${amount} was refunded.`, `已退款 ${amount}。`) : text('A payment was refunded.', '有一筆付款已退款。')) + taken + owing;
@@ -165,6 +184,12 @@ export function noticeLine(notice: CreditNotice, text: Text): string {
   }
 }
 
+/** What was billed: the server's HK$ amount when it sent one, its micro-US$ figure in US$ when it did not. */
+function billed(of: { billed_usd_micros: number } & Parameters<typeof billedHkd>[0], text: Text): string {
+  const amount = billedHkd(of);
+  return amount ? hkdFor(of.billed_usd_micros, amount, text) : usd(of.billed_usd_micros);
+}
+
 /** A feature as the server names it (the four JARVIS AI workloads), in the words the local table uses. */
 export function workloadLabel(feature: string, text: Text): string {
   return feature === 'voice' ? text('Voice', '語音') : featureLabel(feature, text);
@@ -178,7 +203,7 @@ export function featureLines(credit: JarvisAiCredit, text: Text): { feature: str
   return Object.keys(usage)
     .filter(feature => usage[feature].requests > 0 || usage[feature].billed_usd_micros > 0)
     .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
-    .map(feature => ({ feature, label: workloadLabel(feature, text), requests: usage[feature].requests, billed: usd(usage[feature].billed_usd_micros) }));
+    .map(feature => ({ feature, label: workloadLabel(feature, text), requests: usage[feature].requests, billed: billed(usage[feature], text) }));
 }
 
 /** What paid for one request. */
@@ -207,7 +232,7 @@ export function requestLine(row: UsageRow, locale: UiLocale, text: Text): Reques
     model: row.model,
     tokens: text(`${count(row.input_tokens)} in, ${count(row.output_tokens)} out`, `輸入 ${count(row.input_tokens)}，輸出 ${count(row.output_tokens)}`),
     // A request that never finished was charged an estimate.
-    billed: usd(row.billed_usd_micros) + (row.estimated ? text(' (estimate)', '（估算）') : ''),
+    billed: billed(row, text) + (row.estimated ? text(' (estimate)', '（估算）') : ''),
     paidFrom: fundingLabel(row, text),
   };
 }
@@ -218,7 +243,10 @@ export function historyLine(row: HistoryRow, locale: UiLocale, text: Text): { da
   switch (row.kind) {
     case 'purchase': what = text('Top-up', '增值'); break;
     case 'debt_settlement': what = text('Used to pay off the amount owing', '用於償還欠款'); break;
-    case 'refund': what = text('Refund: credit taken back', '退款：收回額度'); break;
+    case 'refund':
+      // A refund sent again after an earlier one failed: that one had taken the credit back, so this takes none.
+      what = !(row.usd_micros > 0) && nothing(row.hkd) ? text('Refund: its credit was already taken back earlier', '退款：額度先前已收回') : text('Refund: credit taken back', '退款：收回額度');
+      break;
     case 'refund_shortfall': what = text('Refund: taken from other credit', '退款：從其他額度扣回'); break;
     case 'debt': what = text('Recorded as an amount owing', '記為欠款'); break;
     case 'expiry': what = text('Credit expired', '額度到期'); break;
@@ -227,7 +255,7 @@ export function historyLine(row: HistoryRow, locale: UiLocale, text: Text): { da
     case 'dispute_lost': what = text('Payment dispute ended: the money went back', '付款爭議結束：款項已退回'); break;
     default: what = text('Other entry', '其他帳目');
   }
-  return { day: dayLabel(row.at, locale), what, amount: row.hkd ? hkd(row.hkd) : usd(row.usd_micros) };
+  return { day: dayLabel(row.at, locale), what, amount: row.hkd ? hkdFor(row.usd_micros, row.hkd, text) : usd(row.usd_micros) };
 }
 
 /** A list read a page at a time by the server's cursor. */

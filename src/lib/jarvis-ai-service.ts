@@ -42,7 +42,9 @@ export interface CreditNotice {
  * members from `balance` on are top-up credit: a server without top-ups
  * sends none of them, and one the app could not read is left out, so each
  * may be absent. HK$ amounts are the server's own strings; none is worked
- * out here.
+ * out here. The `_hkd` members beside a micro-US$ figure came later still:
+ * a server before them sends none, and they are read through allowanceHkd,
+ * debtHkd and billedHkd below and nowhere else.
  */
 export interface JarvisAiCredit {
   /** Whether the account may use JARVIS AI now. */
@@ -56,12 +58,16 @@ export interface JarvisAiCredit {
   period_ends_at: string | null;
   /** Top-up credit not yet expired, without the allowance. */
   balance?: { usd_micros: number; hkd: string };
-  allowance?: { included_usd_micros: number; used_usd_micros: number; resets_at: string | null; hkd_rate: string };
+  allowance?: {
+    included_usd_micros: number; used_usd_micros: number; resets_at: string | null; hkd_rate: string;
+    included_hkd?: string; used_hkd?: string; remaining_hkd?: string;
+  };
   /** In the server's order: spendable first. */
   lots?: CreditLot[];
   /** What the account owes; 0 when nothing. */
   debt_usd_micros?: number;
-  usage_by_feature?: Record<string, { requests: number; billed_usd_micros: number }>;
+  debt_hkd?: string;
+  usage_by_feature?: Record<string, { requests: number; billed_usd_micros: number; billed_hkd?: string }>;
   /** Newest first. */
   notices?: CreditNotice[];
 }
@@ -166,6 +172,45 @@ export function hkd(amount: string): string {
   return `HK$${grouped}`;
 }
 
+/**
+ * An HK$ amount the server sent for a micro-US$ figure. One above zero that
+ * its two decimals show as nothing is "less than HK$0.01", not "HK$0.00".
+ */
+export function hkdFor(micros: number, amount: string, text: Text): string {
+  if (micros > 0 && /^0+\.00$/.test(amount)) return text('less than HK$0.01', '不足 HK$0.01');
+  return hkd(amount);
+}
+
+// The HK$ amounts the server works out beside its micro-US$ figures, each
+// under the name it is sent by. These three are the only readers: a server
+// before them sends none, the answer is then null, and the caller shows the
+// US$ figure as before.
+
+/**
+ * The allowance in the server's HK$: what the period includes, what is used
+ * and what is left (its own figure, never included less used worked out
+ * here). Null unless all three came, so one figure is never in two currencies.
+ */
+export function allowanceHkd(credit: JarvisAiCredit | null | undefined): { included: string; used: string; left: string } | null {
+  const allowance = credit?.allowance;
+  if (!allowance?.included_hkd || !allowance.used_hkd || !allowance.remaining_hkd) return null;
+  return { included: allowance.included_hkd, used: allowance.used_hkd, left: allowance.remaining_hkd };
+}
+
+/** What the account owes in HK$, which the server rounds up: the least a top-up must be to clear it. "0.00" when nothing is owed. */
+export function debtHkd(credit: JarvisAiCredit | null | undefined): string | null {
+  return credit?.debt_hkd || null;
+}
+
+/**
+ * What one feature this period, or one request, was billed in HK$. Each is
+ * rounded on its own, so these are never added up: a total is the server's
+ * figure for the feature.
+ */
+export function billedHkd(billed: { billed_hkd?: string | null }): string | null {
+  return billed.billed_hkd || null;
+}
+
 /** The debt the server reports, or 0 when it reports none. */
 export function debtMicros(credit: JarvisAiCredit | null | undefined): number {
   return Math.max(0, credit?.debt_usd_micros ?? 0);
@@ -183,8 +228,7 @@ export function spendableBalance(credit: JarvisAiCredit | null | undefined): boo
 
 /** The top-up balance as the server's HK$ string; something left that its two decimals show as nothing is not "HK$0.00". */
 export function balanceLabel(balance: { usd_micros: number; hkd: string }, text: Text): string {
-  if (balance.usd_micros > 0 && /^0+\.00$/.test(balance.hkd)) return text('less than HK$0.01', '不足 HK$0.01');
-  return hkd(balance.hkd);
+  return hkdFor(balance.usd_micros, balance.hkd, text);
 }
 
 /**
@@ -193,7 +237,9 @@ export function balanceLabel(balance: { usd_micros: number; hkd: string }, text:
  * service once what was used reaches the limit, so what is left is the
  * difference; what was used can pass the limit, and then nothing is left.
  * A top-up balance is said beside it, in the server's HK$; a server without
- * top-ups reports none, and the line is then what it always was.
+ * top-ups reports none, and the line is then what it always was. What is
+ * left of the allowance is said in the server's HK$ when it sent them, and
+ * in US$ when it did not.
  */
 export function creditLine(credit: JarvisAiCredit | null, text: Text): string {
   if (!credit) return '';
@@ -214,8 +260,16 @@ export function creditLine(credit: JarvisAiCredit | null, text: Text): string {
       ? text(`The JARVIS AI credit included with your account is used up. ${topUp}`, `你的帳戶所包含的 JARVIS AI 額度已用完。${topUp}`)
       : text('Your JARVIS AI credit is used up.', '你的 JARVIS AI 額度已用完。');
   }
-  const total = dollars(credit.cap_micros);
   const also = topUp && text(` ${topUp}`, topUp);
+  // The server's HK$ amounts are about the allowance; they are said here only when that is the limit and the use this line is about.
+  const inHkd = credit.allowance?.included_usd_micros === credit.cap_micros && credit.allowance.used_usd_micros === credit.used_micros ? allowanceHkd(credit) : null;
+  if (inHkd) {
+    const total = hkd(inHkd.included);
+    // Something is left that the server's two decimals show as nothing.
+    if (/^0+\.00$/.test(inHkd.left)) return text(`Less than HK$0.01 of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘不足 HK$0.01（共 ${total}）。`) + also;
+    return text(`${hkd(inHkd.left)} of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘 ${hkd(inHkd.left)}（共 ${total}）。`) + also;
+  }
+  const total = dollars(credit.cap_micros);
   // Something is left, but under a cent: not "US$0.00", which reads as nothing.
   if (left < 10_000) return text(`Less than US$0.01 of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘不足 US$0.01（共 ${total}）。`) + also;
   return text(`${dollars(left)} of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘 ${dollars(left)}（共 ${total}）。`) + also;
@@ -236,6 +290,8 @@ export interface UsageRow {
   input_tokens: number;
   output_tokens: number;
   billed_usd_micros: number;
+  /** The same in the server's HK$; null from a server before it. Read through billedHkd. */
+  billed_hkd: string | null;
   /** "ok" or "error". */
   status: string;
   /** "allowance", "topup", "mixed" or "none". */

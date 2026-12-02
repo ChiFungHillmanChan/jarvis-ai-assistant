@@ -161,15 +161,15 @@ test('each purchase shows what was paid, what is left, and when it expires or ho
 test('each notice kind has its sentence, with the server\'s amounts and nothing else', () => {
   const notice = (over: Partial<CreditNotice>): CreditNotice => ({ kind: 'refund', at: '2026-12-02T04:00:00.000Z', lot_id: 'cs_test_a', hkd: null, taken_hkd: null, debt_usd_micros: null, debt_hkd: null, ...over });
   const both = (n: CreditNotice) => [noticeLine(n, en), noticeLine(n, zh)];
-  // A refund: the amount; what was taken from other credit; what is still owing.
+  // A refund: the amount; what was taken from other credit; what was recorded as owing then.
   assert.deepEqual(both(notice({ hkd: '20.00', taken_hkd: '0.00', debt_usd_micros: 0, debt_hkd: '0.00' })), ['HK$20.00 was refunded.', '已退款 HK$20.00。']);
   assert.deepEqual(both(notice({ hkd: '20.00', taken_hkd: '5.00', debt_usd_micros: 0, debt_hkd: '0.00' })), [
     'HK$20.00 was refunded. Of the credit from that purchase already used, HK$5.00 was taken back from your balance.',
     '已退款 HK$20.00。該次購買已使用的額度中，HK$5.00 已從你的餘額扣回。',
   ]);
   assert.deepEqual(both(notice({ hkd: '50.00', taken_hkd: '5.00', debt_usd_micros: 384_615, debt_hkd: '3.00' })), [
-    'HK$50.00 was refunded. Of the credit from that purchase already used, HK$5.00 was taken back from your balance. HK$3.00 is still owing.',
-    '已退款 HK$50.00。該次購買已使用的額度中，HK$5.00 已從你的餘額扣回。尚欠 HK$3.00。',
+    'HK$50.00 was refunded. Of the credit from that purchase already used, HK$5.00 was taken back from your balance. An amount owing of HK$3.00 was recorded then.',
+    '已退款 HK$50.00。該次購買已使用的額度中，HK$5.00 已從你的餘額扣回。當時記下一筆 HK$3.00 的欠款。',
   ]);
   assert.deepEqual(both(notice({ kind: 'refund_failed', hkd: '20.00', taken_hkd: '0.00', debt_hkd: '0.00' })), ['A refund of HK$20.00 could not be completed. We will follow it up.', '一筆 HK$20.00 的退款未能完成，我們會跟進。']);
   assert.deepEqual(both(notice({ kind: 'debt', hkd: '0.85', taken_hkd: '0.00', debt_usd_micros: 108_974, debt_hkd: '0.85' })), [
@@ -186,8 +186,8 @@ test('each notice kind has its sentence, with the server\'s amounts and nothing 
     '一筆 HK$50.00 付款的爭議已結束，該筆付款維持有效。因這次爭議而起的暫停已解除。',
   ]);
   assert.deepEqual(both(notice({ kind: 'dispute_lost', hkd: '50.00', taken_hkd: '12.00', debt_hkd: '3.00' })), [
-    'The dispute over a payment of HK$50.00 has ended and the money went back to the payer, so its credit was taken back. Of the credit from that purchase already used, HK$12.00 was taken back from your balance. HK$3.00 is still owing.',
-    '一筆 HK$50.00 付款的爭議已結束，款項已退回付款人，相應的額度已收回。該次購買已使用的額度中，HK$12.00 已從你的餘額扣回。尚欠 HK$3.00。',
+    'The dispute over a payment of HK$50.00 has ended and the money went back to the payer, so its credit was taken back. Of the credit from that purchase already used, HK$12.00 was taken back from your balance. An amount owing of HK$3.00 was recorded then.',
+    '一筆 HK$50.00 付款的爭議已結束，款項已退回付款人，相應的額度已收回。該次購買已使用的額度中，HK$12.00 已從你的餘額扣回。當時記下一筆 HK$3.00 的欠款。',
   ]);
   // A kind this version does not know, and a notice with no kind: a general line, never dropped and never an error.
   for (const kind of ['chargeback_review', '']) {
@@ -220,7 +220,7 @@ test('this period by feature, and what one request reads as', () => {
   assert.deepEqual(featureLines({ ...both, usage_by_feature: { video: { requests: 1, billed_usd_micros: 5 }, chat: { requests: 1, billed_usd_micros: 5 } } }, en).map(line => line.label), ['Chat', 'video']);
 
   const row: UsageRow = {
-    request_id: 'req-1', time: '2026-12-02T04:00:00.000Z', feature: 'chat', model: 'qwen.qwen3-32b-v1:0', input_tokens: 1000, output_tokens: 500, billed_usd_micros: 1090,
+    request_id: 'req-1', time: '2026-12-02T04:00:00.000Z', feature: 'chat', model: 'qwen.qwen3-32b-v1:0', input_tokens: 1000, output_tokens: 500, billed_usd_micros: 1090, billed_hkd: null,
     status: 'ok', funding_source: 'mixed', allowance_usd_micros: 300, topup_usd_micros: 790, debt_usd_micros: 0, estimated: false,
   };
   assert.deepEqual(requestLine(row, 'en', en), { id: 'req-1', time: '2 Dec 2026, 12:00', feature: 'Chat', model: 'qwen.qwen3-32b-v1:0', tokens: '1,000 in, 500 out', billed: 'US$0.0011', paidFrom: 'Allowance and top-up credit' });
