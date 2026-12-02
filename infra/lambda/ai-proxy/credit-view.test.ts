@@ -253,6 +253,10 @@ test('HK$ of a usage row: what is owed is valued at its lot’s rate, what JARVI
   // None of it credit: the period's rate alone.
   assert.equal(billedHkdCents(4_000_000, 0, 0, 78_000), 3_120);
   assert.equal(billedHkdCents(0, 0, 0, 78_000), 0);
+  // The credit part and the rest are added before rounding, not rounded apart: 0.40014 cents each is 0.80028, one cent, not 0 + 0.
+  assert.equal(billedHkdCents(1_026, 513, 513 * 78_000, 78_000), 1);
+  // And the other way: 0.50076 cents each is 1.00152, one cent, not 1 + 1.
+  assert.equal(billedHkdCents(1_284, 642, 642 * 78_000, 78_000), 1);
   // A request whose held credit was refunded: 90 from a lot and 1,000 owed, both at the lot's 7.75; nothing at the period's rate.
   const owed = { requestId: 'r', ts: 't', workload: 'chat', modelId: 'm', billedMicros: 1_090_000, allowanceMicros: 0, topupMicros: 90_000, debtMicros: 1_000_000, creditCentsE8: 1_090_000 * 77_500 };
   assert.equal(usageView(owed, 78_000).billed_hkd, '8.45');
