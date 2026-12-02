@@ -1,0 +1,269 @@
+//! JARVIS AI credit on the account API (infra/README.md): buying a top-up, and
+//! the signed-in account's own request list and credit history. They are on
+//! the address `GET /me` is read from. Nothing here adds credit: a paid top-up
+//! is credited by the server, and the app reads `GET /me` again afterwards.
+//!
+//! Every error is one of a few fixed codes the frontend words; nothing a
+//! server replied with is passed on as it came. The request list holds times,
+//! features, models, token counts and amounts, never content.
+
+use serde::{Deserialize, Serialize};
+
+use crate::auth::cognito::{AccountError, CognitoSession};
+use crate::payments::stripe::{validate_payment_url, PaymentLocale};
+
+/// Rows asked for per page of the request list (the server allows 1 to 100).
+const USAGE_PAGE_ROWS: u32 = 20;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum CreditError {
+    #[error("not_signed_in")]
+    NotSignedIn,
+    /// Another payment for this account is in progress.
+    #[error("billing_busy")]
+    Busy,
+    /// No credit is sold while the service is paused for everyone.
+    #[error("paused")]
+    Paused,
+    /// The account's JARVIS AI is suspended, or a dispute is open.
+    #[error("suspended")]
+    Suspended,
+    /// Top-ups are not on sale: this build, this amount, or the server's settings.
+    #[error("topup_unavailable")]
+    TopUpUnavailable,
+    /// Anything else: the network, a reply of a shape not expected.
+    #[error("credit_request_failed")]
+    Failed,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TopUpResponse {
+    #[serde(rename = "checkoutUrl")]
+    pub checkout_url: String,
+}
+
+/// One request as `GET /usage` lists it. Amounts are whole micro-US$.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct UsageRow {
+    pub request_id: String,
+    pub time: String,
+    pub feature: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub billed_usd_micros: i64,
+    /// "ok" or "error".
+    pub status: String,
+    /// "allowance", "topup", "mixed" or "none".
+    pub funding_source: String,
+    pub allowance_usd_micros: i64,
+    pub topup_usd_micros: i64,
+    /// The request never finished and was charged an estimate.
+    pub estimated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct UsagePage {
+    pub items: Vec<UsageRow>,
+    /// None on the last page.
+    pub next_cursor: Option<String>,
+}
+
+/// One line of `GET /billing/history`. The amount is always positive; `kind`
+/// (the server's `type`) says whether credit was added or taken.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct HistoryRow {
+    #[serde(rename(deserialize = "type"))]
+    pub kind: String,
+    pub at: String,
+    /// The server's own string ("50.00"); None where no HK$ figure applies.
+    pub hkd: Option<String>,
+    pub usd_micros: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct HistoryPage {
+    pub items: Vec<HistoryRow>,
+    pub next_cursor: Option<String>,
+}
+
+/// A refused top-up, as the code the frontend words.
+fn rejection(status: reqwest::StatusCode, body: &str) -> CreditError {
+    if status == reqwest::StatusCode::CONFLICT {
+        return CreditError::Busy;
+    }
+    let code = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+    match code.as_deref() {
+        Some("paused") => CreditError::Paused,
+        Some("suspended") => CreditError::Suspended,
+        Some("invalid_pack" | "topup_prices_not_configured" | "topup_unavailable") => CreditError::TopUpUnavailable,
+        _ => CreditError::Failed,
+    }
+}
+
+/// One signed-in request to the account API: a POST when `body` is given, a
+/// GET with `query` otherwise. Like every account request it counts only for
+/// the session it was started in.
+async fn request<T: serde::de::DeserializeOwned>(
+    path: &str,
+    query: &[(&str, String)],
+    body: Option<serde_json::Value>,
+    session: &CognitoSession,
+    generation: u64,
+) -> Result<T, CreditError> {
+    let url = format!("{}/{}", session.api_base().map_err(|_| CreditError::Failed)?, path);
+    let client = crate::util::http_client();
+    let resp = session
+        .send_authed_in_generation(generation, |token| {
+            let request = match &body {
+                Some(body) => client.post(&url).json(body),
+                None => client.get(&url).query(query),
+            };
+            request.bearer_auth(token)
+        })
+        .await
+        .map_err(|e| match e {
+            AccountError::NotSignedIn => CreditError::NotSignedIn,
+            _ => CreditError::Failed,
+        })?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(rejection(status, &body));
+    }
+    let parsed = resp.json().await.map_err(|_| CreditError::Failed)?;
+    session.with_current_generation(generation, || ()).map_err(|_| CreditError::NotSignedIn)?;
+    Ok(parsed)
+}
+
+/// Asks for the Stripe Checkout page of one top-up of `pack` HK$. The server
+/// decides which amounts are on sale.
+pub async fn create_topup_session(pack: u32, locale: PaymentLocale, session: &CognitoSession, generation: u64) -> Result<TopUpResponse, CreditError> {
+    let parsed: TopUpResponse = request("topup", &[], Some(serde_json::json!({ "pack": pack, "locale": locale })), session, generation).await?;
+    validate_payment_url(&parsed.checkout_url).map_err(|_| CreditError::Failed)?;
+    Ok(parsed)
+}
+
+/// One page of the account's requests, newest first; `cursor` is the page before's `next_cursor`.
+pub async fn usage_page(cursor: Option<String>, session: &CognitoSession, generation: u64) -> Result<UsagePage, CreditError> {
+    let mut query = vec![("limit", USAGE_PAGE_ROWS.to_string())];
+    query.extend(cursor.map(|cursor| ("cursor", cursor)));
+    request("usage", &query, None, session, generation).await
+}
+
+/// One page of the account's credit history, newest first.
+pub async fn history_page(cursor: Option<String>, session: &CognitoSession, generation: u64) -> Result<HistoryPage, CreditError> {
+    let query: Vec<(&str, String)> = cursor.map(|cursor| ("cursor", cursor)).into_iter().collect();
+    request("billing/history", &query, None, session, generation).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::wire_tests::{serve, Reply};
+    use serde_json::json;
+
+    #[test]
+    fn a_refused_top_up_maps_to_the_codes_the_app_words() {
+        use reqwest::StatusCode;
+        let refused = |status: u16, code: &str| rejection(StatusCode::from_u16(status).unwrap(), &json!({ "error": code }).to_string());
+        assert_eq!(refused(409, "billing_busy"), CreditError::Busy);
+        assert_eq!(refused(503, "paused"), CreditError::Paused);
+        assert_eq!(refused(403, "suspended"), CreditError::Suspended);
+        for (status, code) in [(400, "invalid_pack"), (503, "topup_prices_not_configured"), (503, "topup_unavailable")] {
+            assert_eq!(refused(status, code), CreditError::TopUpUnavailable, "{code}");
+        }
+        // A code this build does not know, and a reply that is not JSON: never shown as they came.
+        assert_eq!(refused(500, "internal"), CreditError::Failed);
+        assert_eq!(rejection(StatusCode::BAD_GATEWAY, "<html>"), CreditError::Failed);
+        let codes = [CreditError::NotSignedIn, CreditError::Busy, CreditError::Paused, CreditError::Suspended, CreditError::TopUpUnavailable, CreditError::Failed].map(|e| e.to_string());
+        assert_eq!(codes, ["not_signed_in", "billing_busy", "paused", "suspended", "topup_unavailable", "credit_request_failed"]);
+    }
+
+    #[tokio::test]
+    async fn a_top_up_sends_the_pack_and_locale_and_takes_only_a_stripe_page() {
+        let server = serve(vec![
+            Reply::json(200, json!({ "checkoutUrl": "https://checkout.stripe.com/c/pay/cs_test_topup" })),
+            Reply::json(200, json!({ "checkoutUrl": "https://evil.test/pay" })),
+            Reply::json(200, json!({ "url": "https://checkout.stripe.com/c/pay/cs_test_topup" })),
+            Reply::json(403, json!({ "error": "suspended" })),
+        ])
+        .await;
+        let session = CognitoSession::signed_in_for_tests(&server.base);
+        let generation = session.generation();
+
+        let page = create_topup_session(100, PaymentLocale::TraditionalChinese, &session, generation).await.unwrap();
+        assert_eq!(page.checkout_url, "https://checkout.stripe.com/c/pay/cs_test_topup");
+        let sent = &server.seen()[0];
+        assert_eq!((sent.method.as_str(), sent.path.as_str(), sent.header("authorization")), ("POST", "/topup", Some("Bearer live")));
+        assert_eq!(sent.body, json!({ "pack": 100, "locale": "zh-HK" }), "nothing but the amount and the language");
+
+        assert_eq!(create_topup_session(50, PaymentLocale::English, &session, generation).await.unwrap_err(), CreditError::Failed, "a page that is not Stripe's");
+        assert_eq!(create_topup_session(50, PaymentLocale::English, &session, generation).await.unwrap_err(), CreditError::Failed, "a reply without the page");
+        assert_eq!(create_topup_session(50, PaymentLocale::English, &session, generation).await.unwrap_err(), CreditError::Suspended);
+        assert_eq!(server.seen()[1].body, json!({ "pack": 50, "locale": "en" }));
+        // Signed out, and no account settings at all: nothing is sent.
+        assert_eq!(create_topup_session(50, PaymentLocale::English, &session, generation.wrapping_add(1)).await.unwrap_err(), CreditError::NotSignedIn);
+        assert_eq!(create_topup_session(50, PaymentLocale::English, &CognitoSession::new(None), 0).await.unwrap_err(), CreditError::Failed);
+        assert_eq!(server.seen().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_request_list_is_read_a_page_at_a_time_by_the_servers_cursor() {
+        let row = json!({
+            "request_id": "req-1", "time": "2026-12-02T04:00:00.000Z", "feature": "chat", "model": "qwen.qwen3-32b-v1:0",
+            "input_tokens": 1000, "output_tokens": 500, "billed_usd_micros": 1090, "status": "ok",
+            "funding_source": "mixed", "allowance_usd_micros": 300, "topup_usd_micros": 790, "debt_usd_micros": 0, "estimated": false
+        });
+        let server = serve(vec![
+            Reply::json(200, json!({ "items": [row], "next_cursor": "eyJ0IjoiMjAyNi0xMi0wMiJ9+/=" })),
+            Reply::json(200, json!({ "items": [], "next_cursor": null })),
+            Reply::json(500, json!({ "error": "history_unavailable" })),
+            Reply::json(200, json!({ "items": [{ "request_id": "req-2" }], "next_cursor": null })),
+        ])
+        .await;
+        let session = CognitoSession::signed_in_for_tests(&server.base);
+        let generation = session.generation();
+
+        let first = usage_page(None, &session, generation).await.unwrap();
+        assert_eq!(first.items, vec![UsageRow {
+            request_id: "req-1".into(), time: "2026-12-02T04:00:00.000Z".into(), feature: "chat".into(), model: "qwen.qwen3-32b-v1:0".into(),
+            input_tokens: 1000, output_tokens: 500, billed_usd_micros: 1090, status: "ok".into(),
+            funding_source: "mixed".into(), allowance_usd_micros: 300, topup_usd_micros: 790, estimated: false,
+        }]);
+        let last = usage_page(first.next_cursor.clone(), &session, generation).await.unwrap();
+        assert_eq!((last.items.len(), last.next_cursor), (0, None), "the last page");
+        assert_eq!(usage_page(None, &session, generation).await.unwrap_err(), CreditError::Failed);
+        assert_eq!(usage_page(None, &session, generation).await.unwrap_err(), CreditError::Failed, "a row of a shape not expected is not shown as zeros");
+
+        let seen = server.seen();
+        assert_eq!((seen[0].method.as_str(), seen[0].path.as_str(), seen[0].header("authorization")), ("GET", "/usage?limit=20", Some("Bearer live")));
+        // The cursor goes back as the server gave it, encoded for the address.
+        assert_eq!(seen[1].path, "/usage?limit=20&cursor=eyJ0IjoiMjAyNi0xMi0wMiJ9%2B%2F%3D");
+    }
+
+    #[tokio::test]
+    async fn the_credit_history_keeps_the_servers_hk_dollar_strings() {
+        let server = serve(vec![
+            Reply::json(200, json!({ "items": [
+                { "type": "refund", "at": "2026-12-02T04:00:00.000Z", "lot_id": "cs_test_a", "hkd": "20.00", "usd_micros": 2_564_102, "reference": "re_test_1" },
+                { "type": "debt_settlement", "at": "2026-12-01T05:00:00.000Z", "lot_id": null, "hkd": null, "usd_micros": 1_282_051, "reference": "cs_test_b" },
+                { "type": "purchase", "at": "2026-12-01T04:00:00.000Z", "lot_id": "cs_test_a", "hkd": "50.00", "usd_micros": 6_410_256, "reference": "cs_test_a" },
+            ], "next_cursor": "page-2" })),
+            Reply::json(200, json!({ "items": [], "next_cursor": null })),
+        ])
+        .await;
+        let session = CognitoSession::signed_in_for_tests(&server.base);
+        let generation = session.generation();
+
+        let first = history_page(None, &session, generation).await.unwrap();
+        assert_eq!(first.items.iter().map(|row| (row.kind.as_str(), row.hkd.as_deref(), row.usd_micros)).collect::<Vec<_>>(), [("refund", Some("20.00"), 2_564_102), ("debt_settlement", None, 1_282_051), ("purchase", Some("50.00"), 6_410_256)]);
+        // What reaches the frontend: the kind, the time and the amount, and no Stripe id.
+        let sent = serde_json::to_value(&first).unwrap();
+        assert_eq!(sent["items"][0], json!({ "kind": "refund", "at": "2026-12-02T04:00:00.000Z", "hkd": "20.00", "usd_micros": 2_564_102 }));
+        assert_eq!(history_page(first.next_cursor, &session, generation).await.unwrap().next_cursor, None);
+        let seen = server.seen();
+        assert_eq!((seen[0].method.as_str(), seen[0].path.as_str()), ("GET", "/billing/history"));
+        assert_eq!(seen[1].path, "/billing/history?cursor=page-2");
+    }
+}

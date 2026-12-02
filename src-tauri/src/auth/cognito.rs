@@ -727,6 +727,20 @@ impl CognitoSession {
         self.config.as_ref().ok_or(AccountError::NotConfigured)
     }
 
+    /// The account API's address: `/me`, and the credit routes beside it.
+    pub(crate) fn api_base(&self) -> Result<&str, AccountError> {
+        Ok(&self.config()?.api_base)
+    }
+
+    /// A signed-in session whose account API is `api_base`, for other
+    /// modules' tests: the access token is held in memory only.
+    #[cfg(test)]
+    pub(crate) fn signed_in_for_tests(api_base: &str) -> Self {
+        let session = Self::new(Some(CognitoConfig { domain: "https://auth.example.test".into(), client_id: "client".into(), api_base: api_base.into() }));
+        session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+        session
+    }
+
     fn tokens(&self) -> std::sync::MutexGuard<'_, Tokens> {
         self.tokens.lock().unwrap_or_else(|e| e.into_inner())
     }

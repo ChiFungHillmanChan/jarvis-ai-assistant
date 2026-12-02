@@ -1,3 +1,4 @@
+pub mod credit;
 pub mod return_link;
 pub mod stripe;
 
