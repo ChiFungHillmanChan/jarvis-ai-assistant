@@ -62,15 +62,18 @@ export async function offered(): Promise<boolean> {
  * then makes JARVIS AI the one AI in use. `use` is how the caller saves a
  * choice: by default choose_ai, which sends one short test request first, so
  * an account that may not use the service is told before anything is saved.
+ * `onSignIn` is told just before the browser sign-in starts: that is when
+ * nobody is signed in by the status read here, whatever the caller last saw.
  * Rejects with what went wrong: NOT_AVAILABLE, NOT_SIGNED_IN, the refusal
  * of the test request, or SIGN_IN_CANCELLED (lib/account.ts) when the
  * sign-in was cancelled, which `signInCancelled` recognises and which is
  * not an error to show.
  */
-export async function signInAndUse(provider?: 'google', use: (choice: AiChoice) => Promise<unknown> = chooseAi): Promise<void> {
+export async function signInAndUse(provider?: 'google', use: (choice: AiChoice) => Promise<unknown> = chooseAi, onSignIn?: () => void): Promise<void> {
   const now = await status();
   if (!now.offered) throw NOT_AVAILABLE;
   if (!now.signed_in) {
+    onSignIn?.();
     const account = await accountSignIn(provider);
     accountChanged(account);
     if (!account.signed_in) throw NOT_SIGNED_IN;
@@ -78,6 +81,11 @@ export async function signInAndUse(provider?: 'google', use: (choice: AiChoice) 
     if (!(await status()).offered) throw NOT_AVAILABLE;
   }
   await use({ provider: 'jarvis_ai' });
+}
+
+/** The button that runs signInAndUse, for what pressing it does: Settings and first-run setup say it alike. */
+export function actionLabel(signedIn: boolean, text: Text): string {
+  return signedIn ? text('Use JARVIS AI', '使用 JARVIS AI') : text('Sign in to use JARVIS AI', '登入以使用 JARVIS AI');
 }
 
 /**

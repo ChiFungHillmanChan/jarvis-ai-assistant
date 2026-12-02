@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { setupOptions, splitSetupOptions } from '../src/lib/ai-catalog.ts';
-import { jarvisAiOffered } from '../src/lib/jarvis-ai-offered.ts';
 import type { AiModelCatalog, SetupChoice } from '../src/lib/ai-models.ts';
 
-// First-run "Choose your AI" (ChooseAi, in QuickSetup and the mail wizard).
-// The pure rules are imported; the JSX cannot be imported under node, so its
-// wiring is checked in the source.
+// First-run "Choose your AI" (ChooseAi, in QuickSetup and the mail wizard):
+// the services a key is brought for. The pure rules are imported; the JSX
+// cannot be imported under node, so its wiring is checked in the source.
+// The JARVIS AI option above them is in jarvis-ai-first-run.test.ts.
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const chooseAi = source('../src/components/ChooseAi.tsx');
@@ -55,19 +55,6 @@ test('the service picked is never hidden behind a closed More options', () => {
 
 test('each service keeps its key field, key page, tick and test button', () => {
   for (const kept of ["text('Get a key', '取得密鑰')", '<TestConsent option={option}', "text('Test and use this AI', '測試並使用這個 AI')", 'type="password"']) assert.ok(chooseAi.includes(kept), kept);
-});
-
-test('the place for a future option at the top stays empty until it is offered', async () => {
-  assert.equal(await jarvisAiOffered(), false);
-  // Not shown until asked, and then only on the answer: the state starts
-  // false and is set in one place, from what jarvisAiOffered() resolved.
-  assert.match(chooseAi, /const \[jarvisAi, setJarvisAi\] = useState\(false\);/);
-  assert.match(chooseAi, /void jarvisAiOffered\(\)\.then\(offered => \{ if \(mounted\.current\) setJarvisAi\(offered\); \}\)\.catch\(\(\) => \{\}\);/);
-  assert.equal((chooseAi.match(/setJarvisAi\(/g) ?? []).length, 1);
-  // One element, rendered only when offered, with a hook and no behaviour of its own.
-  assert.match(chooseAi, /\{jarvisAi && <button type="button" className="choose-ai-jarvis" disabled=\{!!busy\} onClick=\{onChooseJarvisAi\}>JARVIS AI<\/button>\}/);
-  assert.equal((chooseAi.match(/JARVIS AI</g) ?? []).length, 1, 'named nowhere else on the screen');
-  assert.ok(chooseAi.indexOf('{jarvisAi && <button') < chooseAi.indexOf('<fieldset className="choose-ai-options"'), 'above the services');
 });
 
 test('the new copy is in both languages, in written Chinese', () => {

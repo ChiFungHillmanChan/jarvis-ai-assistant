@@ -2,7 +2,7 @@ import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
-import { NOT_AVAILABLE, NOT_OFFERED, cancelSignIn, creditLine, disclosure, offered, refusalLine, signInAndUse, signInCancelled, status, type JarvisAiCredit, type JarvisAiStatus } from '../src/lib/jarvis-ai-service.ts';
+import { NOT_AVAILABLE, NOT_OFFERED, actionLabel, cancelSignIn, creditLine, disclosure, offered, refusalLine, signInAndUse, signInCancelled, status, type JarvisAiCredit, type JarvisAiStatus } from '../src/lib/jarvis-ai-service.ts';
 import { jarvisAiAvailable } from '../src/settings/ai-choice.ts';
 import { gateScreen } from '../src/lib/paywall.ts';
 import { providerLabel } from '../src/lib/usage.ts';
@@ -93,6 +93,28 @@ test('signed in: no sign-in, and the caller\'s own way of saving a choice is use
   await signInAndUse(undefined, async choice => { chosen.push(choice); });
   assert.deepEqual(chosen, [{ provider: 'jarvis_ai' }]);
   assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status']);
+});
+
+test('the caller is told just before a browser sign-in starts, and only then; it can still stop it', async () => {
+  const account: Partial<AccountStatus> = { available: true, signed_in: true, email: 'a@example.com', tier: 'free' };
+  const answers = { account_sign_in: () => account, choose_ai: () => ({ provider: 'jarvis_ai', label: 'JARVIS AI', model: null, base_url: null }) };
+  // Signed out by the status read here, whatever the caller last saw.
+  let calls = backend({ offered: true, signed_in: false, in_use: false, credit: null }, answers);
+  const seen: string[][] = [];
+  await signInAndUse(undefined, undefined, () => { seen.push(calls.map(call => call.command)); });
+  assert.deepEqual(seen, [['jarvis_ai_status']], 'once, after the status and before account_sign_in');
+  assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status', 'account_sign_in', 'jarvis_ai_status', 'choose_ai']);
+  // What it throws ends the attempt before the browser opens.
+  calls = backend({ offered: true, signed_in: false, in_use: false, credit: null }, answers);
+  await assert.rejects(signInAndUse(undefined, undefined, () => { throw 'stopped'; }), error => error === 'stopped');
+  assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status']);
+  // Signed in: no browser, so nothing is told.
+  calls = backend({ offered: true, signed_in: true, in_use: false, credit: trial }, answers);
+  await signInAndUse(undefined, undefined, () => assert.fail('no sign-in starts'));
+  assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status', 'choose_ai']);
+  // Not offered: the same.
+  backend(NOT_OFFERED);
+  await assert.rejects(signInAndUse(undefined, undefined, () => assert.fail('no sign-in starts')), error => error === NOT_AVAILABLE);
 });
 
 test('cancelling a sign-in that waits for the browser: the wait ends, nothing is chosen, and it is not an error', async () => {
@@ -195,8 +217,9 @@ test('an accounts build names no plan and manages none', () => {
 
 test('the Settings card: sign in when signed out, use it when signed in, the disclosure and the credit', () => {
   const card = read('../src/settings/ai/JarvisAiCard.tsx');
-  assert.match(card, /text\('Sign in to use JARVIS AI', '登入以使用 JARVIS AI'\)/);
-  assert.match(card, /text\('Use JARVIS AI', '使用 JARVIS AI'\)/);
+  assert.match(card, /: actionLabel\(status\.signed_in, text\);/);
+  assert.deepEqual([actionLabel(false, en), actionLabel(false, zh)], ['Sign in to use JARVIS AI', '登入以使用 JARVIS AI']);
+  assert.deepEqual([actionLabel(true, en), actionLabel(true, zh)], ['Use JARVIS AI', '使用 JARVIS AI']);
   assert.match(card, /disclosure\(text\)/);
   assert.match(card, /creditLine\(status\.credit, text\)/);
   assert.match(card, /if \(!signInCancelled\(e\)\) setError\(/, 'a cancelled sign-in is no error');
