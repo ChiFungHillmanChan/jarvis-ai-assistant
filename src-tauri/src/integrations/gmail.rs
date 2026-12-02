@@ -962,8 +962,6 @@ fn decode_html_entities(text: &str) -> String {
     output
 }
 
-/// Remove CR/LF (and surrounding whitespace) from a value destined for an
-/// email header, defeating header-injection via newline characters.
 /// Who a reply to a message is addressed to, and what keeps it in the thread.
 /// Read from the message itself so the model never chooses a reply's recipient.
 #[derive(Debug, PartialEq)]
@@ -984,12 +982,79 @@ fn reply_target(thread_id: Option<String>, labels: &[String], headers: &[Header]
             .map(|h| h.value.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    let to = if labels.iter().any(|l| l == "SENT") {
+    let named = if labels.iter().any(|l| l == "SENT") {
         find("To")
     } else {
         find("Reply-To").or_else(|| find("From"))
     }?;
+    let to = reply_recipients(&named)?;
     Some(ReplyTarget { to, thread_id, message_id: find("Message-ID"), references: find("References") })
+}
+
+/// The mailboxes named in an address header, written so each stays one
+/// recipient. Gmail returns header values with encoded words decoded, so a
+/// display name can hold a bare comma ("Lee, Sam <sam@x>"); such a name is
+/// quoted again. Text with no address in it is dropped.
+fn reply_recipients(value: &str) -> Option<String> {
+    let mut pieces = vec![String::new()];
+    let (mut quoted, mut angled, mut escaped) = (false, false, false);
+    for c in value.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '<' if !quoted => angled = true,
+            '>' if !quoted => angled = false,
+            ',' if !quoted && !angled => {
+                pieces.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        pieces.last_mut()?.push(c);
+    }
+
+    let mut mailboxes = Vec::new();
+    // Pieces with no address are the earlier parts of a name split by its comma.
+    let mut name_parts: Vec<String> = Vec::new();
+    for piece in pieces.iter().map(|p| p.trim()) {
+        let (name, address) = match (piece.rfind('<'), piece.rfind('>')) {
+            (Some(open), Some(close)) if open < close => (piece[..open].trim(), piece[open + 1..close].trim()),
+            _ if piece.contains('@') => ("", piece),
+            _ => {
+                name_parts.push(piece.to_string());
+                continue;
+            }
+        };
+        if !address.contains('@') || address.contains(char::is_whitespace) {
+            name_parts.clear();
+            continue;
+        }
+        let name = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).map(|n| n.replace("\\\"", "\"")).unwrap_or_else(|| name.to_string());
+        name_parts.push(name);
+        let name = name_parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+        name_parts.clear();
+        mailboxes.push(if name.is_empty() {
+            address.to_string()
+        } else if name.contains(|c: char| "()<>[]:;@\\,.\"".contains(c)) {
+            format!("\"{}\" <{}>", name.replace('\\', "\\\\").replace('"', "\\\""), address)
+        } else {
+            format!("{} <{}>", name, address)
+        });
+    }
+    (!mailboxes.is_empty()).then(|| mailboxes.join(", "))
+}
+
+/// What the model is told when the message to answer cannot be read. A
+/// message from an added mailbox is not in the main account, where drafts go.
+fn reply_lookup_error(status: reqwest::StatusCode, message_id: &str) -> String {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return format!(
+            "Email {} is not in the main Google account, so a reply to it cannot be drafted. Mail in an added mailbox is read-only. Tell the user; do not draft it as a new email unless they ask.",
+            message_id
+        );
+    }
+    format!("Gmail API error: {}", status)
 }
 
 /// Fetch only the headers a reply needs from the message being answered.
@@ -1008,7 +1073,7 @@ pub async fn get_reply_target(access_token: &str, message_id: &str) -> Result<Re
         return Err("UNAUTHORIZED".to_string());
     }
     if !resp.status().is_success() {
-        return Err(format!("Gmail API error: {}", resp.status()));
+        return Err(reply_lookup_error(resp.status(), message_id));
     }
     let detail: MessageDetail = resp.json().await.map_err(|e| e.to_string())?;
     let headers = detail.payload.and_then(|p| p.headers).unwrap_or_default();
@@ -1016,6 +1081,8 @@ pub async fn get_reply_target(access_token: &str, message_id: &str) -> Result<Re
         .ok_or_else(|| format!("Email {} has no sender to reply to.", message_id))
 }
 
+/// Remove CR/LF (and surrounding whitespace) from a value destined for an
+/// email header, defeating header-injection via newline characters.
 fn strip_header_value(value: &str) -> String {
     value.replace(['\r', '\n'], " ").trim().to_string()
 }
@@ -1241,6 +1308,44 @@ mod tests {
         let headers = [header("From", "me@mine.example"), header("To", "sam@client.example")];
         let target = reply_target(None, &["SENT".to_string()], &headers).unwrap();
         assert_eq!(target.to, "sam@client.example");
+    }
+
+    /// Gmail hands back header values with encoded words already decoded, so
+    /// a name such as "Lee, Sam" can arrive without its quotes. Written back
+    /// as it is, the comma would make two recipients, one of them invalid.
+    #[test]
+    fn a_sender_name_with_a_comma_stays_one_recipient() {
+        for from in ["Lee, Sam <sam@client.example>", "\"Lee, Sam\" <sam@client.example>"] {
+            let target = reply_target(None, &[], &[header("From", from)]).unwrap();
+            assert_eq!(target.to, "\"Lee, Sam\" <sam@client.example>", "{from}");
+        }
+    }
+
+    #[test]
+    fn every_recipient_of_the_users_sent_mail_is_kept() {
+        let headers = [header("To", "Ann <ann@a.example>, bob@b.example, \"Chan, Tai Man\" <tm@c.example>, \u{9673}\u{5927}\u{6587} <chan@d.example>")];
+        let target = reply_target(None, &["SENT".to_string()], &headers).unwrap();
+        assert_eq!(
+            target.to,
+            "Ann <ann@a.example>, bob@b.example, \"Chan, Tai Man\" <tm@c.example>, \u{9673}\u{5927}\u{6587} <chan@d.example>"
+        );
+    }
+
+    #[test]
+    fn a_header_with_no_address_in_it_has_no_reply_target() {
+        assert!(reply_target(None, &[], &[header("From", "undisclosed-recipients:;")]).is_none());
+        assert!(reply_target(None, &[], &[header("From", "Sam Lee")]).is_none());
+    }
+
+    /// Additional mailboxes are read-only and their ids are not in the main
+    /// account, where drafts are written. The model is told so, not handed a
+    /// bare status code it might answer by typing a recipient itself.
+    #[test]
+    fn a_message_outside_the_main_account_says_why_no_reply_can_be_drafted() {
+        let message = reply_lookup_error(reqwest::StatusCode::NOT_FOUND, "m9");
+        assert!(message.contains("main Google account"), "{message}");
+        assert!(message.contains("read-only"), "{message}");
+        assert_eq!(reply_lookup_error(reqwest::StatusCode::FORBIDDEN, "m9"), "Gmail API error: 403 Forbidden");
     }
 
     #[test]
