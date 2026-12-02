@@ -7,7 +7,7 @@ import { TestConsent, openAiRegionNote, optionFor } from '../../components/Choos
 import Button from '../../ui/Button';
 import SecretField from '../../ui/SecretField';
 import Select from '../../ui/Select';
-import { cheapestFor } from '../ai-choice';
+import { defaultModelFor } from '../ai-choice';
 import GuideSteps from './GuideSteps';
 import { PROVIDER_GUIDES, TEST_AND_SAVE, guideFor, type ProviderGuide } from './providerGuides';
 import { saveErrorLine, type TestAndUse } from './save';
@@ -42,7 +42,7 @@ export default function OtherServiceCard({ catalog, current, busy, onTestAndUse 
   const place = named?.regions.find(r => r.id === region) ?? named?.regions[0] ?? null;
   const guide = guideFor(service, catalog.setup, catalog.compatible);
   const steps = place ? guide.steps.map((step, i) => (i === 0 ? { ...step, link: place.key_page } : step)) : guide.steps;
-  const cheapest = named ? null : cheapestFor(catalog.cloud, service);
+  const cheapest = named ? null : defaultModelFor(catalog, service);
   const name = named?.name ?? services.find(s => s.value === service)?.label ?? service;
   const isSaved = saved === service;
   const saveLabel = busy ? text('Testing…', '測試中…') : text(TEST_AND_SAVE.en, TEST_AND_SAVE.zh);

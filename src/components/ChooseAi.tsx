@@ -8,6 +8,7 @@ import { errorLine, type ConsentRequest } from '../lib/ai-error';
 import ConsentCard from './ConsentCard';
 import { aiModels, useAiModels, type AiModelCatalog } from '../lib/ai-models';
 import { localized, serviceFor, serviceLabel, setupOptions, type SetupOption } from '../lib/ai-catalog';
+import { defaultModelFor } from '../settings/ai-choice';
 import LocalMailSetup from './LocalMailSetup';
 import Select from '../ui/Select';
 import '../styles/setup.css';
@@ -129,16 +130,18 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
   const service = named?.regions.find(r => r.id === region) ?? named?.regions[0] ?? null;
   const baseUrl = service ? service.base_url : option === 'other' ? otherUrl.trim() : '';
   const needsModel = chosen?.model === 'required';
-  // OpenAI, Gemini and Claude may pin a model; left blank, JARVIS follows the
-  // latest model it ships with.
+  // OpenAI, Gemini and Claude may pin a model. Left blank, OpenAI and Claude
+  // save their low-cost model, as Settings does (defaultModelFor), and Gemini
+  // follows the latest model JARVIS ships with.
   const optionalModel = chosen?.model === 'optional';
-  const latest = !catalog ? '' : option === 'openai' ? catalog.defaults.openai : option === 'claude' ? catalog.defaults.claude : option === 'gemini' ? catalog.defaults.gemini_flash : '';
+  const latest = option === 'gemini' ? catalog?.defaults.gemini_flash ?? '' : '';
   const name = option === 'ollama' ? 'Ollama' : option === 'openai' ? 'OpenAI' : option === 'gemini' ? 'Gemini' : option === 'claude' ? 'Claude'
     : named ? named.name : /^https?:\/\/[^/\s]+/.test(otherUrl.trim()) ? serviceLabel(catalog, otherUrl.trim()) : text('this service', '該服務');
   // Chinese text puts spaces around Latin names only ("向 Kimi 傳送", "向該服務傳送").
   const zhName = /^[\x00-\x7F]+$/.test(name) ? ` ${name} ` : name;
   const keyPage = service?.key_page ?? chosen?.key_page ?? undefined;
   const provider: AiProvider | null = !option ? null : option === 'kimi' || option === 'qwen' || option === 'other' ? 'compatible' : option;
+  const lowCost = catalog && provider ? defaultModelFor(catalog, provider) : null;
 
   function pick(next: Option) {
     setOption(next); setModels(null); setModel(''); setApiKey(''); setConsent(false); setError(''); setNotice('');
@@ -166,7 +169,7 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
   function testAndUse() {
     if (!provider) return;
     void run(text('Testing', '測試中'), async () => {
-      const chosen = await chooseAi({ provider, apiKey: apiKey.trim() || undefined, baseUrl: provider === 'compatible' ? baseUrl : undefined, model: needsModel || optionalModel ? model || undefined : undefined });
+      const chosen = await chooseAi({ provider, apiKey: apiKey.trim() || undefined, baseUrl: provider === 'compatible' ? baseUrl : undefined, model: needsModel || optionalModel ? model || lowCost?.id : undefined });
       if (!mounted.current) return;
       setCurrent(chosen); setApiKey(''); setConsent(false);
       setNotice(chosenNotice(chosen, text));
@@ -205,8 +208,10 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
       {optionalModel && provider && <>
         <button type="button" disabled={!!busy} onClick={() => void loadModels(provider)}>{text('Choose a model', '選擇模型')}</button>
         {models && models.length > 0 && <Select label={text('Model', '模型')} showLabel disabled={!!busy} value={model} onChange={setModel}
-          options={[{ value: '', label: text(`Latest (recommended)${latest ? `: ${latest}` : ''}, updates with JARVIS`, `最新模型（建議）${latest ? `：${latest}` : ''}，隨 JARVIS 更新`) }, ...models.map(m => ({ value: m, label: m }))]} />}
-        {!models?.length && <p className="setup-hint">{text('Uses the latest recommended model unless you choose one.', '未選擇模型時，會使用最新的建議模型。')}</p>}
+          options={[{ value: '', label: lowCost ? text(`Recommended: ${lowCost.label}, low cost`, `建議：${lowCost.label}（低成本）`) : text(`Latest (recommended)${latest ? `: ${latest}` : ''}, updates with JARVIS`, `最新模型（建議）${latest ? `：${latest}` : ''}，隨 JARVIS 更新`) }, ...models.map(m => ({ value: m, label: m }))]} />}
+        {!models?.length && <p className="setup-hint">{lowCost
+          ? text(`Uses ${lowCost.label}, the low-cost model of ${name}, unless you choose one.`, `未選擇模型時，會使用${zhName}的低成本模型 ${lowCost.label}。`)
+          : text('Uses the latest recommended model unless you choose one.', '未選擇模型時，會使用最新的建議模型。')}</p>}
       </>}
       {needsModel && <>
         {option !== 'ollama' && <button type="button" disabled={!!busy || (option === 'other' && !otherUrl.trim())} onClick={() => void loadModels('compatible')}>{text('Load models', '載入模型')}</button>}

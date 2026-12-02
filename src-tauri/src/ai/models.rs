@@ -174,6 +174,8 @@ pub struct CloudModel {
     /// Only an active model is offered as a choice; the rest stay listed so
     /// their usage is still priced.
     pub status: registry::doc::Status,
+    /// Whether it can call tools (the calendar, mail and task actions).
+    pub tools: bool,
     pub price: Price,
     pub long_context: Option<LongContext>,
     /// The most output tokens (thinking included) one request may ask for.
@@ -382,6 +384,7 @@ fn cloud_models(registry: &registry::Registry) -> Vec<CloudModel> {
                 label: if m.kind == registry::doc::Kind::Family { m.id.clone() } else { m.display_name.en.clone() },
                 family: m.kind == registry::doc::Kind::Family,
                 status: m.status,
+                tools: m.capabilities.tools,
                 price: price(p.input, p.output, p.cache_read, p.cache_write),
                 long_context: p.tiers.first().map(|t| LongContext { above: t.above_input_tokens, price: price(t.input, t.output, t.cache_read, t.cache_write) }),
                 max_output_tokens: m.max_output,
@@ -479,6 +482,21 @@ mod tests {
         let catalog = ai_models();
         assert_eq!(catalog.defaults.gemini_mail_sort, "gemini-3.6-flash");
         assert_eq!(catalog.defaults.gemini_flash, registry::current().default_model("chat", "gemini"));
+    }
+
+    /// The default model of a service is its lowest-priced one that can call
+    /// tools (src/settings/ai-choice.ts cheapestFor), so the catalog says
+    /// which can.
+    #[test]
+    fn the_catalog_says_which_models_call_tools() {
+        let _registry = registry::test_override::with(|r| {
+            r.models.iter_mut().find(|m| m.id == "gpt-5.6-luna").unwrap().capabilities.tools = false;
+        });
+        let catalog = ai_models();
+        let tools = |id: &str| catalog.cloud.iter().find(|m| m.id == id).unwrap().tools;
+        assert!(!tools("gpt-5.6-luna"));
+        assert!(tools("gpt-6-luna"));
+        assert_eq!(serde_json::to_value(&catalog).unwrap()["cloud"][0]["tools"], true);
     }
 
     /// What the frontend lists (presets, setup, compatible services and the

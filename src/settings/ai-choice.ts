@@ -21,11 +21,22 @@ export function mainPathModels(cloud: CloudModel[], provider: string): CloudMode
     .sort(byPrice);
 }
 
-/** The lowest-priced active model of a provider, or null when it lists none. */
+/** The lowest-priced active model of a provider that can call tools, or null when it lists none. */
 export function cheapestFor(cloud: CloudModel[], provider: string): CloudModel | null {
   return cloud
-    .filter(model => model.provider === provider && model.status === 'active' && !model.family)
+    .filter(model => model.provider === provider && model.status === 'active' && !model.family && model.tools)
     .sort(byPrice)[0] ?? null;
+}
+
+/**
+ * The model a choice of `provider` saves when the user picks none: the same
+ * in setup, Your AI and Advanced > Models. OpenAI and Claude save their
+ * lowest-priced model. Null for Gemini, which saves no model so each task
+ * keeps the registry's Gemini default, and for a service that lists no
+ * priced model.
+ */
+export function defaultModelFor(catalog: AiModelCatalog, provider: string): CloudModel | null {
+  return provider === 'openai' || provider === 'claude' ? cheapestFor(catalog.cloud, provider) : null;
 }
 
 /** Choosing a main AI replaces the provider order, so more than one entry asks first. */
