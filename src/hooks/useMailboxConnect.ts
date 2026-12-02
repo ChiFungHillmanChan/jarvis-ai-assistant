@@ -7,10 +7,27 @@ import type { Text } from '../lib/mail-presentation';
 
 /**
  * The Google sign-in for a Mail mailbox, outside the Mail page: add one, or
- * with `target` reconnect that one. Google then opens on its address, and any
- * other account chosen there is refused with nothing changed. Either way the
- * mailbox syncs at once.
+ * with `target` sign that one in again, to reconnect it or to allow its
+ * calendar. Google then opens on its address, and any other account chosen
+ * there is refused with nothing changed. Either way the mailbox syncs at once.
  */
+/** What a finished sign-in did: added a mailbox, reconnected one, or (on one still connected) allowed its calendar. */
+function connectedNotice(account: MailAccount, target: MailAccount | undefined, text: Text): string {
+  if (target?.connected) {
+    return account.calendar
+      ? text(`Calendar allowed for ${account.email}. Its events are syncing now.`, `已允許存取 ${account.email} 的日曆，正在同步其活動。`)
+      : text(`${account.email} still has no calendar access. To see its events, try again and tick the calendar box on Google's page.`, `${account.email} 仍未獲日曆權限。如要顯示其日曆，請重試，並在 Google 頁面剔選日曆方格。`);
+  }
+  if (account.calendar) {
+    return target
+      ? text(`${account.email} reconnected. Its mail and calendar are syncing now.`, `已重新連接 ${account.email}，正在同步郵件及日曆。`)
+      : text(`${account.email} added. Its mail and calendar are syncing now.`, `已加入 ${account.email}，正在同步郵件及日曆。`);
+  }
+  return target
+    ? text(`${account.email} reconnected without calendar access. To see its events, connect it again and allow Calendar.`, `已重新連接 ${account.email}，但未獲日曆權限。如要顯示其日曆，請再次連接並允許存取日曆。`)
+    : text(`${account.email} added without calendar access. To see its events, connect it again and allow Calendar.`, `已加入 ${account.email}，但未獲日曆權限。如要顯示其日曆，請再次連接並允許存取日曆。`);
+}
+
 export function useMailboxConnect(text: Text, onChanged: () => Promise<void>) {
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -21,11 +38,7 @@ export function useMailboxConnect(text: Text, onChanged: () => Promise<void>) {
     setConnecting(true); setError(null); setNotice(null); cancelled.current = false;
     try {
       const account = await mail.mailConnectAccount(target?.id);
-      setNotice(account.calendar
-        ? (target ? text(`${account.email} reconnected. Its mail and calendar are syncing now.`, `已重新連接 ${account.email}，正在同步郵件及日曆。`)
-          : text(`${account.email} added. Its mail and calendar are syncing now.`, `已加入 ${account.email}，正在同步郵件及日曆。`))
-        : target ? text(`${account.email} reconnected without calendar access. To see its events, connect it again and allow Calendar.`, `已重新連接 ${account.email}，但未獲日曆權限。如要顯示其日曆，請再次連接並允許存取日曆。`)
-          : text(`${account.email} added without calendar access. To see its events, connect it again and allow Calendar.`, `已加入 ${account.email}，但未獲日曆權限。如要顯示其日曆，請再次連接並允許存取日曆。`));
+      setNotice(connectedNotice(account, target, text));
       // First sync now instead of at the next five-minute tick. The calendar
       // waits for the mail sync, which holds the Mail lock.
       void (async () => {

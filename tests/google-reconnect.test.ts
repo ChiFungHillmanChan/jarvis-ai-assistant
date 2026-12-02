@@ -5,7 +5,7 @@ import { document } from './dom.ts';
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
-import { GOOGLE_REVOKED, GOOGLE_WRONG_ACCOUNT, isGoogleRevoked, reconnectErrorText } from '../src/lib/google-reconnect.ts';
+import { GOOGLE_ACCOUNT_NOT_CONFIRMED, GOOGLE_REVOKED, GOOGLE_WRONG_ACCOUNT, isGoogleRevoked, reconnectErrorText } from '../src/lib/google-reconnect.ts';
 import type { MailAccount } from '../src/lib/mail.ts';
 
 // The hook is rendered for real, with the Tauri bridge replaced by commands
@@ -134,6 +134,17 @@ test('the main account reconnects without switching account, and another account
   assert.equal(page.hook.busy, null);
 });
 
+test('a main account Google did not name is explained without pointing at Switch account', async () => {
+  const page = await mainAccount();
+  const failure = page.hook.connect(false).then(() => null, (e: Error) => e.message);
+  await until(() => sent('google_connect').length > 0);
+  sent('google_connect')[0].reject(GOOGLE_ACCOUNT_NOT_CONFIRMED);
+  await reread();
+  const message = await failure;
+  assert.match(message ?? '', /could not confirm which Google account was chosen, so nothing was changed/);
+  assert.doesNotMatch(message ?? '', /Switch account/, 'no other account was chosen');
+});
+
 test('cancelling the main account sign-in is a notice, not a failure', async () => {
   const page = await mainAccount();
   const running = page.hook.connect(false);
@@ -151,6 +162,7 @@ test('the sentinels match the Rust constants word for word', () => {
   const rust = read('src-tauri/src/auth/google.rs');
   assert.ok(rust.includes(`pub const WRONG_ACCOUNT: &str = "${GOOGLE_WRONG_ACCOUNT}";`));
   assert.ok(rust.includes(`pub const REVOKED: &str = "${GOOGLE_REVOKED}";`));
+  assert.ok(read('src-tauri/src/commands/google_auth.rs').includes(`pub const ACCOUNT_NOT_CONFIRMED: &str = "${GOOGLE_ACCOUNT_NOT_CONFIRMED}";`));
 });
 
 test('another account chosen in the browser is explained in the interface language', () => {
@@ -159,6 +171,15 @@ test('another account chosen in the browser is explained in the interface langua
   assert.ok(english?.includes('work@example.com') && /nothing was changed/i.test(english));
   assert.ok(chinese?.includes('work@example.com') && chinese.includes('沒有作出任何變更'));
   assert.equal(reconnectErrorText('Google 登入未完成或已取消，請重試。', 'work@example.com', en), null, 'anything else is shown as the backend said it');
+  // A page that does not know the address yet still says a whole sentence.
+  for (const said of [reconnectErrorText(GOOGLE_WRONG_ACCOUNT, '', en), reconnectErrorText(GOOGLE_WRONG_ACCOUNT, '', zh)]) {
+    assert.ok(said && !/ {2}| ,| \.|選擇 。|並非 ，/.test(said), said ?? 'no sentence');
+  }
+  assert.match(reconnectErrorText(GOOGLE_WRONG_ACCOUNT, '', en) ?? '', /nothing was changed.*the account JARVIS was connected to/);
+  assert.match(reconnectErrorText(GOOGLE_WRONG_ACCOUNT, '', zh) ?? '', /沒有作出任何變更.*原本連接的帳戶/);
+  // Google did not say which account the sign-in was for: nothing was taken.
+  assert.match(reconnectErrorText(GOOGLE_ACCOUNT_NOT_CONFIRMED, 'me@example.com', en) ?? '', /nothing was changed/);
+  assert.match(reconnectErrorText(GOOGLE_ACCOUNT_NOT_CONFIRMED, 'me@example.com', zh) ?? '', /沒有作出任何變更/);
   assert.equal(isGoogleRevoked(GOOGLE_REVOKED), true);
   assert.equal(isGoogleRevoked(new Error(GOOGLE_REVOKED)), true);
   assert.equal(isGoogleRevoked('Network error'), false);
@@ -210,10 +231,15 @@ test('the main account is reconnected in one click wherever a page says it died'
   assert.ok(read('src/workspace/AutomationOverview.tsx').includes("reconnect={data.google?.main.state === 'reconnect'}"));
   // Settings > Connections had the button already; another account chosen there is explained too.
   assert.ok(read('src/settings/hooks/useGoogleConnection.ts').includes('reconnectErrorText('));
+  // First-run setup explains it as well, and has no Switch account control to point at.
+  const setup = read('src/pages/QuickSetup.tsx');
+  assert.ok(setup.includes("reconnectErrorText(e, google?.email ?? '', text) ?? String(e)"));
+  assert.ok(!/Switch account|切換帳戶/.test(setup));
 });
 
 test('the files with reconnect text have no emojis and no colloquial Cantonese', () => {
-  const COLLOQUIAL = /[嘅咗唔係冇啲喺嚟]/;
+  // 係 is not in the list: written Chinese uses it too (關係).
+  const COLLOQUIAL = /[嘅咗唔冇啲喺嚟]/;
   const EMOJI = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
   const files = ['src/lib/google-reconnect.ts', 'src/components/ReconnectGoogle.tsx', 'src/hooks/useMailboxConnect.ts', 'src/components/OtherGoogleAccounts.tsx',
     'src/pages/EmailPage.tsx', 'src/pages/CalendarPage.tsx', 'src/workspace/ConnectionsPage.tsx', 'src/workspace/home/HomeSetupCard.tsx', 'src/settings/hooks/useGoogleConnection.ts'];

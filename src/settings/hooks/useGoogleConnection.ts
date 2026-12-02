@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { googleAccounts, googleCancelConnect, googleConnect, googleConnectGmail, googleDisconnect, type GoogleAccounts } from '../../lib/commands.ts';
 import { GOOGLE_ALREADY_CONNECTED, GOOGLE_CALENDAR_NOT_ALLOWED } from '../../lib/types.ts';
 import { gmailConnectErrorKey } from '../../lib/google-gmail.ts';
-import { reconnectErrorText } from '../../lib/google-reconnect.ts';
+import { isWrongGoogleAccount, reconnectErrorText } from '../../lib/google-reconnect.ts';
 import type { Text } from '../../lib/bedrock-models';
 import type { MessageKey } from '../../i18n/catalog';
 
@@ -48,9 +48,9 @@ export function useGoogleConnection(text: Text, t: (key: MessageKey) => string) 
     let result: string;
     try { result = await googleConnect(force); }
     catch (e) {
-      // A reconnect that ended on another account changed nothing; say which account it is for.
-      const wrong = reconnectErrorText(e, google?.main.email ?? '', text);
-      if (wrong && !cancelled.current) throw new Error(`${wrong} ${text('To use a different account, choose Switch account in Settings → Connections.', '如要改用其他帳戶，請在「設定 → 連接」按「切換帳戶」。')}`);
+      // A reconnect that ended on another account, or on one Google did not name, changed nothing: say so, and which account it is for.
+      const refused = reconnectErrorText(e, google?.main.email ?? '', text);
+      if (refused && !cancelled.current) throw new Error(isWrongGoogleAccount(e) ? `${refused} ${text('To use a different account, choose Switch account in Settings → Connections.', '如要改用其他帳戶，請在「設定 → 連接」按「切換帳戶」。')}` : refused);
       throw e;
     }
     if (result === GOOGLE_ALREADY_CONNECTED) return text('That account is already linked. Use Switch account to change it.', '此帳戶已連接。請使用「切換帳戶」更換。');

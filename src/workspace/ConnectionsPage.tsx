@@ -32,21 +32,28 @@ export default function ConnectionsPage() {
   const [googleError, setGoogleError] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const pending = useRef(false);
+  const again = useRef(false);
   const mounted = useRef(false);
 
   const refresh = useCallback(async () => {
-    if (pending.current) return;
+    // A call that arrives while one is in flight (a reconnect that finishes
+    // during a focus refresh) reads once more after it: the answer in flight
+    // may be from before the change, and would leave the row stale.
+    if (pending.current) { again.current = true; return; }
     pending.current = true;
     setRefreshing(true);
-    const [mail, google] = await Promise.allSettled([mailWorkspace(), googleAccounts()]);
-    if (mounted.current) {
-      // A failed status check is unknown, never an assumed disconnected account.
-      setAccounts(mail.status === "fulfilled" ? mail.value.accounts : null);
-      setMailError(mail.status === "rejected");
-      setAssistantGoogle(google.status === "fulfilled" ? google.value.main.state : null);
-      setGoogleError(google.status === "rejected");
-      setRefreshing(false);
-    }
+    do {
+      again.current = false;
+      const [mail, google] = await Promise.allSettled([mailWorkspace(), googleAccounts()]);
+      if (mounted.current) {
+        // A failed status check is unknown, never an assumed disconnected account.
+        setAccounts(mail.status === "fulfilled" ? mail.value.accounts : null);
+        setMailError(mail.status === "rejected");
+        setAssistantGoogle(google.status === "fulfilled" ? google.value.main.state : null);
+        setGoogleError(google.status === "rejected");
+      }
+    } while (again.current);
+    if (mounted.current) setRefreshing(false);
     pending.current = false;
   }, []);
 
@@ -105,7 +112,7 @@ export default function ConnectionsPage() {
                 <span className={`connections-status${account.connected ? " is-connected" : ""}`}>
                   {account.connected ? text("Connected", "已連接") : text("Disconnected · Local copies kept", "已斷開 · 本機副本保留")}
                 </span>
-                {!account.connected && <button disabled={mailbox.connecting} onClick={() => { void mailbox.connect(account); }}>{text("Reconnect", "重新連接")}</button>}
+                {!account.connected && <button disabled={mailbox.connecting} aria-label={text(`Reconnect ${account.email}`, `重新連接 ${account.email}`)} onClick={() => { void mailbox.connect(account); }}>{text("Reconnect", "重新連接")}</button>}
               </li>
             ))}
           </ul>
