@@ -5,6 +5,10 @@ import { effectiveConfig } from './config';
 import type { AiConfig, CatalogEntry, Workload } from './config';
 import { MAX_IN_FLIGHT } from './converse';
 import type { BedrockInput, Deps, UsageRecord } from './converse';
+import { creditStore } from './credit-db';
+import { loadState, releaseCredit, reserveCredit, settleCredit } from './credit-store';
+import type { TransactItem } from './credit-store';
+import type { Split } from './credits';
 import { autoTrialPut, autoTrialSlotUpdate } from './entitlement';
 import type { Grant, GrantItem } from './entitlement';
 import { writeDailyAlarmMetric, writeGlobalCeilingMetric, writeLog } from './log';
@@ -125,6 +129,35 @@ export function usageItem(record: UsageRecord): Record<string, unknown> {
   };
 }
 
+/**
+ * The usage row and the period counters of a request that held top-up credit, written in the transaction that
+ * debits the lots. `billedMicros` on the period stays what the allowance paid, so the allowance check is unchanged;
+ * the per-feature counters are totals. `estimated` marks a row the sweep wrote for a request that never settled.
+ */
+export function fundedWrites(tables: { usage: string; period: string }, record: UsageRecord, split: Split, hkdPerUsdE4: number, estimated: boolean): TransactItem[] {
+  return [
+    {
+      Put: {
+        TableName: tables.usage,
+        Item: { ...usageItem(record), allowanceMicros: split.allowanceMicros, topupMicros: split.topupMicros, unfundedMicros: split.unfundedMicros, estimated },
+        ConditionExpression: 'attribute_not_exists(sk)',
+      },
+    },
+    {
+      Update: {
+        TableName: tables.period,
+        Key: { userId: record.userId, periodKey: record.periodKey },
+        UpdateExpression: 'ADD billedMicros :a, topupMicros :t, unfundedMicros :u, costMicros :c, requests :one, #wb :b, #wr :one SET updatedAt = :ts, hkdRateE4 = if_not_exists(hkdRateE4, :rate)',
+        ExpressionAttributeNames: { '#wb': `billed_${record.workload}`, '#wr': `requests_${record.workload}` },
+        ExpressionAttributeValues: {
+          ':a': split.allowanceMicros, ':t': split.topupMicros, ':u': split.unfundedMicros, ':b': record.billedMicros,
+          ':c': record.costMicros, ':one': 1, ':ts': record.ts, ':rate': hkdPerUsdE4,
+        },
+      },
+    },
+  ];
+}
+
 const hkDay = (now: Date): string => new Date(now.getTime() + HK_OFFSET_MS).toISOString().slice(0, 10);
 const globalDayKey = (now: Date) => ({ pk: `day#global#${hkDay(now)}` });
 
@@ -166,6 +199,8 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
   const configTable = env.AI_CONFIG_TABLE!;
   const userMetaTable = env.USER_META_TABLE!;
   const alarmEnv = env.ENV ?? 'unknown';
+  const credits = creditStore(ddb, env.AI_CREDITS_TABLE!, alarmEnv);
+  const usageTables = { usage: usageTable, period: periodTable };
 
   const bedrock = new Map<string, BedrockRuntimeClient>();
   let configWarned = false;
@@ -263,6 +298,8 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
       return out.stream as AsyncIterable<Record<string, any>>;
     },
     async meter(record) {
+      // The period keeps the HK$ rate in effect when it was first used: the allowance is shown at that rate.
+      const { hkdPerUsdE4 } = await config();
       // The Put is conditional so converse's one retry with the same record cannot count the period twice.
       await send(new TransactWriteCommand({
         TransactItems: [
@@ -271,13 +308,20 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
             Update: {
               TableName: periodTable,
               Key: { userId: record.userId, periodKey: record.periodKey },
-              UpdateExpression: 'ADD billedMicros :b, costMicros :c, requests :one, #wb :b, #wr :one SET updatedAt = :ts',
+              UpdateExpression: 'ADD billedMicros :b, costMicros :c, requests :one, #wb :b, #wr :one SET updatedAt = :ts, hkdRateE4 = if_not_exists(hkdRateE4, :rate)',
               ExpressionAttributeNames: { '#wb': `billed_${record.workload}`, '#wr': `requests_${record.workload}` },
-              ExpressionAttributeValues: { ':b': record.billedMicros, ':c': record.costMicros, ':one': 1, ':ts': record.ts },
+              ExpressionAttributeValues: { ':b': record.billedMicros, ':c': record.costMicros, ':one': 1, ':ts': record.ts, ':rate': hkdPerUsdE4 },
             },
           },
         ],
       }));
+    },
+    credits: {
+      load: userId => loadState(credits, userId),
+      reserve: (userId, request, now) => reserveCredit(credits, userId, request, now),
+      settle: (record, hkdPerUsdE4, now) => settleCredit(credits, record.userId, record.requestId, record.billedMicros, now,
+        split => fundedWrites(usageTables, record, split, hkdPerUsdE4, false)),
+      release: (userId, requestId, now) => releaseCredit(credits, userId, requestId, now),
     },
     log: writeLog,
     dailyAlarm: userHash => writeDailyAlarmMetric(userHash, alarmEnv),

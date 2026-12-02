@@ -19,3 +19,16 @@ export function billedMicros(cost: number, multiplierBps: number): number {
 export function estimateUsage(requestBytes: number, streamedBytes: number): Usage {
   return { inputTokens: Math.ceil(requestBytes / 3), outputTokens: Math.ceil(streamedBytes / 3) };
 }
+
+/** Role, template and tool-format tokens a provider may count on top of the request body. */
+export const INPUT_OVERHEAD_TOKENS = 2048;
+
+/**
+ * The most a request can be billed, known before the model is called. Input: one token per byte of the body
+ * (a token is never shorter than a byte) plus a fixed overhead. Output: the request's maxTokens. Price: the
+ * dearest of the models that may serve it. Top-up credit of this amount is held before the call.
+ */
+export function maxBilledMicros(requestBytes: number, maxTokens: number, prices: ModelPrice[], multiplierBps: number): number {
+  const usage = { inputTokens: requestBytes + INPUT_OVERHEAD_TOKENS, outputTokens: maxTokens };
+  return Math.max(...prices.map(price => billedMicros(costMicros(usage, price), multiplierBps)));
+}

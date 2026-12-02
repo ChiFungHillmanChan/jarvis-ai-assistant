@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
 const { DEFAULT_CONFIG, CATALOG } = loadTs('lambda/ai-proxy/config.ts');
 const { converse, ERROR_STATUS, RATE_PER_MINUTE, MAX_IN_FLIGHT, DAILY_ALERT_MICROS, KEEP_ALIVE_MS } = loadTs('lambda/ai-proxy/converse.ts');
+const { EMPTY_STATE } = loadTs('lambda/ai-proxy/credits.ts');
 const { userHash, writeLog, writeTrialLog, writeDailyAlarmMetric, writeGlobalCeilingMetric } = loadTs('lambda/ai-proxy/log.ts');
 
 const now = new Date('2026-11-15T04:00:00Z');
@@ -47,6 +49,13 @@ function fakeDeps(over: Record<string, any> = {}, limitsOver: Record<string, any
       return from([text('答案'), stop('end_turn'), usage(1000, 500)]);
     },
     meter: async (record: any) => { calls.meter.push(record); },
+    // No top-up credit, no debt, no dispute: the proxy then behaves as it did before top-ups existed.
+    credits: {
+      load: async () => EMPTY_STATE,
+      reserve: async () => { throw new Error('nothing to reserve'); },
+      settle: async () => { throw new Error('nothing to settle'); },
+      release: async () => { throw new Error('nothing to release'); },
+    },
     log: (entry: any) => { calls.logs.push(entry); },
     dailyAlarm: (hash: string) => { calls.alarms.push(hash); },
     globalCeilingAlarm: (...args: any[]) => { calls.ceilingAlarms.push(args); },
@@ -76,7 +85,7 @@ const TRIAL = { userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros
 const NEW_USER = { loadUser: async () => ({ meta: undefined, grants: [] }), periodUsed: async () => 0 };
 
 test('constants match the spec', () => {
-  assert.deepEqual(ERROR_STATUS, { unauthenticated: 401, bad_request: 400, not_entitled: 402, cap_reached: 402, trial_credit_used: 402, suspended: 403, duplicate_request: 409, rate_limited: 429, paused: 503, model_unavailable: 502, upstream_error: 502 });
+  assert.deepEqual(ERROR_STATUS, { unauthenticated: 401, bad_request: 400, not_entitled: 402, cap_reached: 402, trial_credit_used: 402, suspended: 403, duplicate_request: 409, rate_limited: 429, paused: 503, model_unavailable: 502, upstream_error: 502, settle_balance: 402, insufficient_credit: 402 });
   assert.deepEqual(RATE_PER_MINUTE, { chat: 30, mail_analysis: 30, mail_sort: 150, voice: 30 });
   assert.equal(MAX_IN_FLIGHT, 8);
   assert.equal(DAILY_ALERT_MICROS, 20_000_000);
@@ -882,4 +891,251 @@ test('nothing follows done or error, even when the work after the last event is 
     intervals(t, 3);
     assert.deepEqual(out.timeline, ['start', 'delta', last, 'end']);
   }
+});
+
+// ---- top-up credit ----
+
+const { fundedWrites } = loadTs('lambda/ai-proxy/store.ts');
+const creditStore = loadTs('lambda/ai-proxy/credit-store.ts');
+const { maxBilledMicros } = loadTs('lambda/ai-proxy/pricing.ts');
+const require = createRequire(import.meta.url);
+const { createFakeDynamo } = require('../../test-support/fake-dynamo.cjs');
+
+/** The credit deps as createDeps wires them, on in-memory tables. `lots` are [id, remaining micros, purchase date]. */
+function creditFixture(lots: [string, number, string][] = [], account: Record<string, unknown> = {}) {
+  const db = createFakeDynamo({ credits: { key: ['pk', 'sk'], indexes: { 'due-index': ['due', 'dueAt'] } }, usage: { key: ['userId', 'sk'] }, period: { key: ['userId', 'periodKey'] } });
+  const store = { db, table: 'credits', sleep: async () => {} };
+  if (lots.length > 0 || Object.keys(account).length > 0) db.seed('credits', { pk: 'user#u1', sk: 'a#acct', userId: 'u1', version: 1, debtMicros: 0, disputes: [], ...account });
+  for (const [lotId, remainingMicros, purchasedAt] of lots) {
+    const expiresAt = `${Number(purchasedAt.slice(0, 4)) + 1}${purchasedAt.slice(4)}`;
+    db.seed('credits', {
+      pk: 'user#u1', sk: `a#lot#${lotId}`, userId: 'u1', lotId, paymentIntentId: `pi_${lotId}`, hkdPaidCents: 5_000, rateE4: 78_000, usdMicros: 6_410_256, remainingMicros,
+      refundedCents: 0, refundedMicros: 0, expiredMicros: 0, expiredReturnedMicros: 0, debtPaidMicros: 0, purchasedAt, expiresAt, due: 'lot', dueAt: expiresAt,
+    });
+  }
+  const credits = {
+    load: (userId: string) => creditStore.loadState(store, userId),
+    reserve: (userId: string, request: any, at: Date) => creditStore.reserveCredit(store, userId, request, at),
+    settle: (record: any, rate: number, at: Date) => creditStore.settleCredit(store, record.userId, record.requestId, record.billedMicros, at,
+      (split: any) => fundedWrites({ usage: 'usage', period: 'period' }, record, split, rate, false)),
+    release: (userId: string, requestId: string, at: Date) => creditStore.releaseCredit(store, userId, requestId, at),
+  };
+  const lot = (lotId: string) => db.item('credits', { pk: 'user#u1', sk: `a#lot#${lotId}` });
+  const holds = () => db.all('credits').filter((row: any) => row.sk.startsWith('a#res#'));
+  return { db, store, credits, lot, holds };
+}
+
+/** Signed in, no grant, no automatic trial: only top-up credit can pay. */
+const TOPUP_ONLY = { loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => NO_TRIALS, periodUsed: async () => 0 };
+const MAX_COST = maxBilledMicros(Buffer.byteLength(body()), 2048, [DEFAULT_CONFIG.prices['qwen.qwen3-32b-v1:0'], DEFAULT_CONFIG.prices['deepseek.v3.2']], 20_000);
+
+test('a user with only top-up credit is served: the most the request can cost is held first, then the real cost is taken', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  let heldWhileOpen: any[] = [];
+  const { deps, calls } = fakeDeps({
+    ...TOPUP_ONLY, credits: fixture.credits,
+    openStream: async () => { heldWhileOpen = fixture.holds(); return from([text('答案'), stop('end_turn'), usage(1000, 500)]); },
+  });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  // Before Bedrock is called the hold exists, for the full maximum.
+  assert.equal(heldWhileOpen.length, 1);
+  assert.deepEqual([heldWhileOpen[0].requestId, heldWhileOpen[0].totalMicros, heldWhileOpen[0].holds, heldWhileOpen[0].allowanceMicros], [ID, MAX_COST, [{ lotId: 'cs_a', micros: MAX_COST }], 0]);
+  // After: the real cost is gone from the lot and the hold with it.
+  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256 - BILLED);
+  assert.deepEqual(fixture.holds(), []);
+  assert.deepEqual(calls.meter, [], 'the usage is written with the debit, not by the allowance meter');
+  const row = fixture.db.all('usage')[0];
+  assert.deepEqual([row.sk, row.billedMicros, row.allowanceMicros, row.topupMicros, row.unfundedMicros, row.estimated, row.periodKey], [`${now.toISOString()}#${ID}`, BILLED, 0, BILLED, 0, false, 'm2026-11']);
+  // The period counts the request under top-up; the allowance figure does not move.
+  assert.deepEqual(fixture.db.item('period', { userId: 'u1', periodKey: 'm2026-11' }), {
+    userId: 'u1', periodKey: 'm2026-11', billedMicros: 0, topupMicros: BILLED, unfundedMicros: 0, costMicros: 545, requests: 1, billed_chat: BILLED, requests_chat: 1,
+    updatedAt: now.toISOString(), hkdRateE4: 78_000,
+  });
+  assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'm2026-11', usedMicros: 0, capMicros: 0 } });
+  assert.deepEqual([calls.daily, calls.global], [[BILLED], [BILLED]], 'the daily ceilings count top-up spend too');
+  assert.equal(calls.logs[0].meterFailed, false);
+});
+
+test('a spend spanning the allowance and two lots is paid allowance first, then the lots by earliest expiry', async () => {
+  // 300 micros of allowance left; the lot that expires first has 500; the request is billed 1,090.
+  const fixture = creditFixture([['cs_later', 6_000_000, '2026-11-10T00:00:00.000Z'], ['cs_first', 500, '2026-10-01T00:00:00.000Z']]);
+  const { deps, calls } = fakeDeps({ credits: fixture.credits, periodUsed: async () => 20_000_000 - 300 });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  assert.deepEqual([fixture.lot('cs_first').remainingMicros, fixture.lot('cs_later').remainingMicros], [0, 6_000_000 - 290]);
+  const row = fixture.db.all('usage')[0];
+  assert.deepEqual([row.billedMicros, row.allowanceMicros, row.topupMicros, row.unfundedMicros], [BILLED, 300, 790, 0]);
+  const period = fixture.db.item('period', { userId: 'u1', periodKey: 'm2026-11' });
+  assert.deepEqual([period.billedMicros, period.topupMicros, period.billed_chat], [300, 790, BILLED]);
+  assert.deepEqual(out.events.at(-1).period, { key: 'm2026-11', usedMicros: 20_000_000, capMicros: 20_000_000 });
+  assert.deepEqual(calls.meter, []);
+  assert.deepEqual(fixture.holds(), []);
+  assert.equal(fixture.lot('cs_first').due, undefined, 'an emptied lot leaves the expiry index');
+});
+
+test('while the allowance covers the whole maximum, lots are neither held nor touched', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  const writes = () => fixture.db.log.filter((entry: any) => entry.kind !== 'Query').length;
+  const { deps, calls } = fakeDeps({ credits: fixture.credits });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  assert.equal(writes(), 0);
+  assert.equal(calls.meter.length, 1);
+  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256);
+});
+
+test('top-up refusals never call Bedrock: not enough credit, a debt, an open dispute, an expired lot', async () => {
+  const cases: [string, any, Record<string, any>, number, Record<string, unknown>][] = [
+    ['credit below the maximum', creditFixture([['cs_a', 100, '2026-11-01T00:00:00.000Z']]), TOPUP_ONLY, 402, { error: 'insufficient_credit', balanceMicros: 100, requiredMicros: MAX_COST }],
+    ['a debt, even with a grant', creditFixture([], { debtMicros: 3_000_000 }), {}, 402, { error: 'settle_balance', debtMicros: 3_000_000 }],
+    ['a debt and credit', creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']], { debtMicros: 1 }), TOPUP_ONLY, 402, { error: 'settle_balance', debtMicros: 1 }],
+    ['an open dispute, even with a grant', creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']], { disputes: ['dp_1'] }), {}, 403, { error: 'suspended' }],
+    // Bought on 14 November 2025, so it expired the day before this request: computed when the request is made.
+    ['an expired lot', creditFixture([['cs_old', 6_410_256, '2025-11-14T00:00:00.000Z']]), TOPUP_ONLY, 402, { error: 'not_entitled' }],
+    ['a used-up trial and no credit', creditFixture(), { loadUser: async () => ({ meta: undefined, grants: [TRIAL] }), loadConfig: async () => NO_TRIALS, periodUsed: async () => 1_000_000 }, 402, { error: 'trial_credit_used' }],
+    ['paused, credit only', creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]), { ...TOPUP_ONLY, loadConfig: async () => ({ ...NO_TRIALS, globalPause: true }) }, 503, { error: 'paused' }],
+  ];
+  for (const [label, fixture, over, status, expected] of cases) {
+    const { deps, calls } = fakeDeps({ ...over, credits: fixture.credits });
+    const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.status, status, label);
+    assert.deepEqual(out.body, expected, label);
+    assert.equal(calls.opened.length, 0, label);
+    assert.deepEqual(fixture.holds(), [], label);
+    assert.deepEqual(calls.logs.map((entry: any) => [entry.status, entry.code]), [['denied', expected.error]], label);
+  }
+});
+
+test('a used-up trial with top-up credit keeps working, and the trial figure does not move', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  const { deps } = fakeDeps({ loadUser: async () => ({ meta: undefined, grants: [TRIAL] }), loadConfig: async () => NO_TRIALS, periodUsed: async () => 1_000_000, credits: fixture.credits });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256 - BILLED);
+  assert.deepEqual(out.events.at(-1).period, { key: 'gauto-trial', usedMicros: 1_000_000, capMicros: 1_000_000 });
+});
+
+test('credit taken by something else between admission and the hold refuses the request before Bedrock is called', async () => {
+  const fixture = creditFixture([['cs_a', 20_000, '2026-11-01T00:00:00.000Z']]);
+  const other = { requestId: 'other', periodKey: 'm2026-11', allowanceMicros: 0, lotMicros: 15_000, exact: true, workload: 'chat', modelId: 'm', requestBytes: 1, maxTokens: 1, appVersion: null };
+  const { deps, calls } = fakeDeps({ ...TOPUP_ONLY, credits: fixture.credits }, { claim: async () => { await fixture.credits.reserve('u1', other, now); return true; } });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 402);
+  assert.deepEqual(out.body, { error: 'insufficient_credit', balanceMicros: 5_000, requiredMicros: MAX_COST });
+  assert.equal(calls.opened.length, 0);
+  assert.deepEqual(fixture.holds().map((row: any) => row.requestId), ['other']);
+  assert.equal(calls.released, 1, 'the in-flight slot is given back');
+});
+
+test('a request that is not billed gives its hold back in full: the model cannot be opened, or it produces nothing', async () => {
+  const runs: [string, Record<string, any>, number][] = [
+    ['both models fail to open', { openStream: async () => { throw named('ThrottlingException'); } }, 429],
+    ['nothing streamed and no usage', { openStream: async () => from([stop('end_turn')]) }, 200],
+  ];
+  for (const [label, over, status] of runs) {
+    const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+    const { deps } = fakeDeps({ ...TOPUP_ONLY, credits: fixture.credits, ...over });
+    const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.status, status, label);
+    assert.deepEqual(fixture.holds(), [], label);
+    assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256, label);
+    assert.deepEqual(fixture.db.all('usage'), [], label);
+  }
+});
+
+test('a reply cut off mid-stream is billed for what was streamed, from the hold', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  const { deps } = fakeDeps({ ...TOPUP_ONLY, credits: fixture.credits, openStream: async () => thenFail([text('partial')]) });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.events.at(-1).type, 'error');
+  const row = fixture.db.all('usage')[0];
+  assert.equal(row.status, 'error');
+  assert.ok(row.topupMicros > 0);
+  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256 - row.topupMicros);
+  assert.deepEqual(fixture.holds(), []);
+});
+
+test('a settlement that cannot be written leaves the hold for the sweep and reports the failure', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  let attempts = 0;
+  const { deps, calls } = fakeDeps({ ...TOPUP_ONLY, credits: { ...fixture.credits, settle: async () => { attempts++; throw new Error('SECRET-SETTLE'); } } });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(attempts, 2, 'tried twice, as the allowance meter is');
+  assert.equal(out.events.at(-1).type, 'done', 'the reply was already served');
+  assert.equal(calls.logs[0].meterFailed, true);
+  assert.ok(!JSON.stringify(calls.logs).includes('SECRET'));
+  // Not released: releasing would make the request free. The sweep charges an estimate and flags it.
+  assert.deepEqual(fixture.holds().map((row: any) => row.totalMicros), [MAX_COST]);
+  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256);
+});
+
+test('a settlement whose first attempt was written but not acknowledged is not written twice', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  let attempts = 0;
+  const settle = async (...args: any[]) => {
+    const split = await (fixture.credits.settle as any)(...args);
+    if (attempts++ === 0) throw new Error('response lost');
+    return split;
+  };
+  const { deps, calls } = fakeDeps({ ...TOPUP_ONLY, credits: { ...fixture.credits, settle } });
+  const { sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(attempts, 2);
+  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256 - BILLED);
+  assert.equal(fixture.db.all('usage').length, 1);
+  assert.equal(fixture.db.item('period', { userId: 'u1', periodKey: 'm2026-11' }).requests, 1);
+  assert.equal(calls.logs[0].meterFailed, false);
+});
+
+test('a failure after the model was opened keeps the hold: AWS may have billed, so the sweep resolves it', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  let opened = false;
+  const { deps, calls } = fakeDeps({
+    ...TOPUP_ONLY, credits: fixture.credits,
+    openStream: async () => { opened = true; return from([text('答案'), stop('end_turn'), usage(1000, 500)]); },
+    // The clock fails once the reply has been relayed, before anything is written.
+    now: () => { if (opened) throw new Error('SECRET-CLOCK'); return now; },
+  });
+  const { sink } = fakeSink();
+  await converse(deps, caller, body(), sink).catch(() => {});
+  assert.deepEqual(fixture.holds().map((row: any) => row.totalMicros), [MAX_COST]);
+  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256);
+  assert.ok(!JSON.stringify(calls.logs).includes('SECRET'));
+});
+
+test('the credit table and the usage row never hold content from the request or the reply', async (t) => {
+  const spies = (['log', 'warn', 'error', 'info', 'debug'] as const).map(m => t.mock.method(console, m, () => {}));
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  const content = body({ system: 'SECRET-SYSTEM', messages: [{ role: 'user', content: [{ text: 'SECRET-PROMPT' }] }] });
+  let stored = '';
+  const { deps, calls } = fakeDeps({
+    ...TOPUP_ONLY, credits: fixture.credits,
+    openStream: async () => { stored += JSON.stringify(fixture.db.all('credits')); return from([text('SECRET-REPLY'), stop('end_turn'), usage(10, 5)]); },
+  });
+  const { sink } = fakeSink();
+  await converse(deps, caller, content, sink);
+  stored += JSON.stringify([fixture.db.all('credits'), fixture.db.all('usage'), fixture.db.all('period'), fixture.db.log]);
+  assert.ok(!stored.includes('SECRET'));
+  assert.ok(!JSON.stringify(calls.logs).includes('SECRET'));
+  assert.deepEqual(spies.flatMap(s => s.mock.calls), []);
+});
+
+test('a credit flag is logged as a metric with its kind and id only', (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  const { writeCreditFlagMetric } = loadTs('lambda/ai-proxy/log.ts');
+  writeCreditFlagMetric({ kind: 'debt_recorded', ref: 're_1', at: '2026-11-15T04:00:00.000Z', details: { debtMicros: 5, lotId: 'cs_a' } }, 'prod');
+  const line = JSON.parse(log.mock.calls[0].arguments[0]);
+  assert.deepEqual(line._aws.CloudWatchMetrics, [{ Namespace: 'Jarvis/Credits', Dimensions: [['Env']], Metrics: [{ Name: 'CreditFlag', Unit: 'Count' }] }]);
+  assert.deepEqual(Object.keys(line).sort(), ['CreditFlag', 'Env', '_aws', 'kind', 'ref']);
+  assert.deepEqual([line.Env, line.CreditFlag, line.kind, line.ref], ['prod', 1, 'debt_recorded', 're_1']);
 });

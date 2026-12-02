@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
-const { costMicros, billedMicros, estimateUsage } = loadTs('lambda/ai-proxy/pricing.ts');
+const { costMicros, billedMicros, estimateUsage, maxBilledMicros, INPUT_OVERHEAD_TOKENS } = loadTs('lambda/ai-proxy/pricing.ts');
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
 
 const qwen = { inputMicrosPerMTok: 180000, outputMicrosPerMTok: 730000 };
@@ -40,4 +40,17 @@ test('cap overshoot is bounded: 8 in flight at the largest request stays under U
   const largest = (price: typeof qwen) => billedMicros(costMicros({ inputTokens: 131072, outputTokens: 8192 }, price), DEFAULT_CONFIG.multiplierBps);
   assert.equal(8 * largest(deepseek), 1_842_880);
   assert.equal(8 * largest(qwen), 473_184);
+});
+
+test('the most a request can be billed: every body byte and the overhead as input, maxTokens as output, at the dearest model', () => {
+  assert.equal(INPUT_OVERHEAD_TOKENS, 2048);
+  // 900 bytes and 2048 output tokens: 6,729 micros of cost on DeepSeek, doubled.
+  assert.equal(maxBilledMicros(900, 2048, [qwen, deepseek], 20000), 13_458);
+  assert.equal(maxBilledMicros(900, 2048, [deepseek, qwen], 20000), 13_458);
+  assert.equal(maxBilledMicros(900, 2048, [qwen], 20000), 4_052);
+  // The largest request the proxy accepts can never be billed more than US$0.82.
+  assert.equal(maxBilledMicros(524_288, 8192, [qwen, deepseek], 20000), 815_350);
+  // It is never below what the same request is billed when the provider reports real usage within those bounds.
+  const real = billedMicros(costMicros({ inputTokens: 900, outputTokens: 2048 }, deepseek), 20000);
+  assert.ok(maxBilledMicros(900, 2048, [qwen, deepseek], 20000) >= real);
 });

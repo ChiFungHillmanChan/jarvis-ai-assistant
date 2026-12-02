@@ -56,3 +56,21 @@ export function writeGlobalCeilingMetric(env: string): void {
     GlobalDailyCeilingReached: 1,
   }));
 }
+
+/**
+ * EMF line for a credit flag: something about top-up credit the founder must look at (a dispute, a debt, a
+ * payment that matched no pack, a stale hold). It carries the kind and the id it is about (a Stripe id or a
+ * request id) and nothing else: no user id, no amount, no content. The full flag is in the credit table.
+ */
+export function writeCreditFlagMetric(flag: { kind: string; ref: string }, env: string): void {
+  console.log(JSON.stringify({
+    _aws: {
+      Timestamp: Date.now(),
+      CloudWatchMetrics: [{ Namespace: 'Jarvis/Credits', Dimensions: [['Env']], Metrics: [{ Name: 'CreditFlag', Unit: 'Count' }] }],
+    },
+    Env: env,
+    CreditFlag: 1,
+    kind: flag.kind,
+    ref: flag.ref,
+  }));
+}
