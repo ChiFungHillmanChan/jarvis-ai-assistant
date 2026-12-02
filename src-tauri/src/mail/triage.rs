@@ -762,7 +762,7 @@ async fn triage_one(
             }
         }
         (None, None) => {
-            outcome.error = Some(crate::ai::NO_AI_CHOSEN.into());
+            outcome.error = Some(crate::ai::no_ai_chosen(crate::ai::bedrock::UiLanguage::read(db)));
             return outcome;
         }
     };
@@ -893,15 +893,19 @@ async fn run_on(db: &Database, keys: TriageKeys, language: &str, endpoints: Endp
         .build()
         .map_err(|_| "未能建立網絡連線。".to_string())?;
     let (client, keys, owners) = (&client, &keys, &owners);
-    let outcomes = stream::iter(sender_chains(messages).into_iter().map(|chain| async move {
-        let mut outcomes = Vec::with_capacity(chain.len());
-        for message in chain {
-            outcomes.push(triage_one(db, client, endpoints, keys, owners, language, message).await);
-        }
-        outcomes
-    }))
-    .buffer_unordered(CONCURRENCY)
-    .collect::<Vec<_>>()
+    // One run for JARVIS AI, which ends it on a refusal of the account
+    // (ai::jarvis_proxy::sort_run); nothing changes for any other AI.
+    let outcomes = crate::ai::jarvis_proxy::sort_run(
+        stream::iter(sender_chains(messages).into_iter().map(|chain| async move {
+            let mut outcomes = Vec::with_capacity(chain.len());
+            for message in chain {
+                outcomes.push(triage_one(db, client, endpoints, keys, owners, language, message).await);
+            }
+            outcomes
+        }))
+        .buffer_unordered(CONCURRENCY)
+        .collect::<Vec<_>>(),
+    )
     .await
     .into_iter()
     .flatten();
@@ -1602,6 +1606,32 @@ mod tests {
         let outcome = triage_one(&db, &client, Endpoints::Loopback(port), &with_jev, &owners, "en", ann(10)).await;
         assert_eq!(paths.lock().unwrap().as_slice(), ["/v1/systemone"], "Jev classified; the summary was not asked of the chosen AI");
         assert!(outcome.error.as_deref().is_some_and(|e| e.starts_with("Gmail and Calendar content is not sent to ")), "{:?}", outcome.error);
+    }
+
+    /// JARVIS AI out of credit during a sorting run: the run stops asking.
+    /// Twelve emails from twelve senders would be twelve requests; only the
+    /// few already on their way are sent, every email stays unsorted for
+    /// the next run, and the run says why once.
+    #[tokio::test]
+    async fn a_run_stops_asking_jarvis_ai_once_the_account_is_refused() {
+        use crate::ai::wire_tests::{serve, Reply};
+        let db = crate::db::test_database();
+        crate::mail::store::upsert_account(&db, "a", "me@example.com", true).unwrap();
+        for id in 1..=12 {
+            db.conn.lock().unwrap().execute("INSERT INTO mail_messages(id,account_id,provider_id,sender,subject,body,received_at) VALUES (?1,'a',?2,?3,'Quarterly figures','Please see the figures.','2026-09-20T10:00:00Z')", rusqlite::params![id, format!("p{id}"), format!("Sender {id} <sender{id}@example.com>")]).unwrap();
+        }
+        crate::ai::mail_policy::test_support::use_ai(&db, "jarvis_ai", None);
+        let server = serve((0..12).map(|_| Reply::json(402, json!({"error": "trial_credit_used"}))).collect()).await;
+        let _offered = crate::ai::jarvis_proxy::tests::offer(&server.base);
+        let mut router = crate::ai::AiRouter::new("").without_keys();
+        router.load_from_db(&db);
+        let keys = TriageKeys { typesafe: None, openai: None, openai_model: String::new(), assistant: Some(router) };
+
+        let run = run_on(&db, keys, "en", Endpoints::Loopback(0)).await.unwrap();
+        let sent = server.seen().len();
+        assert!((1..=4).contains(&sent), "{sent} requests for 12 emails");
+        assert_eq!((run.triaged, run.failed, run.remaining), (0, 12, 12));
+        assert!(run.warning.as_deref().is_some_and(|why| why.contains("trial credit is used up")), "{:?}", run.warning);
     }
 
     /// Whether a refusal is Gemini's consent card.

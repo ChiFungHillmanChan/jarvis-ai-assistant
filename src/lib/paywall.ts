@@ -12,6 +12,9 @@ export function gateScreen(status: AccountStatus | null, payment: PaymentState):
   if (!status) return 'checking';
   // Free and dev builds carry no account settings and never show the gate.
   if (!status.available) return 'open';
+  // Accounts without the paywall: signing in is optional (it is how JARVIS AI
+  // is used) and no plan is sold, so nothing is asked for here.
+  if (status.accounts_only === true) return 'open';
   if (!status.signed_in) return 'sign-in';
   if (status.tier === 'pro' || status.tier === 'team') return 'open';
   if (payment === 'waiting') return 'waiting';

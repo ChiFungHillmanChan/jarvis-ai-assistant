@@ -1,6 +1,6 @@
 [package]
 name = "jarvis"
-version = "0.5.15"
+version = "0.5.16"
 description = "JARVIS - Personal AI Assistant"
 authors = ["you"]
 edition = "2021"
@@ -70,6 +70,10 @@ ring = "0.17"
 regex = "1"
 tauri-plugin-window-state = "2"
 tauri-plugin-deep-link = "2"
+
+[dev-dependencies]
+# tauri::test's mock app, so a test can call a command with its State.
+tauri = { version = "2", features = ["test"] }
 
 [profile.release]
 opt-level = 3

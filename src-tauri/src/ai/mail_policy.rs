@@ -306,6 +306,9 @@ pub(crate) fn registry_provider(entry: &ProviderChainEntry) -> Option<&'static s
         ("openai", Some(base)) => Some(compat::provider_for(base).unwrap_or("openai_compat")),
         ("local", _) if entry.model_id.as_deref().is_some_and(is_ollama_cloud_model) => Some("ollama_cloud"),
         ("local", _) => Some("ollama"),
+        // JARVIS AI, only in a build that offers it and only as its own
+        // row: one naming an address or an endpoint is no provider at all.
+        (super::jarvis_proxy::PROVIDER, _) if super::jarvis_proxy::is_row(entry) => Some(super::jarvis_proxy::PROVIDER),
         _ => None,
     }
 }

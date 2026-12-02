@@ -63,6 +63,14 @@ export function setupOptions(catalog: AiModelCatalog | null): (SetupChoice & { o
   return (catalog?.setup ?? []).flatMap(choice => OPTION_FOR[choice.id] ? [{ ...choice, option: OPTION_FOR[choice.id] }] : []);
 }
 
+/** The services setup lists first: the ones most people already hold a key for. */
+const MAIN_OPTIONS: SetupOption[] = ['openai', 'gemini', 'claude'];
+
+/** Setup's two lists, each in the registry's order: the main services, and the rest under "More options". */
+export function splitSetupOptions<T extends { option: SetupOption }>(offered: T[]): { main: T[]; more: T[] } {
+  return { main: offered.filter(o => MAIN_OPTIONS.includes(o.option)), more: offered.filter(o => !MAIN_OPTIONS.includes(o.option)) };
+}
+
 /** Registry copy in the interface language. */
 export function localized(copy: RegistryText, text: (en: string, zh: string) => string): string {
   return text(copy.en, copy['zh-HK']);

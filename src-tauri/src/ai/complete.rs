@@ -81,8 +81,9 @@ pub async fn complete(router: &AiRouter, db: &Database, request: Request<'_>) ->
         Workload::Volume,
         &ledger,
         super::bedrock::UiLanguage::read(db),
-        // Every wire sends a completion once (Wire::complete).
-        &|_| false,
+        // Every wire sends a completion once (Wire::complete), but for
+        // JARVIS AI's, which waits and sends a refused one again itself.
+        &|row| row.provider_type == super::jarvis_proxy::PROVIDER,
         &|row| super::mail_policy::may_receive(db, row),
         |_, _| {},
         move |row| async move {
@@ -100,31 +101,41 @@ pub async fn complete(router: &AiRouter, db: &Database, request: Request<'_>) ->
 /// rejected.
 fn store_then_check(db: &Database, entry: &ProviderChainEntry, request: &Request<'_>, mut done: Completion, latency_ms: i64) -> Result<Completion, String> {
     let provider = super::cost::provider_id(&entry.provider_type, entry.base_url.as_deref());
+    let jarvis = entry.provider_type == super::jarvis_proxy::PROVIDER;
     if done.usage_missing {
         // Nothing to store: AWS sent no figures, and none are made up. What
         // the request cost is not known.
         log::warn!("{provider} reply carried no usage figures; no usage row stored");
         done.price_unknown = true;
+    } else if jarvis {
+        // What the server billed for the request, stored as it is: the
+        // price list here does not know it.
+        super::cost::record_billed(db, &provider, request.feature, Workload::Volume, &done.model, done.input_tokens, done.output_tokens, done.cost_micro.unwrap_or(0), latency_ms);
     } else {
         record(db, &provider, request.feature, &mut done, latency_ms);
     }
-    if entry.provider_type == "bedrock" {
+    if entry.provider_type == "bedrock" || jarvis {
         let language = super::bedrock::UiLanguage::read(db);
         if done.text.trim().is_empty() {
+            let name = if jarvis { "JARVIS AI" } else { "Bedrock" };
             return Err(language.pick(
-                format!("Bedrock ({}) returned no answer. Try again, or choose another model.", done.model),
-                format!("Bedrock（{}）沒有回覆內容，請重試或改用其他模型。", done.model),
+                format!("{name} ({}) returned no answer. Try again, or choose another model.", done.model),
+                format!("{name}（{}）沒有回覆內容，請重試或改用其他模型。", done.model),
             ));
         }
     }
-    // Bedrock and Claude have no JSON mode this build uses: the object was
+    // Bedrock, Claude and JARVIS AI have no JSON mode this build uses: the object was
     // asked for in words (bedrock::JSON_INSTRUCTION), so the reply must be
     // checked for one, without code fences or prose around it. A reply that
     // is not one fails once; it is not a transient failure, so it is not
     // sent again.
-    if request.json && matches!(entry.provider_type.as_str(), "bedrock" | "claude") {
+    if request.json && matches!(entry.provider_type.as_str(), "bedrock" | "claude" | super::jarvis_proxy::PROVIDER) {
         let language = super::bedrock::UiLanguage::read(db);
-        let name = if entry.provider_type == "bedrock" { "Bedrock" } else { "Claude" };
+        let name = match entry.provider_type.as_str() {
+            "bedrock" => "Bedrock",
+            "claude" => "Claude",
+            _ => "JARVIS AI",
+        };
         done.text = json_object_text(&done.text).ok_or_else(|| {
             language.pick(
                 format!("{name} ({}) did not reply with valid JSON. Try again, or choose another model.", done.model),
@@ -200,6 +211,7 @@ async fn complete_one(router: &AiRouter, db: &Database, entry: &ProviderChainEnt
             let model = super::apply_inference_profile(&super::bedrock_model(entry), &creds.inference_profile);
             super::bedrock::BedrockWire::new(creds, &model).complete(request, language).await
         }
+        super::jarvis_proxy::PROVIDER if super::jarvis_proxy::is_row(entry) => super::jarvis_proxy::JarvisWire::new(request.feature)?.complete(request, language).await,
         other => Err(format!("{other} 暫不支援這項功能，請在設定中改用其他 AI。")),
     }
 }
@@ -753,7 +765,10 @@ pub(crate) mod tests {
         let mut router = AiRouter::new("gemini_primary");
         router.set_provider_chain(Vec::new());
         let error = complete(&router, &db, Request { system: "", user: "hi", json: false, max_tokens: 10, feature: Feature::Other }).await.unwrap_err();
-        assert!(error.contains("尚未選擇 AI"), "{error}");
+        assert_eq!(error, "No AI chosen yet. Choose one in Settings → Your AI.");
+        db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
+        let error = complete(&router, &db, Request { system: "", user: "hi", json: false, max_tokens: 10, feature: Feature::Other }).await.unwrap_err();
+        assert_eq!(error, "尚未選擇 AI。請到「設定 → 你的 AI」選擇。");
     }
 
     // -----------------------------------------------------------------------

@@ -446,7 +446,8 @@ async fn handle_wake_word_detection(
     // Read per turn, so a key or chain saved after launch is in force on the
     // very next "Hey Jarvis" rather than after a relaunch.
     let router = current_router(&app_handle)?;
-    let response = match router.send(messages, &db, &auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat).await {
+    // A spoken exchange: JARVIS AI sends it as its `voice` workload.
+    let response = match crate::ai::jarvis_proxy::voice_turn(router.send(messages, &db, &auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat)).await {
         Ok(r) => r,
         Err(e) => {
             let _ = app_handle.emit("chat-voice-active", json!({"active": false}));

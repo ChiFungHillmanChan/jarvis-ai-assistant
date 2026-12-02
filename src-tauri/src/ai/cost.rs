@@ -106,6 +106,16 @@ pub fn record_inference(
     insert_row(db, provider, feature, workload, model_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost, latency_ms, registry.version);
 }
 
+/// Store one request the service billed itself (JARVIS AI): the model that
+/// ran, the tokens and the cost are the server's own figures for the request
+/// (`billed_micro`, micro-US$ taken from the account's credit). The price
+/// list here is never asked: it does not know what the server charged.
+#[allow(clippy::too_many_arguments)]
+pub fn record_billed(db: &crate::db::Database, provider: &str, feature: Feature, workload: Workload, model_id: &str, input_tokens: i64, output_tokens: i64, billed_micro: i64, latency_ms: i64) {
+    let version = crate::ai::registry::current().version;
+    insert_row(db, provider, feature, workload, model_id, input_tokens, output_tokens, 0, 0, StoredCost::Micro(billed_micro.max(0)), latency_ms, version);
+}
+
 /// Speech usage, which the price list cannot turn into money: MiniMax bills
 /// per character, and Gemini bills audio input at its own rate. Stored as a
 /// Volume row with the cost unknown; `input_units` is tokens for Gemini and

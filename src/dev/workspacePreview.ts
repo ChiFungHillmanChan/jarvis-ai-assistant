@@ -45,6 +45,18 @@ export function installWorkspacePreview() {
   // Home (Task 17). Add &home-needs-google or &home-needs-ai to the URL for the setup card.
   const homeFlags = new URLSearchParams(location.search);
   const homeNeedsGoogle = homeFlags.has('home-needs-google'), homeNeedsAi = homeFlags.has('home-needs-ai');
+  // Add &first-run to the URL for the quick setup, with no AI chosen yet.
+  const firstRun = homeFlags.has('first-run');
+  // Add &jarvis for the JARVIS AI option, where the sign-in and its test succeed; &jarvis=refused for an
+  // account the service refuses, &jarvis=unavailable for one it has nothing for, &jarvis=unfinished for a
+  // sign-in the browser never finishes, &jarvis=expired for someone signed in whose session the service no
+  // longer accepts. Cancel sign-in ends the wait. No server is asked.
+  const jarvisAi = homeFlags.get('jarvis');
+  let jarvisAiExpired = jarvisAi === 'expired';
+  let jarvisAiSignedIn = jarvisAiExpired;
+  // A refused test request as the backend sends it (ai/failure.rs): its sentence in the interface language.
+  const jarvisAiRefused = (code: string, en: string, zh: string) => JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code, provider_reason: null, message: saved.ui_locale === 'zh-HK' ? zh : en } } });
+  let endSignIn: (() => void) | null = null;
   const localDay = (iso: string) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
   const homeBrief = { date: shift(0), shown_at: day + ' 08:30:00', trigger: 'scheduled', local: [now.toDateString(), 'Meetings: 4 today', '  09:30　Standup', '  11:00　Evoke pilot check-in', 'Tasks: 1 overdue, 1 due today', 'Mail: 3 unread'].join('\n'), summary: 'Four meetings today. **Reply to Jordan about the quote** before the onboarding review.', summary_pending: false, summary_error: null };
   // Settings > Voice (Task 14). Nothing is spoken or downloaded.
@@ -61,14 +73,14 @@ export function installWorkspacePreview() {
   };
   const storage = { databaseBytes: 48_200_000, walBytes: 1_200_000, modelsBytes: 148_000_000, cacheBytes: 12_400_000, backupsBytes: 96_000_000, totalBytes: 305_800_000, mailMessageCount: 412, mailBodyBytes: 8_600_000, conversationCount: 37, retentionDays: 90, retentionEnabled: true, dataDir: '/Users/alex/Library/Application Support/jarvis' };
   // Settings > Your AI (Task 10). Sample ids, never a real model id; prices are the registry's.
-  const sampleModel = (provider: string, id: string, label: string, input: number, output: number) => ({ provider, id, label, family: false, status: 'active', max_output_tokens: null, price: { input_per_million: input, output_per_million: output, cache_read_per_million: 0, cache_write_per_million: 0 } });
+  const sampleModel = (provider: string, id: string, label: string, input: number, output: number) => ({ provider, id, label, family: false, status: 'active', tools: true, max_output_tokens: null, price: { input_per_million: input, output_per_million: output, cache_read_per_million: 0, cache_write_per_million: 0 } });
   const sampleSetup = (id: string, en: string, model: string, keyPage: string | null) => ({ id, name: { en, 'zh-HK': en }, hint: { en: `Sample ${en} hint.`, 'zh-HK': `${en} 示範說明。` }, key_page: keyPage, model });
   const catalog = {
     defaults: { openai: 'sample-luna', claude: 'sample-haiku', gemini_flash: 'sample-flash', gemini_pro: '', gemini_mail_sort: 'sample-lite', bedrock: '', whisper: 'sample-whisper' },
     cloud: [sampleModel('gemini', 'sample-lite', 'Gemini Flash-Lite (sample)', 0.25, 1.5), sampleModel('gemini', 'sample-flash', 'Gemini Flash (sample)', 0.75, 3.75), sampleModel('gemini', 'sample-smart', 'Gemini Smart (sample)', 1.5, 7.5), sampleModel('gemini', 'sample-pro', 'Gemini Pro (sample)', 2, 12), sampleModel('openai', 'sample-luna', 'GPT Luna (sample)', 0.1, 0.5), sampleModel('claude', 'sample-haiku', 'Claude Haiku (sample)', 0.1, 0.5)],
     local: [], registry: { version: 7, issued_at: day + 'T00:00:00Z', source: 'bundled' }, registry_updates: false, app_version: '0.5.13 (preview)',
     presets: [{ id: 'sample_primary', label: { en: 'Gemini (sample preset)', 'zh-HK': 'Gemini（示範預設）' } }, { id: 'sample_local', label: { en: 'Local first (sample preset)', 'zh-HK': '本機優先（示範預設）' } }], default_preset: 'sample_primary',
-    setup: [sampleSetup('ollama', 'Ollama', 'required', null), sampleSetup('openai', 'OpenAI', 'optional', 'https://platform.openai.com/api-keys'), sampleSetup('gemini', 'Google Gemini', 'optional', 'https://aistudio.google.com/apikey'), sampleSetup('claude', 'Anthropic Claude', 'optional', 'https://console.anthropic.com/settings/keys'), sampleSetup('kimi', 'Kimi', 'required', null), sampleSetup('qwen', 'Qwen', 'required', null)],
+    setup: [sampleSetup('ollama', 'Ollama', 'required', null), sampleSetup('openai', 'OpenAI', 'optional', 'https://platform.openai.com/api-keys'), sampleSetup('gemini', 'Google Gemini', 'optional', 'https://aistudio.google.com/apikey'), sampleSetup('claude', 'Anthropic Claude', 'optional', 'https://console.anthropic.com/settings/keys'), sampleSetup('kimi', 'Kimi', 'required', null), sampleSetup('qwen', 'Qwen', 'required', null), sampleSetup('openai_compat', 'Other service', 'required', null)],
     compatible: [
       { id: 'kimi', name: 'Kimi', regions: [{ id: 'global', base_url: 'https://api.moonshot.ai/v1', key_page: 'https://platform.moonshot.ai/console/api-keys' }, { id: 'china', base_url: 'https://api.moonshot.cn/v1', key_page: 'https://platform.moonshot.cn/console/api-keys' }], host_suffixes: ['moonshot.ai', 'moonshot.cn'] },
       { id: 'qwen', name: 'Qwen', regions: [{ id: 'global', base_url: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', key_page: 'https://www.alibabacloud.com/help/en/model-studio/get-api-key' }], host_suffixes: ['aliyuncs.com'] },
@@ -79,7 +91,7 @@ export function installWorkspacePreview() {
   let endpoints = [{ id: 'sample-ollama', name: 'Ollama', url: 'http://127.0.0.1:11434', backend_type: 'ollama', use_tls: false, connection_timeout_ms: 5000, keep_alive_minutes: 5, is_active: true, last_health_status: true }];
   const keyStatus: Record<string, boolean> = { gemini: false, claude: true, openai: true };
   let aws: { configured: boolean; region: string | null } = { configured: true, region: 'ap-southeast-1' };
-  let currentAiValue: { provider: string; label: string; model: string | null; base_url: string | null } = { provider: 'openai', label: 'OpenAI', model: null, base_url: null };
+  let currentAiValue: { provider: string; label: string; model: string | null; base_url: string | null } | null = firstRun ? null : { provider: 'openai', label: 'OpenAI', model: null, base_url: null };
   // Settings > Usage (Task 12). Sample figures; add &usage-empty to the URL for the empty state.
   const usageEmpty = new URLSearchParams(location.search).has('usage-empty');
   const featureSplit: [string, number, number][] = [['mail_sort', 0.55, 0.62], ['chat', 0.22, 0.2], ['tools', 0.06, 0.09], ['briefing', 0.1, 0.06], ['mail_analysis', 0.07, 0.03]];
@@ -105,9 +117,15 @@ export function installWorkspacePreview() {
     const args = (raw || {}) as Record<string, any>;
     if (command.startsWith('plugin:')) return null;
     switch (command) {
-      case 'check_onboarding_status': return true;
+      case 'check_onboarding_status': return !firstRun;
       case 'account_status': return { available: false, signed_in: false, email: null, tier: null, subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false };
-      case 'get_settings': return { values: { ai_provider: 'gemini_primary', google_email: 'alex@example.com', ...saved } };
+      case 'jarvis_ai_status': return { offered: jarvisAi !== null && !(jarvisAi === 'unavailable' && jarvisAiSignedIn), signed_in: jarvisAiSignedIn, in_use: currentAiValue?.provider === 'jarvis_ai', credit: null };
+      case 'account_sign_in':
+        // The backend ends a cancelled sign-in and one it gave up waiting for the same way.
+        await new Promise<void>((done, cancelled) => { const wait = setTimeout(jarvisAi === 'unfinished' ? () => cancelled('sign_in_cancelled') : done, 2500); endSignIn = () => { clearTimeout(wait); cancelled('sign_in_cancelled'); }; }).finally(() => { endSignIn = null; });
+        jarvisAiSignedIn = true; return { available: true, signed_in: true, email: 'alex@example.com', tier: 'free', subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false, trial_days: 0, plan_checked: 'live', accounts_only: true };
+      case 'account_cancel_sign_in': endSignIn?.(); return null;
+      case 'get_settings': return { values: { ai_provider: 'gemini_primary', google_email: 'alex@example.com', ...saved, ...(firstRun ? { onboarding_intro_complete: 'true' } : {}) } };
       case 'update_setting': case 'set_user_preference': saved[args.key] = args.value; localStorage.setItem('jarvis-workspace-preview', JSON.stringify(saved)); return null;
       case 'get_user_preference': if (args.key in saved) return saved[args.key]; throw 'db read: Query returned no rows';
       case 'enable_wallpaper': case 'disable_wallpaper': return null;
@@ -204,7 +222,13 @@ export function installWorkspacePreview() {
       case 'google_accounts': return { main: { state: homeNeedsGoogle ? 'not_connected' : 'connected', name: 'Alex Chan', email: 'alex@example.com', gmail: !homeNeedsGoogle, calendar: !homeNeedsGoogle }, others: [] };
       case 'current_ai': return homeNeedsAi ? null : currentAiValue;
       // Nothing is sent or saved: the preview answers as if the test passed and keeps no key.
-      case 'choose_ai': { const c = args.choice; const label = c.provider === 'compatible' ? 'Sample service' : c.provider === 'ollama' ? 'Ollama' : c.provider === 'gemini' ? 'Gemini' : c.provider === 'claude' ? 'Claude' : 'OpenAI'; currentAiValue = { provider: c.provider, label, model: c.model ?? null, base_url: c.baseUrl ?? null }; return currentAiValue; }
+      case 'choose_ai': { const c = args.choice;
+        if (c.provider === 'jarvis_ai') {
+          if (jarvisAiExpired) { jarvisAiExpired = false; jarvisAiSignedIn = false; throw jarvisAiRefused('signed_out', 'Sign in to your JARVIS account to use JARVIS AI: open Settings, Your AI.', '請先登入 JARVIS 帳戶，才可使用 JARVIS AI：請開啟「設定」的「你的 AI」。'); }
+          if (jarvisAi === 'refused') throw jarvisAiRefused('not_entitled', 'No JARVIS AI credit is available for this account right now. Try again later, or use your own API key: open Settings, Your AI.', '這個帳戶目前沒有可用的 JARVIS AI 額度。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。');
+          currentAiValue = { provider: 'jarvis_ai', label: 'JARVIS AI', model: null, base_url: null }; return currentAiValue;
+        }
+        const label = c.provider === 'compatible' ? 'Sample service' : c.provider === 'ollama' ? 'Ollama' : c.provider === 'gemini' ? 'Gemini' : c.provider === 'claude' ? 'Claude' : 'OpenAI'; currentAiValue = { provider: c.provider, label, model: c.model ?? null, base_url: c.baseUrl ?? null }; return currentAiValue; }
       case 'list_ai_models': return ['sample-chat', 'sample-chat-long'];
       case 'ai_consent_needed': case 'ai_google_content_note': return null;
       case 'probe_local_setup': return { os: 'macos', arch: 'aarch64', macosVersion: '15.2', totalRamGb: 16, availableDiskGb: 120, ollamaInstalled: false, ollamaRunning: false, recommendedTag: 'sample-local', downloadUrl: 'https://ollama.com/download/mac', installedModels: [] };

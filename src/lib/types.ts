@@ -292,7 +292,8 @@ export interface LocalModel {
 
 export interface ProviderChainEntry {
   position: number;
-  provider_type: "gemini" | "claude" | "openai" | "bedrock" | "local";
+  /** "jarvis_ai": JARVIS AI, saved only by a build that offers it. */
+  provider_type: "gemini" | "claude" | "openai" | "bedrock" | "local" | "jarvis_ai";
   endpoint_id?: string;
   model_id?: string;
   enabled: boolean;
@@ -428,6 +429,8 @@ export interface AccountStatus {
   trial_days: number;
   /** Where `tier` came from: the server now, a saved confirmation while offline, or nowhere. */
   plan_checked: 'live' | 'saved' | 'none';
+  /** Accounts without the paywall or checkout (the JARVIS AI tester build). Absent or false: the gate as before. */
+  accounts_only?: boolean;
 }
 
 export interface PaymentPage {

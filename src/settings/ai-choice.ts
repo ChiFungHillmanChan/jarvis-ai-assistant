@@ -3,6 +3,7 @@
 import type { AiModelCatalog, CloudModel } from '../lib/ai-models';
 import type { ProviderChainEntry } from '../lib/types';
 import type { LocalSetupProbe } from '../lib/setup';
+import type { JarvisAiStatus } from '../lib/jarvis-ai-service';
 
 /** US$ per 1M input tokens. Models above this stay selectable in Advanced > Models. */
 export const MAIN_PATH_MAX_INPUT_USD = 1.5;
@@ -21,11 +22,33 @@ export function mainPathModels(cloud: CloudModel[], provider: string): CloudMode
     .sort(byPrice);
 }
 
-/** The lowest-priced active model of a provider, or null when it lists none. */
+/** The lowest-priced active model of a provider that can call tools, or null when it lists none. */
 export function cheapestFor(cloud: CloudModel[], provider: string): CloudModel | null {
   return cloud
-    .filter(model => model.provider === provider && model.status === 'active' && !model.family)
+    .filter(model => model.provider === provider && model.status === 'active' && !model.family && model.tools)
     .sort(byPrice)[0] ?? null;
+}
+
+/**
+ * The model a choice of `provider` saves when the user picks none: the same
+ * in setup, Your AI and Advanced > Models. OpenAI and Claude save their
+ * lowest-priced model. Null for Gemini, which saves no model so each task
+ * keeps the registry's Gemini default, and for a service that lists no
+ * priced model.
+ */
+export function defaultModelFor(catalog: AiModelCatalog, provider: string): CloudModel | null {
+  return provider === 'openai' || provider === 'claude' ? cheapestFor(catalog.cloud, provider) : null;
+}
+
+/**
+ * defaultModelFor, as setup applies it. The AI already in use with no model
+ * saved follows the latest model JARVIS ships with, and testing it again
+ * (the mail guide asks for that) must leave it so: null for it, as for
+ * Gemini. Someone choosing a service for the first time, or changing
+ * service, gets the default.
+ */
+export function setupDefaultModel(catalog: AiModelCatalog, provider: string, current: { provider: string; model: string | null } | null): CloudModel | null {
+  return current?.provider === provider && !current.model ? null : defaultModelFor(catalog, provider);
 }
 
 /** Choosing a main AI replaces the provider order, so more than one entry asks first. */
@@ -33,9 +56,13 @@ export function needsChainConfirm(chain: ProviderChainEntry[]): boolean {
   return chain.length > 1;
 }
 
-/** The JARVIS AI card shows only once the registry offers the service in setup. */
-export function jarvisAiAvailable(catalog: AiModelCatalog): boolean {
-  return catalog.setup.some(choice => choice.id === 'jarvis_ai');
+/**
+ * The JARVIS AI card shows only in a build that offers the service (made with
+ * the account settings and the service's address, and listed by the model
+ * registry). Not yet read, or the free build: no card.
+ */
+export function jarvisAiAvailable(status: Pick<JarvisAiStatus, 'offered'> | null): boolean {
+  return status?.offered === true;
 }
 
 /**

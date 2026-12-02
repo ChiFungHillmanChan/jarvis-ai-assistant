@@ -179,10 +179,8 @@ pub async fn stop_listening(
     let tts_tx = Some(streaming_tts.sender());
 
     let router = router.lock().map_err(|e| e.to_string())?.clone();
-    let response = match router
-        .send(messages, &db, &google_auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat)
-        .await
-    {
+    // A spoken exchange: JARVIS AI sends it as its `voice` workload.
+    let response = match crate::ai::jarvis_proxy::voice_turn(router.send(messages, &db, &google_auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat)).await {
         Ok(response) => response,
         Err(e) => {
             // Always clean up on error -- return the mic to rest, reset state,

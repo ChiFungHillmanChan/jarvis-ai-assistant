@@ -4,12 +4,12 @@ import { readFileSync } from 'node:fs';
 import { MAIN_PATH_MAX_INPUT_USD, cheapestFor, jarvisAiAvailable, mainPathModels, needsChainConfirm } from '../src/settings/ai-choice.ts';
 import { PROVIDER_GUIDES, guideFor } from '../src/settings/ai/providerGuides.ts';
 import { AWS_REGIONS } from '../src/lib/aws-regions.ts';
-import type { AiModelCatalog, CloudModel, SetupChoice } from '../src/lib/ai-models.ts';
+import type { CloudModel, SetupChoice } from '../src/lib/ai-models.ts';
 import type { ProviderChainEntry } from '../src/lib/types.ts';
 
 type Status = CloudModel['status'];
 const model = (provider: string, id: string, input: number, output = input * 4, status: Status = 'active', family = false): CloudModel => ({
-  provider, id, label: id, family, status, max_output_tokens: null,
+  provider, id, label: id, family, status, tools: true, max_output_tokens: null,
   price: { input_per_million: input, output_per_million: output, cache_read_per_million: 0, cache_write_per_million: 0 },
 });
 const cloud: CloudModel[] = [
@@ -66,11 +66,10 @@ test('the provider order is only asked to confirm when there is more than one en
   assert.equal(needsChainConfirm([entry(0), entry(1)]), true);
 });
 
-test('JARVIS AI is available only when the registry offers it in setup', () => {
-  const choice = (id: string): SetupChoice => ({ id, name: { en: id, 'zh-HK': id }, hint: { en: '', 'zh-HK': '' }, key_page: null, model: 'optional' });
-  const catalog = (setup: SetupChoice[]) => ({ setup }) as AiModelCatalog;
-  assert.equal(jarvisAiAvailable(catalog([choice('openai')])), false);
-  assert.equal(jarvisAiAvailable(catalog([choice('openai'), choice('jarvis_ai')])), true);
+test('JARVIS AI is available only when the build offers it', () => {
+  assert.equal(jarvisAiAvailable(null), false);
+  assert.equal(jarvisAiAvailable({ offered: false }), false);
+  assert.equal(jarvisAiAvailable({ offered: true }), true);
 });
 
 test('the Gemini guide follows the spec: 4 steps, billing warned plainly', () => {

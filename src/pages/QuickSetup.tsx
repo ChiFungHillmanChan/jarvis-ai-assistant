@@ -5,6 +5,7 @@ import GoogleConnectSteps from '../components/GoogleConnectSteps';
 import WindowControls from '../components/WindowControls';
 import { currentAi } from '../lib/ai-choice';
 import { googleAccounts, googleCancelConnect, googleConnect, markOnboardingComplete, type GoogleAccounts } from '../lib/commands';
+import { reconnectErrorText } from '../lib/google-reconnect';
 import '../styles/setup.css';
 
 /**
@@ -16,6 +17,8 @@ export default function QuickSetup({ onDone, onMailSetup }: { onDone: () => void
   const [step, setStep] = useState(1);
   const [aiReady, setAiReady] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
+  // Whether step 1 shows the JARVIS AI option, as ChooseAi reports it.
+  const [jarvisAi, setJarvisAi] = useState(false);
   const [google, setGoogle] = useState<GoogleAccounts['main'] | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [finishing, setFinishing] = useState(false);
@@ -34,7 +37,8 @@ export default function QuickSetup({ onDone, onMailSetup }: { onDone: () => void
   async function connect() {
     setConnecting(true); setError('');
     try { await googleConnect(false); }
-    catch (e) { setError(String(e)); }
+    // A reconnect that ended on another account changed nothing; say which account it is for.
+    catch (e) { setError(reconnectErrorText(e, google?.email ?? '', text) ?? String(e)); }
     finally { await refreshGoogle(); setConnecting(false); }
   }
   async function finish() {
@@ -50,8 +54,10 @@ export default function QuickSetup({ onDone, onMailSetup }: { onDone: () => void
       <div className="setup-topline"><span>{text(`Step ${step} of 3`, `第 ${step}／3 步`)}</span></div>
       {step === 1 && <>
         <h1>{text('Choose your AI', '選擇你的 AI')}</h1>
-        <p>{text('JARVIS uses the AI you already have. Paste its key, tick the box and choose Test and use this AI.', 'JARVIS 會使用你已有的 AI。請貼上密鑰，剔選方格，再按「測試並使用這個 AI」。')}</p>
-        <ChooseAi onChosen={() => setAiReady(true)} onBusyChange={setAiBusy} />
+        <p>{jarvisAi
+          ? text('Use JARVIS AI, which needs no API key, or the AI you already have: paste its key, tick the box and choose Test and use this AI.', '你可使用無須 API 密鑰的 JARVIS AI，或使用你已有的 AI：貼上密鑰，剔選方格，再按「測試並使用這個 AI」。')
+          : text('JARVIS uses the AI you already have. Paste its key, tick the box and choose Test and use this AI.', 'JARVIS 會使用你已有的 AI。請貼上密鑰，剔選方格，再按「測試並使用這個 AI」。')}</p>
+        <ChooseAi onChosen={() => setAiReady(true)} onBusyChange={setAiBusy} onJarvisAiOffered={setJarvisAi} />
         {aiReady && <p className="setup-notice">{text('Your AI is ready. Choose Continue.', '你的 AI 已準備好，請按「繼續」。')}</p>}
       </>}
       {step === 2 && <>

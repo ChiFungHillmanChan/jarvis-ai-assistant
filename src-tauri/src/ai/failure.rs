@@ -48,6 +48,29 @@ pub enum Code {
     /// The request needed Gmail or Calendar content, which is not sent to
     /// this service (P06, Google Limited Use).
     GoogleContent,
+    /// JARVIS AI: nobody is signed in to the JARVIS account, or the session
+    /// ended.
+    SignedOut,
+    /// JARVIS AI: the account has no credit to use now. The server gives
+    /// one answer for a trial that ended, an account never given one, and a
+    /// new account on a day when no more trials are handed out.
+    NotEntitled,
+    /// JARVIS AI: the account's trial credit is used up.
+    CreditUsed,
+    /// JARVIS AI: the account's allowance for this period is used up; it
+    /// has one again when the next period starts.
+    CapReached,
+    /// JARVIS AI: the service is suspended on this account.
+    Suspended,
+    /// JARVIS AI: the service is paused for everyone.
+    Paused,
+    /// JARVIS AI: the conversation is larger than one request may be.
+    /// Nothing was sent.
+    TooLong,
+    /// JARVIS AI: the server tried and could not answer (its models are
+    /// unavailable, or the request failed on its side). Not the account's
+    /// doing, and not sent again: the server already tried its other model.
+    Unavailable,
 }
 
 impl Code {
@@ -217,6 +240,10 @@ pub fn status_code(status: u16, body_lower: &str) -> Code {
 /// complete.rs carry it: JARVIS's own sentences (complete.rs, bedrock.rs),
 /// Bedrock's error codes, or "<provider> API error <status>: <body>".
 pub fn code_of(err: &str) -> Code {
+    // JARVIS AI's server names its refusal: nothing is guessed from words.
+    if let Some(code) = super::jarvis_proxy::refusal_code(own(err)) {
+        return code;
+    }
     let lower = own(err).to_lowercase();
     let any = |marks: &[&str]| marks.iter().any(|m| lower.contains(m));
     if any(&["api key configured", "credentials are not set up", "credentials not configured", "could not read your saved aws credentials", "未能讀取已儲存的 aws 憑證"]) || (lower.contains("尚未設定") && (lower.contains("密鑰") || lower.contains("憑證"))) {
@@ -283,6 +310,35 @@ pub(crate) fn reason_text(code: Code, name: &str, key: &str, status: Option<u16>
         Code::Unsupported => language.pick(format!("{name} cannot be used for {feature}. Pick a model that supports it."), format!("{name} 不支援{feature}，請改用支援這項功能的模型。")),
         Code::NoModel => language.pick(format!("{name} has no model for {feature}. Pick a model that supports it."), format!("{name} 沒有可用於{feature}的模型，請改用支援這項功能的模型。")),
         Code::GoogleContent => super::mail_policy::not_for_google_content(name, language),
+        Code::SignedOut => language.pick(format!("Sign in to your JARVIS account to use {name}: open Settings, Your AI."), format!("請先登入 JARVIS 帳戶，才可使用 {name}：請開啟「設定」的「你的 AI」。")),
+        Code::NotEntitled => language.pick(
+            format!("No {name} credit is available for this account right now. Try again later, or use your own API key: open Settings, Your AI."),
+            format!("這個帳戶目前沒有可用的 {name} 額度。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::CreditUsed => language.pick(
+            format!("Your {name} trial credit is used up, so {name} has stopped. To keep going, use your own API key: open Settings, Your AI."),
+            format!("你的 {name} 試用額度已用完，{name} 已停止服務。如要繼續使用，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::CapReached => language.pick(
+            format!("Your {name} allowance for this period is used up, so {name} has stopped until the next period starts. Until then, use your own API key: open Settings, Your AI."),
+            format!("你在本期的 {name} 額度已用完，{name} 會在下一期開始時恢復服務。在此之前，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::Suspended => language.pick(
+            format!("{name} is suspended on this account. You can use your own API key instead: open Settings, Your AI."),
+            format!("這個帳戶的 {name} 已被暫停。你可改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::Paused => language.pick(
+            format!("{name} is paused for now. Try again later, or use your own API key: open Settings, Your AI."),
+            format!("{name} 目前暫停服務。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::TooLong => language.pick(
+            format!("This conversation is too long for {name}. Start a new chat, or shorten the message."),
+            format!("這段對話太長，{name} 無法處理。請開始新的對話，或縮短訊息。"),
+        ),
+        Code::Unavailable => language.pick(
+            format!("{name} is not available just now. The problem is on our side, not with your account. Try again later, or use your own API key: open Settings, Your AI."),
+            format!("{name} 目前未能提供服務。問題出於我們的系統，與你的帳戶無關。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
     }
 }
 

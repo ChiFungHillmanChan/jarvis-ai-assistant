@@ -133,7 +133,7 @@ async fn analyze_with_endpoints(
     let mut prepared = prepare_request(context, Utc::now(), language)?;
     let (text, usage) = match prepared.mode.as_str() {
         "assistant" => {
-            let route = assistant.ok_or_else(|| crate::ai::NO_AI_CHOSEN.to_string())?;
+            let route = assistant.ok_or_else(|| crate::ai::no_ai_chosen(language))?;
             let done = crate::ai::complete::complete(
                 &route.router,
                 &route.db,
