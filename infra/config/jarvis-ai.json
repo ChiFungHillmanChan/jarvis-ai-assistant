@@ -4,7 +4,7 @@
     "deepseek.v3.2": { "region": "ap-northeast-1", "tools": true, "dsml": true }
   },
   "defaults": {
-    "multiplierBps": 15000,
+    "multiplierBps": 20000,
     "includedMicros": 20000000,
     "defaultCapMicros": 60000000,
     "trialCreditMicros": 20000000,

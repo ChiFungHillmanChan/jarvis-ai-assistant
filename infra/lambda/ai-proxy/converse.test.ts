@@ -18,7 +18,8 @@ async function* from(list: any[]) { for (const e of list) yield e; }
 async function* thenFail(list: any[]) { for (const e of list) yield e; yield { modelStreamErrorException: {} }; }
 const named = (name: string, message = 'x') => Object.assign(new Error(message), { name });
 
-const BILLED = 818;
+// 545 micros of provider cost at the shipped 2x multiplier.
+const BILLED = 1090;
 
 function fakeDeps(over: Record<string, any> = {}, limitsOver: Record<string, any> = {}) {
   const calls: any = { opened: [], meter: [], released: 0, logs: [], alarms: [], hit: [], acquire: 0, claim: 0, daily: [], globalReads: [], global: [], ceilingAlarms: [] };
@@ -78,7 +79,7 @@ test('a granted user streams and is metered from Bedrock usage', async () => {
   assert.equal(out.started, true);
   assert.equal(out.ended, true);
   assert.deepEqual(out.events[0], { type: 'delta', text: '答案' });
-  assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'm2026-11', usedMicros: 1_000_818, capMicros: 20_000_000 } });
+  assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'm2026-11', usedMicros: 1_001_090, capMicros: 20_000_000 } });
   const { ts, latencyMs, ...rec } = calls.meter[0];
   assert.deepEqual(rec, { userId: 'u1', requestId: ID, periodKey: 'm2026-11', workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', region: 'ap-northeast-1', inputTokens: 1000, outputTokens: 500, costMicros: 545, billedMicros: BILLED, status: 'ok', appVersion: '0.6.0' });
   assert.equal(ts, now.toISOString());

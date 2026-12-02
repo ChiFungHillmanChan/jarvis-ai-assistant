@@ -7,7 +7,7 @@ export function costMicros(usage: Usage, price: ModelPrice): number {
   return Math.ceil((usage.inputTokens * price.inputMicrosPerMTok + usage.outputTokens * price.outputMicrosPerMTok) / 1e6);
 }
 
-/** What the user is charged: cost times the multiplier in basis points (15000 = 1.5x), rounded up. */
+/** What the user is charged: cost times the multiplier in basis points (20000 = 2x), rounded up. */
 export function billedMicros(cost: number, multiplierBps: number): number {
   return Math.ceil((cost * multiplierBps) / 10_000);
 }
