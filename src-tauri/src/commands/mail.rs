@@ -222,12 +222,17 @@ pub async fn mail_item_to_calendar(
     store::set_item_calendar_event(&db, item_id, if event_id.is_empty() { "created" } else { &event_id })?;
     store::get_item(&db, item_id)
 }
+/// Connect a Gmail account as a mailbox. With `account_id`, reconnect that
+/// mailbox: Google's page opens on its address, and a sign-in that ends on
+/// another account changes nothing (`auth::google::WRONG_ACCOUNT`).
 #[tauri::command]
 pub async fn mail_connect_account(
     db: State<'_, Arc<Database>>,
     state: State<'_, MailSyncState>,
+    google: State<'_, Arc<crate::auth::google::GoogleAuth>>,
+    account_id: Option<String>,
 ) -> Result<MailAccount, String> {
-    sync::connect(&db, &state).await
+    sync::connect(&db, &state, &google, account_id.as_deref().filter(|id| !id.is_empty())).await
 }
 /// Stop waiting for a mailbox sign-in the user abandoned, such as a closed
 /// browser tab; this also releases the Mail lock the sign-in holds.
