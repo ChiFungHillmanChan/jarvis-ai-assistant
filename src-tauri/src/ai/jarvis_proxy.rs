@@ -174,7 +174,12 @@ pub(crate) fn refusal_code(error: &str) -> Option<Code> {
         "rate_limited" => Code::RateLimited,
         "bad_request" => Code::BadRequest,
         "not_found" => Code::NotFound,
-        "model_unavailable" | "upstream_error" => Code::ServerError,
+        // The server could not check the token just now (503): passing
+        // trouble, sent once more.
+        "upstream_error" => Code::ServerError,
+        // It tried, its second model included, and failed: sending again
+        // would only repeat that.
+        "model_unavailable" | "upstream_failed" => Code::Unavailable,
         "unreachable" => Code::Unreachable,
         // `duplicate_request`, a build without the service, and any code
         // this build does not know: not sent again.
@@ -196,7 +201,12 @@ async fn refusal(response: reqwest::Response) -> String {
     match (status, named.as_deref()) {
         // After the one retry with a newer token: the session is not accepted.
         (401, _) => refused("unauthenticated"),
+        // `upstream_error` is passing trouble only as a 503. With any other
+        // status, and for a bare 502, the request reached the models and
+        // failed there: this wire's own `upstream_failed`.
+        (status, Some("upstream_error")) if status != 503 => refused("upstream_failed"),
         (_, Some(code)) if SERVER_CODES.contains(&code) => refused(code),
+        (502, _) => refused("upstream_failed"),
         // `failure::status_code` reads these: refused, limited or failing.
         (400 | 404 | 413 | 422 | 429 | 500..=599, _) => format!("{NAME} API error {status}: "),
         _ => refused("other"),
@@ -702,13 +712,14 @@ pub(crate) mod tests {
         assert_eq!(code("rate_limited"), Code::RateLimited);
         assert_eq!(code("bad_request"), Code::BadRequest);
         assert_eq!(code("not_found"), Code::NotFound);
-        assert_eq!(code("model_unavailable"), Code::ServerError);
+        assert_eq!(code("model_unavailable"), Code::Unavailable);
+        assert_eq!(code("upstream_failed"), Code::Unavailable);
         assert_eq!(code("upstream_error"), Code::ServerError);
         assert_eq!(code("unreachable"), Code::Unreachable);
         assert_eq!(code("duplicate_request"), Code::Failed);
         assert_eq!(code("not_offered"), Code::Failed);
         assert_eq!(code("something_new"), Code::Failed);
-        for stops in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::CapReached, Code::Suspended, Code::Paused] {
+        for stops in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::CapReached, Code::Suspended, Code::Paused, Code::Unavailable] {
             assert!(!stops.transient(), "{stops:?} is not sent again");
         }
         assert_eq!(crate::ai::failure::code_of("Bedrock converse: ThrottlingException"), Code::RateLimited, "other providers' errors are read as before");
@@ -719,7 +730,7 @@ pub(crate) mod tests {
     /// the service, and never offers another model by itself.
     #[test]
     fn each_refusal_has_its_sentence_in_both_languages() {
-        for code in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::CapReached, Code::Suspended, Code::Paused] {
+        for code in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::CapReached, Code::Suspended, Code::Paused, Code::Unavailable] {
             let en = crate::ai::failure::reason_text(code, NAME, "chat", None, UiLanguage::En);
             let zh = crate::ai::failure::reason_text(code, NAME, "chat", None, UiLanguage::ZhHk);
             assert!(en.contains(NAME) && zh.contains(NAME), "{code:?}");

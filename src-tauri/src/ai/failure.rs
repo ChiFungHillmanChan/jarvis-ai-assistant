@@ -51,8 +51,9 @@ pub enum Code {
     /// JARVIS AI: nobody is signed in to the JARVIS account, or the session
     /// ended.
     SignedOut,
-    /// JARVIS AI: the account has no credit to use (a trial that ended, or
-    /// none granted).
+    /// JARVIS AI: the account has no credit to use now. The server gives
+    /// one answer for a trial that ended, an account never given one, and a
+    /// new account on a day when no more trials are handed out.
     NotEntitled,
     /// JARVIS AI: the account's trial credit is used up.
     CreditUsed,
@@ -63,6 +64,10 @@ pub enum Code {
     Suspended,
     /// JARVIS AI: the service is paused for everyone.
     Paused,
+    /// JARVIS AI: the server tried and could not answer (its models are
+    /// unavailable, or the request failed on its side). Not the account's
+    /// doing, and not sent again: the server already tried its other model.
+    Unavailable,
 }
 
 impl Code {
@@ -304,8 +309,8 @@ pub(crate) fn reason_text(code: Code, name: &str, key: &str, status: Option<u16>
         Code::GoogleContent => super::mail_policy::not_for_google_content(name, language),
         Code::SignedOut => language.pick(format!("Sign in to your JARVIS account to use {name}: open Settings, Your AI."), format!("請先登入 JARVIS 帳戶，才可使用 {name}：請開啟「設定」的「你的 AI」。")),
         Code::NotEntitled => language.pick(
-            format!("This account has no {name} credit to use: the trial has ended, or none was granted. You can use your own API key instead: open Settings, Your AI."),
-            format!("這個帳戶沒有可用的 {name} 額度：試用期已結束，或尚未獲發額度。你可改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+            format!("No {name} credit is available for this account right now. Try again later, or use your own API key: open Settings, Your AI."),
+            format!("這個帳戶目前沒有可用的 {name} 額度。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
         ),
         Code::CreditUsed => language.pick(
             format!("Your {name} trial credit is used up, so {name} has stopped. To keep going, use your own API key: open Settings, Your AI."),
@@ -322,6 +327,10 @@ pub(crate) fn reason_text(code: Code, name: &str, key: &str, status: Option<u16>
         Code::Paused => language.pick(
             format!("{name} is paused for now. Try again later, or use your own API key: open Settings, Your AI."),
             format!("{name} 目前暫停服務。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::Unavailable => language.pick(
+            format!("{name} is not available just now. The problem is on our side, not with your account. Try again later, or use your own API key: open Settings, Your AI."),
+            format!("{name} 目前未能提供服務。問題出於我們的系統，與你的帳戶無關。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
         ),
     }
 }

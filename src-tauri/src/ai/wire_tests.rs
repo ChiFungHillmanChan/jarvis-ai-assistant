@@ -3180,7 +3180,7 @@ pub(crate) mod jarvis_wire {
         let cases: [(u16, &str, Code, usize); 14] = [
             (404, "not_found", Code::NotFound, 1),
             (401, "unauthenticated", Code::SignedOut, 2),
-            // The server could not check the token just now: server
+            // The server could not check the token just now: passing
             // trouble, sent once more, and never a reason to sign in again.
             (503, "upstream_error", Code::ServerError, 2),
             (400, "bad_request", Code::BadRequest, 1),
@@ -3191,9 +3191,10 @@ pub(crate) mod jarvis_wire {
             (402, "cap_reached", Code::CapReached, 1),
             (429, "rate_limited", Code::RateLimited, 2),
             (409, "duplicate_request", Code::Failed, 1),
-            (502, "model_unavailable", Code::ServerError, 2),
-            (502, "upstream_error", Code::ServerError, 2),
-            (500, "upstream_error", Code::ServerError, 2),
+            // The server tried, its second model included: not sent again.
+            (502, "model_unavailable", Code::Unavailable, 1),
+            (502, "upstream_error", Code::Unavailable, 1),
+            (500, "upstream_error", Code::Unavailable, 1),
         ];
         let db = crate::db::test_database();
         for (status, code, expected, requests) in cases {
@@ -3222,11 +3223,37 @@ pub(crate) mod jarvis_wire {
     fn the_three_402_refusals_each_say_their_own_thing() {
         let text = |code: &str, language| failure::reason_text(failure::code_of(&format!("JARVIS AI refused: {code}")), "JARVIS AI", "chat", None, language);
         let (en, zh) = (crate::ai::bedrock::UiLanguage::En, crate::ai::bedrock::UiLanguage::ZhHk);
-        assert_eq!(text("not_entitled", en), "This account has no JARVIS AI credit to use: the trial has ended, or none was granted. You can use your own API key instead: open Settings, Your AI.");
-        assert_eq!(text("not_entitled", zh), "這個帳戶沒有可用的 JARVIS AI 額度：試用期已結束，或尚未獲發額度。你可改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。");
+        // True of a trial that ended, of an account never given one, and of
+        // a new account on a day with no more trials: it names none of them
+        // and promises no trial.
+        assert_eq!(text("not_entitled", en), "No JARVIS AI credit is available for this account right now. Try again later, or use your own API key: open Settings, Your AI.");
+        assert_eq!(text("not_entitled", zh), "這個帳戶目前沒有可用的 JARVIS AI 額度。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。");
+        assert!(!text("not_entitled", en).to_lowercase().contains("trial") && !text("not_entitled", zh).contains("試用"));
+        // Trouble on the server's side says so, and blames no account.
+        assert_eq!(text("model_unavailable", en), "JARVIS AI is not available just now. The problem is on our side, not with your account. Try again later, or use your own API key: open Settings, Your AI.");
+        assert_eq!(text("model_unavailable", zh), "JARVIS AI 目前未能提供服務。問題出於我們的系統，與你的帳戶無關。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。");
         assert_eq!(text("cap_reached", en), "Your JARVIS AI allowance for this period is used up, so JARVIS AI has stopped until the next period starts. Until then, use your own API key: open Settings, Your AI.");
         assert_eq!(text("cap_reached", zh), "你在本期的 JARVIS AI 額度已用完，JARVIS AI 會在下一期開始時恢復服務。在此之前，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。");
         assert!(text("trial_credit_used", en).contains("trial credit is used up"));
+    }
+
+    /// The server changes model without notice (it falls back when its
+    /// first one fails): each request's row carries the model that ran it,
+    /// and the turn works the same.
+    #[tokio::test]
+    async fn the_model_may_change_between_requests() {
+        const FALLBACK: &str = "deepseek.v3-v1:0";
+        let mut second = done("end_turn", 150, 5, 400);
+        second["modelId"] = json!(FALLBACK);
+        let on = on(vec![
+            Reply::sse(&[tool_use("call_1", "remember", json!({"content": "Kenny is my accountant"})), done("tool_use", 100, 10, 321)]),
+            Reply::sse(&[delta("Saved it."), second]),
+        ])
+        .await;
+        let db = crate::db::test_database();
+        assert_eq!(on.turn("Remember Kenny is my accountant", &db, true).await.reply.as_deref(), Ok("Saved it."));
+        assert_eq!(rows(&db), vec![billed_row("tools", 100, 10, 321), Row { model: FALLBACK.into(), ..billed_row("tools", 150, 5, 400) }]);
+        assert!(on.server.seen().iter().all(|request| request.body.get("model").is_none() && request.body.get("modelId").is_none()), "no request names a model");
     }
 
     /// Mail sorting waits and sends a rate-limited request again (a new id
@@ -3280,6 +3307,7 @@ pub(crate) mod jarvis_wire {
         let db = crate::db::test_database();
         for (reply, error, code) in [
             (Reply::raw(503, "text/html", b"<html>MAIL-CANARY Service Unavailable</html>".to_vec()), "JARVIS AI API error 503: ", Code::ServerError),
+            (Reply::raw(502, "text/html", b"<html>MAIL-CANARY Bad Gateway</html>".to_vec()), "JARVIS AI refused: upstream_failed", Code::Unavailable),
             (Reply::json(429, json!({"message": "MAIL-CANARY too many"})), "JARVIS AI API error 429: ", Code::RateLimited),
             (Reply::json(403, json!({"error": "MAIL-CANARY Kenny owes"})), "JARVIS AI refused: other", Code::Failed),
             (Reply::json(402, json!({"error": {"code": "cap_reached"}})), "JARVIS AI refused: other", Code::Failed),
