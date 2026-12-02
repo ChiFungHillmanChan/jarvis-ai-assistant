@@ -552,8 +552,8 @@ export interface Settled { mutation: Mutation; split: Split; creditCentsE8: numb
 
 /**
  * Settles a request: the allowance first (up to what was fixed at admission), then the held lots in order, and
- * the rest of each hold is released. The lots together are never debited beyond the reservation, and a lot is
- * never debited into credit another request holds.
+ * the rest of each hold is released. The lots together are never debited beyond the reservation, and each held
+ * lot is debited for at most what this request held on it and never below zero.
  *
  * A refund or a lost dispute may have taken credit this request was holding (provisional default 6). The part
  * of the cost its held lots can no longer pay then comes from credit no request is holding, in spend order, and

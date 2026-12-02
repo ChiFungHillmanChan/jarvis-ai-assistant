@@ -605,6 +605,140 @@ test('a stale hold on a refunded lot is swept the same way: the estimate comes f
   assert.equal(apply(state, swept.mutation).debtMicros, 1_000);
 });
 
+// ---- A lot that expires and is refunded while a request holds it (review, model check at 54f2b2f) ----
+
+/**
+ * What must hold for every lot at every step: credit still there, credit refunded and credit that expired without
+ * being refunded never add up to more than was bought. When they did, a refund had been counted against credit
+ * that was still in the lot, and the user later owed, or lost other credit, for credit they never used.
+ */
+function assertNothingCountedTwice(state: any, where: string) {
+  for (const lot of state.lots) {
+    const expiredUnrefunded = lot.expiredMicros - lot.expiredReturnedMicros;
+    assert.ok(lot.remainingMicros >= 0 && expiredUnrefunded >= 0 && lot.refundedMicros >= 0, `${where}: ${lot.lotId} below zero`);
+    assert.ok(lot.remainingMicros + lot.refundedMicros + expiredUnrefunded <= lot.usdMicros, `${where}: ${lot.lotId} counted twice`);
+    assert.ok(lot.unrefundedCents >= 0 && lot.unrefundedCents <= lot.refundedCents && lot.refundedCents <= lot.hkdPaidCents, `${where}: ${lot.lotId} cents`);
+  }
+  assert.ok(state.debtMicros >= 0, `${where}: debt`);
+}
+
+test('a lot expires and is refunded while a request holds it, in either order: the user never owes, or loses other credit, for credit the request did not use', () => {
+  const HOLD = 500_000;
+  const USD = 6_410_256;
+  const boughtAt = new Date('2025-12-02T04:00:00.000Z');
+  // cs_a expires at `now`. The request takes its hold a minute before that.
+  assert.equal(addMonths(boughtAt.toISOString(), 12), now.toISOString());
+  for (const order of ['expire, then refund', 'refund, then expire']) {
+    for (const secondLot of [false, true]) {
+      // HK$50 is the whole lot; HK$49 leaves less in the lot than the request holds; HK$20 leaves more.
+      for (const refundCents of [5_000, 4_900, 2_000]) {
+        for (const billed of [0, 200_000, HOLD]) {
+          for (const end of billed === 0 ? ['settle', 'release'] : ['settle']) {
+            const where = `${order}, second lot ${secondLot}, refund ${refundCents}, billed ${billed}, ${end}`;
+            let state = buy(EMPTY_STATE, 'cs_a', 50, boughtAt);
+            if (secondLot) state = buy(state, 'cs_b', 50, later(-30 * 86_400_000));
+            state = apply(state, planReserve(state, request({ lotMicros: HOLD }), later(-60_000)).mutation);
+            assert.deepEqual(state.reservations[0].holds, [{ lotId: 'cs_a', micros: HOLD }], where);
+            const refund = (at: Date) => { state = apply(state, planRefund(state, refundOf('cs_a', 're_1', refundCents), false, at)); };
+            const expire = (at: Date) => {
+              assert.equal(isExpired(lotOf(state, 'cs_a'), at), true, where);
+              // The held lot is left alone by the expiry job, and no new request can spend it.
+              assert.equal(planExpiry(state, at), null, where);
+              assert.equal(spendableMicros(state, at), secondLot ? lotOf(state, 'cs_b').remainingMicros : 0, where);
+            };
+            if (order === 'expire, then refund') { expire(later(1_000)); refund(later(2_000)); } else { refund(later(-30_000)); expire(later(1_000)); }
+            assertNothingCountedTwice(state, `${where}: after the refund`);
+
+            // The refund took its credit from the lot itself, held or not: nothing is owed and no other credit is touched.
+            const refundMicros = refundCents === 5_000 ? USD : hkdCentsToMicros(refundCents, RATE);
+            const leftInLot = USD - refundMicros;
+            assert.deepEqual([lotOf(state, 'cs_a').remainingMicros, lotOf(state, 'cs_a').refundedMicros, state.debtMicros], [leftInLot, refundMicros, 0], where);
+            if (secondLot) assert.equal(lotOf(state, 'cs_b').remainingMicros, USD, where);
+
+            const at = later(4_000);
+            const ended = end === 'release' ? { mutation: planRelease(state, 'r1', at), split: null } : planSettle(state, 'r1', billed, at);
+            state = apply(state, ended.mutation);
+            assertNothingCountedTwice(state, `${where}: after the request ended`);
+            // What the request used is paid from what the refund left in the lot; only the rest is drawn from the
+            // other lot, or owed when there is none. A request that used nothing costs nothing anywhere.
+            const fromLot = Math.min(billed, leftInLot);
+            const beyondLot = billed - fromLot;
+            assert.deepEqual(
+              [lotOf(state, 'cs_a').remainingMicros, secondLot ? lotOf(state, 'cs_b').remainingMicros : null, state.debtMicros, state.reservations],
+              [leftInLot - fromLot, secondLot ? USD - beyondLot : null, secondLot ? 0 : beyondLot, []], where);
+            if (ended.split) assert.deepEqual([ended.split.topupMicros, ended.split.debtMicros, ended.split.unfundedMicros], [secondLot ? billed : fromLot, secondLot ? 0 : beyondLot, 0], where);
+            if (billed === 0) assert.deepEqual([ended.mutation.history, ended.mutation.notices, ended.mutation.flags], [[], [], []], where);
+
+            // The expiry job then zeroes what is left in the lot, once, and it touches nothing else.
+            const debtBefore = state.debtMicros;
+            while (true) { const expired = planExpiry(state, later(5_000)); if (!expired) break; state = apply(state, expired); }
+            assertNothingCountedTwice(state, `${where}: after the expiry job`);
+            assert.deepEqual([lotOf(state, 'cs_a').remainingMicros, lotOf(state, 'cs_a').expiredMicros, state.debtMicros], [0, leftInLot - fromLot, debtBefore], where);
+            if (secondLot) assert.equal(lotOf(state, 'cs_b').remainingMicros, USD - beyondLot, where);
+            // Every micro of the lot is accounted for once: refunded, used by the request, or expired.
+            assert.equal(refundMicros + fromLot + lotOf(state, 'cs_a').expiredMicros, USD, where);
+          }
+        }
+      }
+    }
+  }
+});
+
+test('credit a refund removed from under a hold never counts below zero, and is not taken a second time from the free credit of other lots', () => {
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = buy(state, 'cs_b', 50, later(1_000));
+  state = apply(state, planReserve(state, request({ lotMicros: 500_000 }), later(2_000)).mutation);
+  state = apply(state, planRefund(state, refundOf('cs_a'), false, later(3_000)));
+  // cs_a holds 500,000 and has nothing: it counts as zero, and all of cs_b is still free.
+  assert.deepEqual([lotOf(state, 'cs_a').remainingMicros, state.reservations[0].holds], [0, [{ lotId: 'cs_a', micros: 500_000 }]]);
+  assert.equal(balanceMicros(state, later(4_000)), 6_410_256);
+  assert.equal(spendableMicros(state, later(4_000)), 6_410_256);
+  // A second request can reserve cs_b whole, and not a micro more; it holds nothing on the emptied lot.
+  assert.deepEqual(planReserve(state, request({ requestId: 'r2', lotMicros: 6_410_257 }), later(4_000)), { ok: false, code: 'insufficient_credit', balanceMicros: 6_410_256, requiredMicros: 6_410_257 });
+  const second = planReserve(state, request({ requestId: 'r2', lotMicros: 6_410_256 }), later(4_000));
+  assert.deepEqual(second.reservation.holds, [{ lotId: 'cs_b', micros: 6_410_256 }]);
+  const both = apply(state, second.mutation);
+  assert.equal(spendableMicros(both, later(5_000)), 0);
+  // A partial refund that leaves less than is held: the lot counts as zero free credit, never as a negative amount.
+  let partial = buy(EMPTY_STATE, 'cs_a', 50);
+  partial = buy(partial, 'cs_b', 50, later(1_000));
+  partial = apply(partial, planReserve(partial, request({ lotMicros: 500_000 }), later(2_000)).mutation);
+  partial = apply(partial, planRefund(partial, refundOf('cs_a', 're_1', 4_900), false, later(3_000)));
+  assert.deepEqual([lotOf(partial, 'cs_a').remainingMicros, spendableMicros(partial, later(4_000)), balanceMicros(partial, later(4_000))], [128_205, 6_410_256, 6_410_256 + 128_205]);
+  assert.deepEqual(planReserve(partial, request({ requestId: 'r2', lotMicros: 6_410_256 }), later(4_000)).reservation.holds, [{ lotId: 'cs_b', micros: 6_410_256 }]);
+
+  // What follows from that: the first request's shortfall is drawn only from credit that is free when it settles.
+  // Here the second request holds all of cs_b, so the first request's cost is owed for a moment, and it is paid
+  // the moment the second request gives back what it did not use.
+  const first = planSettle(both, 'r1', 200_000, later(6_000));
+  assert.deepEqual([first.split.topupMicros, first.split.debtMicros, first.mutation.debtMicros], [0, 200_000, 200_000]);
+  const owing = apply(both, first.mutation);
+  const last = planSettle(owing, 'r2', 100_000, later(7_000));
+  const done = apply(owing, last.mutation);
+  assert.deepEqual([done.debtMicros, lotOf(done, 'cs_b').remainingMicros, done.reservations], [0, 6_410_256 - 100_000 - 200_000, []]);
+  assert.deepEqual(last.mutation.history.map((line: any) => [line.kind, line.usdMicros, line.lotId]), [['debt_settlement', 200_000, 'cs_b']]);
+  // Settled in the other order, nothing is ever owed, and the end is the same.
+  const lastFirst = apply(both, planSettle(both, 'r2', 100_000, later(6_000)).mutation);
+  const firstLast = planSettle(lastFirst, 'r1', 200_000, later(7_000));
+  assert.deepEqual([firstLast.split.topupMicros, firstLast.split.debtMicros, lotOf(apply(lastFirst, firstLast.mutation), 'cs_b').remainingMicros], [200_000, 0, 6_410_256 - 300_000]);
+});
+
+test('a release after the refund gives back only what is still in the lot, and pays a debt with it before anyone can spend it', () => {
+  // HK$49 of HK$50 refunded under a hold of 500,000: 128,205 is left in the lot.
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = apply(state, planReserve(state, request({ lotMicros: 500_000 }), later(1_000)).mutation);
+  state = apply(state, planRefund(state, refundOf('cs_a', 're_1', 4_900), false, later(2_000)));
+  assert.equal(spendableMicros(state, later(3_000)), 0);
+  const released = planRelease(state, 'r1', later(3_000));
+  // The lot is not written: releasing a hold creates no credit.
+  assert.deepEqual([released.lots, released.release, released.debtMicros, released.history], [[], ['r1'], 0, []]);
+  const after = apply(state, released);
+  assert.deepEqual([lotOf(after, 'cs_a').remainingMicros, spendableMicros(after, later(3_000))], [128_205, 128_205]);
+  // With a debt on the account, the released credit pays it first.
+  const owing = planRelease({ ...state, debtMicros: 100_000 }, 'r1', later(3_000));
+  assert.deepEqual([owing.debtMicros, owing.lots.map((lot: any) => [lot.lotId, lot.remainingMicros]), owing.history.map((line: any) => [line.kind, line.usdMicros])], [0, [['cs_a', 28_205]], [['debt_settlement', 100_000]]]);
+});
+
 test('two requests hold one lot: settling one never takes the credit the other holds', () => {
   // r1 holds US$0.10 of cs_a; r2 holds the last US$0.03 of cs_a and US$0.07 of cs_b.
   let state = setRemaining(buy(EMPTY_STATE, 'cs_a', 50), 'cs_a', 130_000);
@@ -639,7 +773,7 @@ test('a debt is paid from released credit up to the debt and no further', () => 
   assert.deepEqual([paid.lots.map((lot: any) => [lot.lotId, lot.remainingMicros]), paid.debtMicros], [[['cs_a', 0], ['cs_b', 35_000]], 0]);
 });
 
-test('no order of purchases, holds, refunds, lost disputes, settlements, releases, sweeps and expiry creates credit, loses a debt or takes a lot below zero', () => {
+test('no order of purchases, holds, refunds, failed and re-issued refunds, lost disputes, settlements, releases, sweeps and expiry creates credit, loses a debt, takes a lot below zero, spends refunded credit or leaves a debt for credit that was never used', () => {
   // A fixed pseudo-random sequence per seed, so a failure can be replayed.
   for (let seed = 1; seed <= 300; seed++) {
     let n = seed * 2_654_435_761 % 4_294_967_296;
@@ -648,24 +782,38 @@ test('no order of purchases, holds, refunds, lost disputes, settlements, release
     let clock = now.getTime();
     // Totals taken from what the planners report, to compare with the state at every step.
     const totals = { bought: 0, spent: 0, refundedFromLots: 0, expired: 0, debtRecorded: 0, debtPaid: 0 };
+    // HK cents the customer got back per lot, as Stripe has them: refunds that succeeded and did not fail, and lost disputes.
     const refundCents: Record<string, number> = {};
+    // Where each lot's credit went, from what the planners report: requests, refunds, debts and expiry.
+    const went: Record<string, { spent: number; refunded: number; debtPaid: number; expired: number }> = {};
+    const of = (lotId: string) => (went[lotId] ??= { spent: 0, refunded: 0, debtPaid: 0, expired: 0 });
+    // Refunds that were applied and can still fail.
+    const live: any[] = [];
     let ids = 0;
     const track = (mutation: any, split?: any) => {
       if (!mutation) return;
       for (const entry of mutation.history) {
         if (entry.kind === 'purchase') totals.bought += entry.usdMicros;
-        if (entry.kind === 'expiry') totals.expired += entry.usdMicros;
+        if (entry.kind === 'expiry') { totals.expired += entry.usdMicros; of(entry.lotId).expired += entry.usdMicros; }
         if (entry.kind === 'debt') totals.debtRecorded += entry.usdMicros;
-        if (entry.kind === 'debt_settlement') totals.debtPaid += entry.usdMicros;
-        if (entry.kind === 'refund_shortfall') totals.refundedFromLots += entry.usdMicros;
+        if (entry.kind === 'debt_settlement') { totals.debtPaid += entry.usdMicros; of(entry.lotId).debtPaid += entry.usdMicros; }
+        if (entry.kind === 'refund_shortfall') { totals.refundedFromLots += entry.usdMicros; of(entry.lotId).refunded += entry.usdMicros; }
       }
       if (mutation.refund) {
         const refund = mutation.refund;
         totals.refundedFromLots += refund.fromLotMicros;
+        of(refund.lotId).refunded += refund.fromLotMicros;
         // Every micro of a refund is accounted for: from the lot, from its expired credit, from other lots, or owed.
         assert.equal(refund.usdMicros, refund.fromLotMicros + refund.fromExpiredMicros + refund.fromOtherLotsMicros + refund.debtMicros, `seed ${seed}: refund`);
+        // Other credit is taken, or a debt recorded, only once the lot's own credit is used up: never for credit still in it.
+        const own = mutation.lots.find((lot: any) => lot.lotId === refund.lotId);
+        if (refund.fromOtherLotsMicros + refund.debtMicros > 0) assert.deepEqual([own.remainingMicros, own.expiredMicros - own.expiredReturnedMicros], [0, 0], `seed ${seed}: refund beyond the lot`);
+        if (refund.kind === 'refund') live.push(refund);
       }
-      if (split) totals.spent += split.topupMicros;
+      if (split) {
+        totals.spent += split.topupMicros;
+        for (const paid of split.lots) of(paid.lotId).spent += paid.micros;
+      }
       state = apply(state, mutation);
     };
     for (let step = 0; step < 40; step++) {
@@ -674,7 +822,7 @@ test('no order of purchases, holds, refunds, lost disputes, settlements, release
       const before = lotsOf(state);
       const lot = state.lots.length > 0 ? state.lots[pick(state.lots.length)] : null;
       const held = state.reservations.length > 0 ? state.reservations[pick(state.reservations.length)] : null;
-      const action = pick(10);
+      const action = pick(12);
       if (action <= 1 || !lot) {
         track(planPurchase(state, { lotId: `cs_${ids++}`, paymentIntentId: null, hkdPaidCents: [5_000, 10_000, 20_000][pick(3)], rateE4: RATE, purchasedAt: at.toISOString(), expiryMonths: 12 }, at));
       } else if (action <= 3) {
@@ -689,21 +837,47 @@ test('no order of purchases, holds, refunds, lost disputes, settlements, release
         assert.ok(settled.split.topupMicros + settled.split.debtMicros <= held.totalMicros, `seed ${seed}: never more than was held`);
         track(settled.mutation, settled.split);
       } else if (action === 6 && held) {
-        if (pick(2) === 0) track(planRelease(state, held.requestId, at));
-        else {
-          const swept = planSweep(state, held.requestId, pick(20_000), 15_000, new Date(Math.max(clock, Date.parse(held.createdAt) + STALE_RESERVATION_MS)));
+        const stale = new Date(Math.max(clock, Date.parse(held.createdAt) + STALE_RESERVATION_MS));
+        const way = pick(3);
+        if (way === 0) track(planRelease(state, held.requestId, at));
+        else if (way === 1) {
+          const swept = planSweep(state, held.requestId, pick(20_000), 15_000, stale);
+          track(swept.mutation, swept.split);
+        } else {
+          // The request finished, could not be settled, and its real cost was kept with the hold: the sweep settles at that cost.
+          const billedMicros = pick(held.totalMicros + held.allowanceMicros + 200_000);
+          state = { ...state, reservations: state.reservations.map((r: any) => (r.requestId === held.requestId ? { ...r, knownCost: { billedMicros } } : r)) };
+          const swept = planSweep(state, held.requestId, pick(20_000), 15_000, stale);
+          assert.deepEqual([swept.split, swept.mutation.flags.filter((f: any) => f.kind === 'stale_reservation')], [planSettle(state, held.requestId, billedMicros, stale).split, []], `seed ${seed}: kept cost`);
           track(swept.mutation, swept.split);
         }
       } else if (action === 7) {
         track(planExpiry(state, at));
+      } else if (action === 10 && live.length > 0) {
+        // Stripe reports that a refund already applied has failed: nothing is given back, and the cents are noted on the lot.
+        const [record] = live.splice(pick(live.length), 1);
+        const debt = state.debtMicros;
+        const failed = planRefundFailed(state, record, 'failed', at);
+        refundCents[record.lotId] -= record.hkdCents;
+        track(failed);
+        assert.deepEqual([state.debtMicros, lotsOf(state)], [debt, before], `seed ${seed}: a failed refund moves no credit`);
+        assert.equal(planRefundFailed(state, { ...record, failedAt: at.toISOString() }, 'failed', at), null);
       } else {
+        // A refund or a lost dispute, never for more in all than Stripe would allow: what was paid less what was returned.
+        // After a failure this is also how a refund is issued again, for the same amount, more or less.
         const room = lot.hkdPaidCents - (refundCents[lot.lotId] ?? 0);
         if (room > 0) {
           const hkdCents = pick(3) === 0 ? room : 1 + pick(room);
           refundCents[lot.lotId] = (refundCents[lot.lotId] ?? 0) + hkdCents;
           const refundId = `re_${ids++}`;
-          if (action === 8) track(planRefund(state, { refundId, kind: 'refund', lotId: lot.lotId, hkdCents }, false, at));
-          else track(planDisputeClosed(state, { disputeId: refundId, lotId: lot.lotId, hkdCents, outcome: 'lost' }, null, false, at));
+          const noted = lot.unrefundedCents;
+          const planned = action === 9
+            ? planDisputeClosed(state, { disputeId: refundId, lotId: lot.lotId, hkdCents, outcome: 'lost' }, null, false, at)
+            : planRefund(state, { refundId, kind: 'refund', lotId: lot.lotId, hkdCents }, false, at);
+          // Cents a failed refund already removed are used first; credit is removed only for the cents beyond them.
+          assert.deepEqual([planned.refund.reusedCents, planned.refund.countedCents, planned.flags.filter((f: any) => f.kind === 'refund_exceeds_purchase')], [Math.min(hkdCents, noted), hkdCents, []], `seed ${seed}: reuse`);
+          if (hkdCents <= noted) assert.equal(planned.refund.usdMicros, 0, `seed ${seed}: nothing taken twice`);
+          track(planned);
         }
       }
       const where = `seed ${seed} step ${step}`;
@@ -716,6 +890,20 @@ test('no order of purchases, holds, refunds, lost disputes, settlements, release
       assert.ok(Number.isSafeInteger(state.debtMicros) && state.debtMicros >= 0, `${where}: debt`);
       assert.equal(sum(state), totals.bought - totals.spent - totals.refundedFromLots - totals.expired - totals.debtPaid, `${where}: credit`);
       assert.equal(state.debtMicros, totals.debtRecorded - totals.debtPaid, `${where}: debt total`);
+      for (const current of state.lots) {
+        // Lot by lot, every micro bought is in the lot or went to exactly one place. A hold that spent credit a
+        // refund had already removed would count that credit twice here.
+        const gone = of(current.lotId);
+        assert.equal(current.usdMicros, current.remainingMicros + gone.spent + gone.refunded + gone.debtPaid + gone.expired, `${where}: ${current.lotId} accounted for`);
+        assert.equal(current.expiredMicros, gone.expired, `${where}: ${current.lotId} expired`);
+        // The cents counted as refunded are the cents the customer got back plus the cents a failed refund removed.
+        assert.equal(current.refundedCents - current.unrefundedCents, refundCents[current.lotId] ?? 0, `${where}: ${current.lotId} cents returned`);
+        assert.equal(current.refundedMicros, current.refundedCents === current.hkdPaidCents ? current.usdMicros : hkdCentsToMicros(current.refundedCents, current.rateE4), `${where}: ${current.lotId} refunded micros`);
+      }
+      // No debt for credit the user never used: refunded, remaining and expired credit never overlap in a lot.
+      assertNothingCountedTwice(state, where);
+      // A debt never stands beside credit that could pay it.
+      if (state.debtMicros > 0) assert.equal(spendableMicros(state, at), 0, `${where}: a debt beside free credit`);
     }
   }
 });
