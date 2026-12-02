@@ -1,7 +1,9 @@
 import IntegrationConnection from "../components/IntegrationConnection";
+import ReconnectGoogle from "../components/ReconnectGoogle";
+import { useMailboxConnect } from "../hooks/useMailboxConnect";
 import { useUiLocale } from '../i18n';
 import { useCallback, useEffect, useRef, useState } from "react";
-import { googleStatus } from "../lib/commands";
+import { googleAccounts, type GoogleAccounts } from "../lib/commands";
 import { connectionsChanged } from "../lib/connections";
 import { mailWorkspace, type MailAccount } from "../lib/mail";
 import { useWorkspace } from "./WorkspaceContext";
@@ -25,7 +27,7 @@ export default function ConnectionsPage() {
   const openSettings = (section: "google" | "cloud") => settings.openSettings(section === 'google' ? 'connections' : 'advanced-cloud');
   const cloudLabel = sectionLabel('advanced-cloud', text);
   const [accounts, setAccounts] = useState<MailAccount[] | null>(null);
-  const [assistantGoogle, setAssistantGoogle] = useState<boolean | null>(null);
+  const [assistantGoogle, setAssistantGoogle] = useState<GoogleAccounts["main"]["state"] | null>(null);
   const [mailError, setMailError] = useState(false);
   const [googleError, setGoogleError] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -36,12 +38,12 @@ export default function ConnectionsPage() {
     if (pending.current) return;
     pending.current = true;
     setRefreshing(true);
-    const [mail, google] = await Promise.allSettled([mailWorkspace(), googleStatus()]);
+    const [mail, google] = await Promise.allSettled([mailWorkspace(), googleAccounts()]);
     if (mounted.current) {
       // A failed status check is unknown, never an assumed disconnected account.
       setAccounts(mail.status === "fulfilled" ? mail.value.accounts : null);
       setMailError(mail.status === "rejected");
-      setAssistantGoogle(google.status === "fulfilled" ? google.value : null);
+      setAssistantGoogle(google.status === "fulfilled" ? google.value.main.state : null);
       setGoogleError(google.status === "rejected");
       setRefreshing(false);
     }
@@ -52,6 +54,9 @@ export default function ConnectionsPage() {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+
+  // Reconnect on a disconnected mailbox: Google opens on that account.
+  const mailbox = useMailboxConnect(text, refresh);
 
   // Tabs stay mounted. Re-read native status when this tab is visited again.
   const active = state.tabs.find((tab) => tab.id === state.activeId)?.view === "connections";
@@ -100,10 +105,14 @@ export default function ConnectionsPage() {
                 <span className={`connections-status${account.connected ? " is-connected" : ""}`}>
                   {account.connected ? text("Connected", "已連接") : text("Disconnected · Local copies kept", "已斷開 · 本機副本保留")}
                 </span>
+                {!account.connected && <button disabled={mailbox.connecting} onClick={() => { void mailbox.connect(account); }}>{text("Reconnect", "重新連接")}</button>}
               </li>
             ))}
           </ul>
         )}
+        {mailbox.connecting && <p className="connections-message" role="status">{text("Finish signing in in your browser. If you closed the Google tab, choose Cancel.", "請在瀏覽器完成登入。如已關閉 Google 登入分頁，請按「取消 Google 登入」。")} <button onClick={mailbox.cancel}>{text("Cancel Google sign-in", "取消 Google 登入")}</button></p>}
+        {mailbox.notice && <p className="connections-message" role="status">{mailbox.notice}</p>}
+        {mailbox.error && <p role="alert" className="connections-message connections-error">{mailbox.error}</p>}
         <p className="connections-message">{text('Sync, add or disconnect accounts in Mail. Disconnecting keeps local copies; deleting an account is a separate action.', '可以在郵件頁同步、加入或中斷帳戶連接。中斷連接會保留本機副本；刪除帳戶則屬另一項操作。')}</p>
       </section>
 
@@ -117,9 +126,13 @@ export default function ConnectionsPage() {
         </div>
         {googleError ? (
           <p role="alert" className="connections-message connections-error">{text('Could not read Assistant Google status. Refresh to try again.', '未能讀取助手 Google 狀態。請重新整理再試。')}</p>
+        ) : assistantGoogle === "reconnect" ? (
+          <p className="connections-message" role="alert">
+            {text("Google no longer accepts this connection. Reconnect to keep using mail tools, Calendar and briefings.", "Google 已不接受此連接。請重新連接，以繼續使用郵件工具、日曆及簡報。")} <ReconnectGoogle onDone={() => { void refresh(); }} />
+          </p>
         ) : (
           <p className="connections-message" role="status">
-            {assistantGoogle === null ? text("Loading Google status…", "正在載入 Google 狀態…") : assistantGoogle ? text("Google is connected for Assistant and Calendar.", "Google 已連接至助手及日曆。") : text("Google is not connected for Assistant and Calendar.", "Google 尚未連接至助手及日曆。")}
+            {assistantGoogle === null ? text("Loading Google status…", "正在載入 Google 狀態…") : assistantGoogle === "connected" ? text("Google is connected for Assistant and Calendar.", "Google 已連接至助手及日曆。") : text("Google is not connected for Assistant and Calendar.", "Google 尚未連接至助手及日曆。")}
           </p>
         )}
         <p className="connections-message">{text('Open Settings → Connections to connect, switch or disconnect this account.', '請在「設定 → 連接」連接、切換或中斷此帳戶。')}</p>

@@ -7,6 +7,8 @@ import { useTauriCommand } from "../hooks/useTauriCommand";
 import type { CalendarEventView, Task } from "../lib/types";
 import { listen } from "@tauri-apps/api/event";
 import { createEvent, getTasks, syncCalendar } from "../lib/commands";
+import { isGoogleRevoked } from "../lib/google-reconnect";
+import ReconnectGoogle from "../components/ReconnectGoogle";
 import { useWorkspaceValue } from "../workspace/WorkspaceContext";
 import "./tool-pages.css";
 import { useUiLocale } from "../i18n";
@@ -141,7 +143,10 @@ export default function CalendarPage() {
         <button className="tool-button" onClick={sync} disabled={syncing}>{syncing ? text("Syncing…", "同步中…") : text("Sync calendar", "同步日曆")}</button>
       </div>
     </header>
-    {(loadError || actionError || notice) && <div className={loadError || actionError ? "tool-alert tool-alert--error" : "tool-alert"} role={loadError || actionError ? "alert" : "status"}>{actionError || loadError || notice}</div>}
+    {(loadError || actionError || notice) && <div className={loadError || actionError ? "tool-alert tool-alert--error" : "tool-alert"} role={loadError || actionError ? "alert" : "status"}>{isGoogleRevoked(actionError)
+      // Google refused the main account's grant: reconnect it here, then sync again.
+      ? <>{text("Google no longer accepts this connection. Reconnect to sync your calendar.", "Google 已不接受此連接。請重新連接，以同步日曆。")} <ReconnectGoogle onDone={() => { void sync(); }} /></>
+      : actionError || loadError || notice}</div>}
     <div className="cal-layout">
       <section className="tool-panel cal-main" aria-busy={visible.loading}>
         {view === "month"
