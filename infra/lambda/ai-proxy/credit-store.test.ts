@@ -112,7 +112,7 @@ test('a settlement writes its usage rows with the debit or not at all, and settl
   assert.deepEqual([state.lots[0].remainingMicros, state.reservations.length], [6_410_256, 1]);
 
   db.delete({ TableName: 'usage', Key: { userId: 'u1', sk: 'row' } });
-  assert.deepEqual(await settleCredit(store, 'u1', 'r1', 200_000, now, usage), { allowanceMicros: 0, topupMicros: 200_000, unfundedMicros: 0, lots: [{ lotId: 'cs_a', micros: 200_000 }] });
+  assert.deepEqual(await settleCredit(store, 'u1', 'r1', 200_000, now, usage), { allowanceMicros: 0, topupMicros: 200_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 200_000 }] });
   assert.equal(await settleCredit(store, 'u1', 'r1', 200_000, now, usage), null);
   state = await loadState(store, 'u1');
   assert.deepEqual([state.lots[0].remainingMicros, state.reservations.length], [6_210_256, 0]);
@@ -237,7 +237,7 @@ test('the sweep finds a stale hold in the index, charges the estimate with its u
   assert.equal(await sweepReservation(store, 'u1', 'r1', early, estimate), null);
   const at = later(STALE_RESERVATION_MS);
   assert.deepEqual(await reservationsBefore(store, new Date(at.getTime() - STALE_RESERVATION_MS), 25), [{ userId: 'u1', id: 'r1' }]);
-  assert.deepEqual(await sweepReservation(store, 'u1', 'r1', at, estimate), { allowanceMicros: 0, topupMicros: 900, unfundedMicros: 0, lots: [{ lotId: 'cs_a', micros: 900 }] });
+  assert.deepEqual(await sweepReservation(store, 'u1', 'r1', at, estimate), { allowanceMicros: 0, topupMicros: 900, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 900 }] });
   assert.equal(await sweepReservation(store, 'u1', 'r1', at, estimate), null);
   assert.deepEqual(db.item('usage', { userId: 'u1', sk: 'r1' }), { userId: 'u1', sk: 'r1', estimated: true, topupMicros: 900 });
   const state = await loadState(store, 'u1');

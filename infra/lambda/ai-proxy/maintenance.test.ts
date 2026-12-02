@@ -45,7 +45,7 @@ test('a stale hold is charged its input estimate and no output, recorded as esti
   assert.deepEqual(usage, {
     userId: 'u1', sk: `${start.toISOString()}#r-stale`, requestId: 'r-stale', ts: start.toISOString(), periodKey: 'm2026-12', workload: 'chat',
     modelId: 'qwen.qwen3-32b-v1:0', region: 'ap-northeast-1', inputTokens: 1_000, outputTokens: 0, costMicros: 180, billedMicros: 360,
-    status: 'error', latencyMs: 0, appVersion: '0.6.0', allowanceMicros: 0, topupMicros: 360, unfundedMicros: 0, estimated: true,
+    status: 'error', latencyMs: 0, appVersion: '0.6.0', allowanceMicros: 0, topupMicros: 360, unfundedMicros: 0, debtMicros: 0, estimated: true,
     // The most this request could have been billed is 16,566 micros; 360 was charged.
     absorbedMaxMicros: 16_206,
   });

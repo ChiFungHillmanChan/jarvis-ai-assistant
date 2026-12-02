@@ -128,18 +128,21 @@ export interface HistoryEntry {
   sourceId: string;
 }
 
-export type NoticeKind = 'refund' | 'refund_failed' | 'expiry' | 'dispute_opened' | 'dispute_won' | 'dispute_lost';
+export type NoticeKind = 'refund' | 'refund_failed' | 'debt' | 'expiry' | 'dispute_opened' | 'dispute_won' | 'dispute_lost';
 
 export interface Notice {
   kind: NoticeKind;
   at: string;
   ref: string;
   lotId: string | null;
-  /** Refunded, expired or disputed amount; for `refund_failed`, the refund that did not reach the customer. */
+  /**
+   * Refunded, expired or disputed amount; for `refund_failed`, the refund that did not reach the customer; for
+   * `debt`, the amount now owed for a request that finished after its credit was refunded.
+   */
   hkdCents: number;
   /** Refunds only: credit already used from that purchase that was taken from the rest of the balance. */
   takenHkdCents: number;
-  /** Refunds only: what could not be taken and is now owed. */
+  /** Refunds and `debt`: what could not be taken and is now owed. */
   debtMicros: number;
   debtHkdCents: number;
 }
@@ -207,7 +210,8 @@ export interface Mutation {
  *   3. beyondHold                   cost past what was held is never taken from a lot and never becomes a debt
  *   4. lotRateE4                    a lot takes the rate in the settings when its payment is processed
  *   5. holdBesideAllowance          with allowance left, a request is admitted on whatever credit there is
- *   6. refundTakeable               a refund leaves credit that a request in flight is holding
+ *   6. refundTakeable, shortOfHold  a refund takes credit whatever requests in flight hold; what such a request
+ *                                   then lacks when it settles comes from free credit, and the rest is owed
  */
 
 /**
@@ -252,12 +256,25 @@ export function holdBesideAllowance(maxCostMicros: number, allowanceMicros: numb
 }
 
 /**
- * Provisional default 6. What a refund may take from a lot: its credit less what requests in flight are holding.
- * A held amount stays with its request; whatever that request does not use pays the debt when it settles.
- * Not built: taking held credit at once, which would leave a request in flight without the credit it was promised.
+ * Provisional default 6, at the refund. What a refund or a lost dispute may take from a lot: all the credit it
+ * has, whether or not a request in flight is holding it. The refund's figures are therefore exact when they are
+ * written, and nobody is locked out while a hold clears.
+ * Not built: leaving held credit alone and recording the shortfall as a debt when the refund is applied. The
+ * first build did that; it overstated the notice and the debt until the request settled.
  */
-export function refundTakeable(remainingMicros: number, heldMicros: number): number {
-  return Math.max(0, remainingMicros - heldMicros);
+export function refundTakeable(remainingMicros: number, _heldMicros: number): number {
+  return remainingMicros;
+}
+
+/**
+ * Provisional default 6, at the settlement. A request finds that the lots it held can no longer pay
+ * `missingMicros` of its cost, because a refund or a lost dispute took the credit meanwhile. That part comes
+ * from credit no request is holding, and whatever is still missing is owed by the user.
+ * Not built: JARVIS absorbing it, or taking credit that another request in flight is holding.
+ */
+export function shortOfHold(missingMicros: number, freeMicros: number): { fromFreeMicros: number; debtMicros: number } {
+  const fromFreeMicros = Math.min(missingMicros, freeMicros);
+  return { fromFreeMicros, debtMicros: missingMicros - fromFreeMicros };
 }
 
 /** Whole numbers only, compared as instants: both come from toISOString, but a hand-written row must not misorder. */
@@ -468,40 +485,77 @@ export interface Split {
   topupMicros: number;
   /** Cost beyond what was held, for a request with no allowance: absorbed by JARVIS, charged to nobody, and flagged. */
   unfundedMicros: number;
+  /** Held cost that no lot could pay, because a refund or a lost dispute took the credit meanwhile: owed by the user. */
+  debtMicros: number;
+  /** What each lot paid; one entry per lot. */
   lots: Hold[];
 }
 
 /**
  * Settles a request: the allowance first (up to what was fixed at admission), then the held lots in order, and
- * the rest of each hold is released. A lot is never debited beyond its hold. Returns null when the reservation
- * no longer exists (already settled, released or swept).
+ * the rest of each hold is released. The lots together are never debited beyond the reservation, and a lot is
+ * never debited into credit another request holds.
+ *
+ * A refund or a lost dispute may have taken credit this request was holding (provisional default 6). The part
+ * of the cost its held lots can no longer pay then comes from credit no request is holding, in spend order, and
+ * whatever is still missing becomes a debt with its own ledger line, notice and flag.
+ *
+ * Returns null when the reservation no longer exists (already settled, released or swept).
  */
 export function planSettle(state: CreditState, requestId: string, billedMicros: number, now: Date): { mutation: Mutation; split: Split } | null {
   const reservation = state.reservations.find(r => r.requestId === requestId);
   if (!reservation) return null;
   whole(billedMicros, 'billedMicros');
+  const at = now.toISOString();
   const draft = new Draft(state);
   const fromAllowance = Math.min(billedMicros, reservation.allowanceMicros);
   let left = Math.min(billedMicros - fromAllowance, reservation.totalMicros);
   const beyond = billedMicros - fromAllowance - left;
-  const lots: Hold[] = [];
+  const paid = new Map<string, number>();
+  const debit = (lotId: string, micros: number): void => {
+    draft.edit(lotId).remainingMicros -= micros;
+    paid.set(lotId, (paid.get(lotId) ?? 0) + micros);
+    left -= micros;
+  };
+  /** The first held lot that could not pay its part: the debt, if there is one, is recorded against it. */
+  let shortLot: Lot | null = null;
   for (const hold of reservation.holds) {
     if (left === 0) break;
-    const lot = draft.edit(hold.lotId);
-    const take = Math.min(left, hold.micros, lot.remainingMicros);
-    if (take === 0) continue;
-    lot.remainingMicros -= take;
-    lots.push({ lotId: hold.lotId, micros: take });
-    left -= take;
+    const lot = draft.peek(hold.lotId)!;
+    const wanted = Math.min(left, hold.micros);
+    const take = Math.min(wanted, lot.remainingMicros);
+    if (take < wanted) shortLot ??= lot;
+    if (take > 0) debit(lot.lotId, take);
   }
-  const topupMicros = lots.reduce((sum, hold) => sum + hold.micros, 0);
-  // `left` is above 0 only if a held lot no longer has the credit, which no planner allows. It is never charged.
-  const overAllowance = beyondHold(beyond, reservation.allowanceMicros).allowanceMicros;
-  const unfundedMicros = billedMicros - fromAllowance - overAllowance - topupMicros;
-  if (unfundedMicros > 0) draft.flags.push({ kind: 'unfunded_spend', ref: requestId, at: now.toISOString(), details: { requestId, billedMicros, heldMicros: reservation.totalMicros, unfundedMicros } });
+  // From here the request holds nothing, so what its own holds did not use counts as free credit.
   draft.drop(requestId);
+  let debtMicros = 0;
+  if (left > 0 && shortLot) {
+    const free = draft.free(now);
+    const short = shortOfHold(left, free.reduce((sum, entry) => sum + entry.micros, 0));
+    let fromFree = short.fromFreeMicros;
+    for (const { lot, micros } of free) {
+      if (fromFree === 0) break;
+      const take = Math.min(fromFree, micros);
+      debit(lot.lotId, take);
+      fromFree -= take;
+    }
+    debtMicros = short.debtMicros;
+    left -= debtMicros;
+    if (debtMicros > 0) {
+      const hkdCents = microsToHkdCents(debtMicros, shortLot.rateE4);
+      draft.debtMicros += debtMicros;
+      draft.history.push({ kind: 'debt', at, ref: requestId, lotId: shortLot.lotId, usdMicros: debtMicros, hkdCents, sourceId: requestId });
+      draft.notices.push({ kind: 'debt', at, ref: requestId, lotId: shortLot.lotId, hkdCents, takenHkdCents: 0, debtMicros, debtHkdCents: hkdCents });
+      draft.flags.push({ kind: 'debt_recorded', ref: requestId, at, details: { requestId, lotId: shortLot.lotId, debtMicros } });
+    }
+  }
+  const lots: Hold[] = [...paid].map(([lotId, micros]) => ({ lotId, micros }));
+  const topupMicros = lots.reduce((sum, hold) => sum + hold.micros, 0);
+  const over = beyondHold(beyond, reservation.allowanceMicros);
+  if (over.absorbedMicros > 0) draft.flags.push({ kind: 'unfunded_spend', ref: requestId, at, details: { requestId, billedMicros, heldMicros: reservation.totalMicros, unfundedMicros: over.absorbedMicros } });
   draft.payDebt(now, requestId);
-  return { mutation: draft.finish(), split: { allowanceMicros: fromAllowance + overAllowance, topupMicros, unfundedMicros, lots } };
+  return { mutation: draft.finish(), split: { allowanceMicros: fromAllowance + over.allowanceMicros, topupMicros, unfundedMicros: over.absorbedMicros, debtMicros, lots } };
 }
 
 /** Releases a request's hold without charging anything (the model was never reached, or it produced nothing). */
@@ -577,8 +631,8 @@ export interface Deduction {
 /**
  * Removes the credit a refund (or a lost dispute) paid back, converted at the lot's own rate. From the lot
  * first; what the lot no longer has comes from the user's other lots, earliest expiry first; what is still
- * missing becomes a debt. Credit a request in flight is holding is left alone: if that request does not use
- * it, it pays the debt when the request settles.
+ * missing becomes a debt. Credit is taken whether or not a request in flight is holding it (provisional
+ * default 6): such a request is dealt with when it settles.
  */
 function deduct(draft: Draft, deduction: Deduction, now: Date): void {
   const at = now.toISOString();

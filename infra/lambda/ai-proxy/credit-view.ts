@@ -25,11 +25,11 @@ export interface NoticeView {
   kind: NoticeKind;
   at: string;
   lot_id: string | null;
-  /** The amount refunded, expired or disputed. */
+  /** The amount refunded, expired or disputed; for `debt`, the amount owed. */
   hkd: string;
   /** Refunds: credit already used from that purchase that was taken from the rest of the balance. */
   taken_hkd: string;
-  /** Refunds: what could not be taken and is owed. */
+  /** Refunds and `debt`: what could not be taken and is owed. */
   debt_usd_micros: number;
   debt_hkd: string;
 }
@@ -122,6 +122,8 @@ export interface UsageView {
   funding_source: FundingSource;
   allowance_usd_micros: number;
   topup_usd_micros: number;
+  /** Cost the user owes: the credit held for the request was refunded before it finished. Part of `debt_usd_micros` in GET /me. */
+  debt_usd_micros: number;
   /** True when the request never finished and was charged an estimate. */
   estimated: boolean;
 }
@@ -131,12 +133,15 @@ export function usageView(row: Record<string, unknown>): UsageView {
   const billed = count(row.billedMicros);
   const topup = count(row.topupMicros);
   const allowance = row.allowanceMicros === undefined ? billed : count(row.allowanceMicros);
+  const debt = count(row.debtMicros);
+  // Cost that became a debt is the user's own credit too, taken later.
+  const credit = topup + debt;
   return {
     request_id: String(row.requestId), time: String(row.ts), feature: String(row.workload), model: String(row.modelId),
     input_tokens: count(row.inputTokens), output_tokens: count(row.outputTokens), billed_usd_micros: billed,
     status: row.status === 'error' ? 'error' : 'ok',
-    funding_source: topup > 0 && allowance > 0 ? 'mixed' : topup > 0 ? 'topup' : allowance > 0 ? 'allowance' : 'none',
-    allowance_usd_micros: allowance, topup_usd_micros: topup, estimated: row.estimated === true,
+    funding_source: credit > 0 && allowance > 0 ? 'mixed' : credit > 0 ? 'topup' : allowance > 0 ? 'allowance' : 'none',
+    allowance_usd_micros: allowance, topup_usd_micros: topup, debt_usd_micros: debt, estimated: row.estimated === true,
   };
 }
 

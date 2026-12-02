@@ -134,14 +134,16 @@ export function usageItem(record: UsageRecord): Record<string, unknown> {
  * debits the lots. `billedMicros` on the period stays what the allowance paid, so the allowance check is unchanged;
  * the per-feature counters are totals. `estimate` is given for a row the sweep wrote for a request that never
  * settled: the row is marked `estimated` and carries the most JARVIS may have absorbed by charging only that.
- * `unfundedMicros` is what JARVIS absorbed for certain: billed cost that neither the allowance nor any lot paid.
+ * `unfundedMicros` is what JARVIS absorbed for certain: billed cost beyond what was held, which nobody is charged.
+ * `debtMicros` is held cost that no lot could pay because a refund took the credit meanwhile: the user owes it.
+ * The four parts always add up to `billedMicros`.
  */
 export function fundedWrites(tables: { usage: string; period: string }, record: UsageRecord, split: Split, hkdPerUsdE4: number, estimate: { absorbedMaxMicros: number } | null): TransactItem[] {
   return [
     {
       Put: {
         TableName: tables.usage,
-        Item: { ...usageItem(record), allowanceMicros: split.allowanceMicros, topupMicros: split.topupMicros, unfundedMicros: split.unfundedMicros, estimated: estimate !== null, ...(estimate ? { absorbedMaxMicros: estimate.absorbedMaxMicros } : {}) },
+        Item: { ...usageItem(record), allowanceMicros: split.allowanceMicros, topupMicros: split.topupMicros, unfundedMicros: split.unfundedMicros, debtMicros: split.debtMicros, estimated: estimate !== null, ...(estimate ? { absorbedMaxMicros: estimate.absorbedMaxMicros } : {}) },
         ConditionExpression: 'attribute_not_exists(sk)',
       },
     },
@@ -149,10 +151,10 @@ export function fundedWrites(tables: { usage: string; period: string }, record: 
       Update: {
         TableName: tables.period,
         Key: { userId: record.userId, periodKey: record.periodKey },
-        UpdateExpression: 'ADD billedMicros :a, topupMicros :t, unfundedMicros :u, costMicros :c, requests :one, #wb :b, #wr :one SET updatedAt = :ts, hkdRateE4 = if_not_exists(hkdRateE4, :rate)',
+        UpdateExpression: 'ADD billedMicros :a, topupMicros :t, unfundedMicros :u, debtMicros :d, costMicros :c, requests :one, #wb :b, #wr :one SET updatedAt = :ts, hkdRateE4 = if_not_exists(hkdRateE4, :rate)',
         ExpressionAttributeNames: { '#wb': `billed_${record.workload}`, '#wr': `requests_${record.workload}` },
         ExpressionAttributeValues: {
-          ':a': split.allowanceMicros, ':t': split.topupMicros, ':u': split.unfundedMicros, ':b': record.billedMicros,
+          ':a': split.allowanceMicros, ':t': split.topupMicros, ':u': split.unfundedMicros, ':d': split.debtMicros, ':b': record.billedMicros,
           ':c': record.costMicros, ':one': 1, ':ts': record.ts, ':rate': hkdPerUsdE4,
         },
       },

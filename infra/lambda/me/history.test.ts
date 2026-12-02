@@ -44,7 +44,7 @@ test('GET /usage returns the caller’s requests newest first, in pages, against
   assert.deepEqual(first.body.items.map((item: any) => item.time), [time(5), time(4), time(3), time(2)]);
   assert.deepEqual(first.body.items[0], {
     request_id: requestId(5), time: time(5), feature: 'chat', model: 'qwen.qwen3-32b-v1:0', input_tokens: 15, output_tokens: 5, billed_usd_micros: 6, status: 'ok',
-    funding_source: 'mixed', allowance_usd_micros: 2, topup_usd_micros: 4, estimated: false,
+    funding_source: 'mixed', allowance_usd_micros: 2, topup_usd_micros: 4, debt_usd_micros: 0, estimated: false,
   });
   assert.equal(first.body.items[1].funding_source, 'allowance');
   assert.match(first.body.next_cursor, /^[A-Za-z0-9_-]+$/);

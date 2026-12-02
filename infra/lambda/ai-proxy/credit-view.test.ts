@@ -133,12 +133,16 @@ test('/usage row shape: time, feature, model, tokens, billed, status and funding
   };
   const base = { request_id: 'r1', time: '2026-12-02T04:00:00.000Z', feature: 'chat', model: 'qwen.qwen3-32b-v1:0', input_tokens: 1000, output_tokens: 500, billed_usd_micros: 1090, status: 'ok' };
   // A row written before top-ups existed was paid by the allowance.
-  assert.deepEqual(usageView(stored), { ...base, funding_source: 'allowance', allowance_usd_micros: 1090, topup_usd_micros: 0, estimated: false });
-  assert.deepEqual(usageView({ ...stored, allowanceMicros: 300, topupMicros: 790, unfundedMicros: 0, estimated: false }), { ...base, funding_source: 'mixed', allowance_usd_micros: 300, topup_usd_micros: 790, estimated: false });
-  assert.deepEqual(usageView({ ...stored, allowanceMicros: 0, topupMicros: 1090, unfundedMicros: 0, estimated: true, status: 'error' }), { ...base, status: 'error', funding_source: 'topup', allowance_usd_micros: 0, topup_usd_micros: 1090, estimated: true });
+  assert.deepEqual(usageView(stored), { ...base, funding_source: 'allowance', allowance_usd_micros: 1090, topup_usd_micros: 0, debt_usd_micros: 0, estimated: false });
+  assert.deepEqual(usageView({ ...stored, allowanceMicros: 300, topupMicros: 790, unfundedMicros: 0, estimated: false }), { ...base, funding_source: 'mixed', allowance_usd_micros: 300, topup_usd_micros: 790, debt_usd_micros: 0, estimated: false });
+  assert.deepEqual(usageView({ ...stored, allowanceMicros: 0, topupMicros: 1090, unfundedMicros: 0, estimated: true, status: 'error' }), { ...base, status: 'error', funding_source: 'topup', allowance_usd_micros: 0, topup_usd_micros: 1090, debt_usd_micros: 0, estimated: true });
   assert.equal(usageView({ ...stored, allowanceMicros: 0, topupMicros: 0, unfundedMicros: 1090 }).funding_source, 'none');
+  // Cost that became a debt (the held credit was refunded before the request finished) is shown as the user's credit, and its amount apart.
+  assert.deepEqual(usageView({ ...stored, allowanceMicros: 0, topupMicros: 90, unfundedMicros: 0, debtMicros: 1000 }), { ...base, funding_source: 'topup', allowance_usd_micros: 0, topup_usd_micros: 90, debt_usd_micros: 1000, estimated: false });
+  assert.equal(usageView({ ...stored, allowanceMicros: 0, topupMicros: 0, debtMicros: 1090 }).funding_source, 'topup');
+  assert.equal(usageView({ ...stored, allowanceMicros: 90, topupMicros: 0, debtMicros: 1000 }).funding_source, 'mixed');
   // The provider's cost, the region, the app version and the user id stay on the server.
-  assert.deepEqual(Object.keys(usageView(stored)), ['request_id', 'time', 'feature', 'model', 'input_tokens', 'output_tokens', 'billed_usd_micros', 'status', 'funding_source', 'allowance_usd_micros', 'topup_usd_micros', 'estimated']);
+  assert.deepEqual(Object.keys(usageView(stored)), ['request_id', 'time', 'feature', 'model', 'input_tokens', 'output_tokens', 'billed_usd_micros', 'status', 'funding_source', 'allowance_usd_micros', 'topup_usd_micros', 'debt_usd_micros', 'estimated']);
 });
 
 test('/billing/history row shape: purchases, refunds, expiries and debt settlements, each a positive amount with its type', () => {

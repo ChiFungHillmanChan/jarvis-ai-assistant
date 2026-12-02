@@ -6,7 +6,7 @@ const {
   EMPTY_STATE, STALE_RESERVATION_MS, addMonths, admit, balanceMicros, formatHkd, formatRate, hkdCentsToMicros, isExpired, lotStatus,
   microsToHkdCents, planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRelease, planReserve, planSettle,
   planSweep, spendOrder, spendableMicros,
-  beyondHold, holdBesideAllowance, lotRateE4, refundStep, refundTakeable,
+  beyondHold, holdBesideAllowance, lotRateE4, refundStep, refundTakeable, shortOfHold,
 } = loadTs('lambda/ai-proxy/credits.ts');
 
 const RATE = 78_000;
@@ -178,7 +178,7 @@ test('a spend spanning the allowance and two lots: allowance first, then lots by
 
   // The request costs US$0.80: 0.30 from the allowance, 0.25 empties the first lot, 0.25 comes from the second.
   const settled = planSettle(state, 'r1', 800_000, at);
-  assert.deepEqual(settled.split, { allowanceMicros: 300_000, topupMicros: 500_000, unfundedMicros: 0, lots: [{ lotId: 'cs_first', micros: 250_000 }, { lotId: 'cs_second', micros: 250_000 }] });
+  assert.deepEqual(settled.split, { allowanceMicros: 300_000, topupMicros: 500_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_first', micros: 250_000 }, { lotId: 'cs_second', micros: 250_000 }] });
   state = apply(state, settled.mutation);
   assert.equal(lotOf(state, 'cs_first').remainingMicros, 0);
   assert.equal(lotOf(state, 'cs_second').remainingMicros, 12_820_512 - 250_000);
@@ -195,7 +195,7 @@ test('a request the allowance covers in full reserves nothing, and a cheap reque
   assert.deepEqual(admission, { ok: true, periodKey: 'm2026-12', allowanceMicros: 100_000, lotMicros: 700_000, exact: false });
   const held = apply(state, planReserve(state, request(admission), now).mutation);
   const settled = planSettle(held, 'r1', 60_000, now);
-  assert.deepEqual(settled.split, { allowanceMicros: 60_000, topupMicros: 0, unfundedMicros: 0, lots: [] });
+  assert.deepEqual(settled.split, { allowanceMicros: 60_000, topupMicros: 0, unfundedMicros: 0, debtMicros: 0, lots: [] });
   assert.equal(apply(held, settled.mutation).lots[0].remainingMicros, 6_410_256);
 });
 
@@ -209,7 +209,7 @@ test('with allowance left, a request is admitted even when the lots cannot cover
   state = apply(state, planReserve(state, request(admission), now).mutation);
   const settled = planSettle(state, 'r1', 90_000, now);
   // 0.05 allowance, 0.010256 from the lot, and the remaining 0.029744 overshoots the allowance as it did before top-ups.
-  assert.deepEqual(settled.split, { allowanceMicros: 79_744, topupMicros: 10_256, unfundedMicros: 0, lots: [{ lotId: 'cs_a', micros: 10_256 }] });
+  assert.deepEqual(settled.split, { allowanceMicros: 79_744, topupMicros: 10_256, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 10_256 }] });
   assert.equal(apply(state, settled.mutation).lots[0].remainingMicros, 0);
   assert.deepEqual(settled.mutation.flags, []);
 });
@@ -270,7 +270,7 @@ test('a lot is never debited beyond its hold: cost past the hold is flagged as u
   let state = buy(EMPTY_STATE, 'cs_a', 50);
   state = apply(state, planReserve(state, request({ lotMicros: 100_000 }), now).mutation);
   const settled = planSettle(state, 'r1', 130_000, now);
-  assert.deepEqual(settled.split, { allowanceMicros: 0, topupMicros: 100_000, unfundedMicros: 30_000, lots: [{ lotId: 'cs_a', micros: 100_000 }] });
+  assert.deepEqual(settled.split, { allowanceMicros: 0, topupMicros: 100_000, unfundedMicros: 30_000, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 100_000 }] });
   assert.deepEqual(settled.mutation.flags, [{ kind: 'unfunded_spend', ref: 'r1', at: now.toISOString(), details: { requestId: 'r1', billedMicros: 130_000, heldMicros: 100_000, unfundedMicros: 30_000 } }]);
   const after = apply(state, settled.mutation);
   assert.equal(after.lots[0].remainingMicros, 6_410_256 - 100_000);
@@ -366,24 +366,317 @@ test('the next top-up settles the debt first, and only the rest becomes credit',
   assert.deepEqual(admit(NONE, 0, apply(EMPTY_STATE, deep), 100_000, false, at), { ok: false, code: 'settle_balance' });
 });
 
-test('a refund leaves credit held by a request in flight alone; what the request does not use then pays the debt', () => {
+// ---- A refund or a lost dispute while a request holds the lot (DECISIONS, P09) ----
+
+const refundOf = (lotId: string, refundId = 're_1', hkdCents = 5_000) => ({ refundId, kind: 'refund', lotId, hkdCents });
+const lotsOf = (state: any) => Object.fromEntries(state.lots.map((lot: any) => [lot.lotId, lot.remainingMicros]));
+/** What the user holds once debts are counted: the same whatever order a refund and a settlement arrive in. */
+const net = (state: any) => sum(state) - state.debtMicros;
+const setRemaining = (state: any, lotId: string, remainingMicros: number) => ({ ...state, lots: state.lots.map((lot: any) => (lot.lotId === lotId ? { ...lot, remainingMicros } : lot)) });
+
+test('review sequence A: a refund takes the lot whatever a request holds on it, leaves the other lot alone, and the request then spends from the other lot', () => {
   let state = buy(EMPTY_STATE, 'cs_a', 50);
-  state = apply(state, planReserve(state, request({ lotMicros: 1_000_000 }), now).mutation);
-  const refunded = planRefund(state, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 }, false, later(1_000));
-  assert.deepEqual([refunded.lots[0].remainingMicros, refunded.debtMicros], [1_000_000, 1_000_000], 'the held US$1 stays, and is owed');
+  state = buy(state, 'cs_b', 50, later(1_000));
+  state = apply(state, planReserve(state, request({ lotMicros: 100_000 }), later(2_000)).mutation);
+  const at = later(3_000);
+  const refunded = planRefund(state, refundOf('cs_a'), false, at);
+  // Only cs_a is written, and it is empty. Nothing is taken from other credit and nothing is owed.
+  assert.deepEqual(refunded.lots.map((lot: any) => [lot.lotId, lot.remainingMicros]), [['cs_a', 0]]);
+  assert.deepEqual(refunded.refund, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000, usdMicros: 6_410_256, fromLotMicros: 6_410_256, fromExpiredMicros: 0, fromOtherLotsMicros: 0, debtMicros: 0, appliedAt: at.toISOString() });
+  assert.deepEqual(refunded.notices, [{ kind: 'refund', at: at.toISOString(), ref: 're_1', lotId: 'cs_a', hkdCents: 5_000, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 }]);
+  assert.deepEqual(refunded.history.map((entry: any) => entry.kind), ['refund']);
+  assert.deepEqual([refunded.debtMicros, refunded.flags], [0, []]);
   state = apply(state, refunded);
-  // The request used US$0.30 of its hold. The other US$0.70 pays the debt; US$0.30 is still owed.
-  const settled = planSettle(state, 'r1', 300_000, later(2_000));
-  assert.deepEqual(settled.split, { allowanceMicros: 0, topupMicros: 300_000, unfundedMicros: 0, lots: [{ lotId: 'cs_a', micros: 300_000 }] });
-  assert.deepEqual(settled.mutation.history, [{ kind: 'debt_settlement', at: later(2_000).toISOString(), ref: 'r1#cs_a', lotId: 'cs_a', usdMicros: 700_000, hkdCents: 546, sourceId: 'r1' }]);
+  assert.deepEqual(lotsOf(state), { cs_a: 0, cs_b: 6_410_256 });
+  assert.equal(lotStatus(lotOf(state, 'cs_a'), at), 'refunded');
+  // The user is not locked out while the request is in flight.
+  assert.equal(admit(NONE, 0, state, 100_000, false, at).ok, true);
+
+  const settled = planSettle(state, 'r1', 5_000, later(4_000));
+  assert.deepEqual(settled.split, { allowanceMicros: 0, topupMicros: 5_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_b', micros: 5_000 }] });
+  assert.deepEqual([settled.mutation.history, settled.mutation.notices, settled.mutation.flags, settled.mutation.debtMicros], [[], [], [], 0]);
   state = apply(state, settled.mutation);
-  assert.deepEqual([state.lots[0].remainingMicros, state.debtMicros], [0, 300_000]);
-  // Had the request been released unused, the whole hold would have paid the debt.
-  let other = buy(EMPTY_STATE, 'cs_a', 50);
-  other = apply(other, planReserve(other, request({ lotMicros: 1_000_000 }), now).mutation);
-  other = apply(other, planRefund(other, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 }, false, later(1_000)));
-  other = apply(other, planRelease(other, 'r1', later(2_000)));
-  assert.deepEqual([other.lots[0].remainingMicros, other.debtMicros], [0, 0]);
+  assert.deepEqual(lotsOf(state), { cs_a: 0, cs_b: 6_405_256 });
+  assert.deepEqual(state.reservations, []);
+});
+
+test('review sequence B: with one lot, the refund records no debt and locks nobody out; the debt is recorded when the request settles, with its own ledger line, notice and flag', () => {
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = apply(state, planReserve(state, request({ lotMicros: 100_000 }), later(1_000)).mutation);
+  const refunded = planRefund(state, refundOf('cs_a'), false, later(2_000));
+  assert.deepEqual([refunded.debtMicros, refunded.refund.debtMicros, refunded.flags], [0, 0, []]);
+  assert.deepEqual(refunded.history.map((entry: any) => entry.kind), ['refund']);
+  assert.deepEqual(refunded.notices.map((notice: any) => [notice.kind, notice.takenHkdCents, notice.debtMicros]), [['refund', 0, 0]]);
+  state = apply(state, refunded);
+  // No credit is left, so a new request gets the answer of a user without credit, not `settle_balance`.
+  assert.deepEqual(admit(NONE, 0, state, 100_000, false, later(2_000)), admit(NONE, 0, EMPTY_STATE, 100_000, false, later(2_000)));
+  assert.notEqual(admit(NONE, 0, state, 100_000, false, later(2_000)).code, 'settle_balance');
+
+  const at = later(3_000);
+  const settled = planSettle(state, 'r1', 5_000, at);
+  assert.deepEqual(settled.split, { allowanceMicros: 0, topupMicros: 0, unfundedMicros: 0, debtMicros: 5_000, lots: [] });
+  assert.equal(settled.mutation.debtMicros, 5_000);
+  // US$0.005 at 7.80 is HK$0.039: 4 cents.
+  assert.deepEqual(settled.mutation.history, [{ kind: 'debt', at: at.toISOString(), ref: 'r1', lotId: 'cs_a', usdMicros: 5_000, hkdCents: 4, sourceId: 'r1' }]);
+  assert.deepEqual(settled.mutation.notices, [{ kind: 'debt', at: at.toISOString(), ref: 'r1', lotId: 'cs_a', hkdCents: 4, takenHkdCents: 0, debtMicros: 5_000, debtHkdCents: 4 }]);
+  assert.deepEqual(settled.mutation.flags, [{ kind: 'debt_recorded', ref: 'r1', at: at.toISOString(), details: { requestId: 'r1', lotId: 'cs_a', debtMicros: 5_000 } }]);
+  state = apply(state, settled.mutation);
+  assert.deepEqual([lotsOf(state), state.debtMicros, state.reservations], [{ cs_a: 0 }, 5_000, []]);
+  assert.deepEqual(admit(NONE, 0, state, 100_000, false, at), { ok: false, code: 'settle_balance' });
+  // A request that used nothing owes nothing.
+  let unused = buy(EMPTY_STATE, 'cs_a', 50);
+  unused = apply(unused, planReserve(unused, request({ lotMicros: 100_000 }), later(1_000)).mutation);
+  unused = apply(unused, planRefund(unused, refundOf('cs_a'), false, later(2_000)));
+  const released = planRelease(unused, 'r1', at);
+  assert.deepEqual([released.debtMicros, released.history, released.notices, released.flags], [0, [], [], []]);
+});
+
+test('refund, then settle: the part the held lot can no longer pay comes from the free credit of other lots, below, equal to and above what they can cover', () => {
+  // The request holds US$0.10 on cs_a and settles at US$0.06 after cs_a was refunded. cs_b has `free` left.
+  for (const [free, fromOther, debt] of [[20_000, 20_000, 40_000], [60_000, 60_000, 0], [100_000, 60_000, 0]] as const) {
+    let state = buy(EMPTY_STATE, 'cs_a', 50);
+    state = setRemaining(buy(state, 'cs_b', 50, later(1_000)), 'cs_b', free);
+    state = apply(state, planReserve(state, request({ lotMicros: 100_000 }), later(2_000)).mutation);
+    assert.deepEqual(state.reservations[0].holds, [{ lotId: 'cs_a', micros: 100_000 }]);
+    // The other order, for comparison: settle first, then the refund.
+    let reversed = apply(state, planSettle(state, 'r1', 60_000, later(3_000)).mutation);
+    reversed = apply(reversed, planRefund(reversed, refundOf('cs_a'), false, later(4_000)));
+
+    state = apply(state, planRefund(state, refundOf('cs_a'), false, later(3_000)));
+    assert.deepEqual([lotsOf(state), state.debtMicros], [{ cs_a: 0, cs_b: free }, 0], `refund, free ${free}`);
+    const settled = planSettle(state, 'r1', 60_000, later(4_000));
+    assert.deepEqual(settled.split, { allowanceMicros: 0, topupMicros: fromOther, unfundedMicros: 0, debtMicros: debt, lots: [{ lotId: 'cs_b', micros: fromOther }] }, `split, free ${free}`);
+    assert.deepEqual(settled.mutation.history.map((entry: any) => [entry.kind, entry.usdMicros]), debt > 0 ? [['debt', debt]] : [], `ledger, free ${free}`);
+    assert.deepEqual(settled.mutation.notices.map((notice: any) => [notice.kind, notice.debtMicros]), debt > 0 ? [['debt', debt]] : []);
+    assert.deepEqual(settled.mutation.flags.map((flag: any) => [flag.kind, flag.details.debtMicros]), debt > 0 ? [['debt_recorded', debt]] : []);
+    state = apply(state, settled.mutation);
+    assert.deepEqual([lotsOf(state), state.debtMicros], [{ cs_a: 0, cs_b: free - fromOther }, debt], `settled, free ${free}`);
+    // Either order leaves the user with the same: no order creates credit or loses a debt.
+    assert.equal(net(state), net(reversed), `net, free ${free}`);
+    assert.equal(net(state), free - 60_000);
+  }
+});
+
+test('refund, then settle: only FREE credit of other lots is drawn on; credit another request holds is left to that request', () => {
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = setRemaining(buy(state, 'cs_b', 50, later(1_000)), 'cs_b', 50_000);
+  state = apply(state, planReserve(state, request({ requestId: 'r1', lotMicros: 100_000 }), later(2_000)).mutation);
+  state = apply(state, planRefund(state, refundOf('cs_a'), false, later(3_000)));
+  // A second request now holds all of cs_b.
+  state = apply(state, planReserve(state, request({ requestId: 'r2', lotMicros: 50_000 }), later(4_000)).mutation);
+  assert.deepEqual(state.reservations.map((r: any) => r.holds), [[{ lotId: 'cs_a', micros: 100_000 }], [{ lotId: 'cs_b', micros: 50_000 }]]);
+  const first = planSettle(state, 'r1', 30_000, later(5_000));
+  assert.deepEqual(first.split, { allowanceMicros: 0, topupMicros: 0, unfundedMicros: 0, debtMicros: 30_000, lots: [] });
+  state = apply(state, first.mutation);
+  assert.deepEqual([lotsOf(state), state.debtMicros], [{ cs_a: 0, cs_b: 50_000 }, 30_000]);
+  // The second request is paid from its own hold in full; what it does not use then pays the debt, and no more than the debt.
+  const second = planSettle(state, 'r2', 10_000, later(6_000));
+  assert.deepEqual(second.split, { allowanceMicros: 0, topupMicros: 10_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_b', micros: 10_000 }] });
+  assert.deepEqual(second.mutation.history, [{ kind: 'debt_settlement', at: later(6_000).toISOString(), ref: 'r2#cs_b', lotId: 'cs_b', usdMicros: 30_000, hkdCents: 23, sourceId: 'r2' }]);
+  state = apply(state, second.mutation);
+  assert.deepEqual([lotsOf(state), state.debtMicros], [{ cs_a: 0, cs_b: 10_000 }, 0]);
+});
+
+test('two requests hold the refunded lot: each settles from the free credit of the other lot while it lasts, then the rest is owed', () => {
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = setRemaining(buy(state, 'cs_b', 50, later(1_000)), 'cs_b', 8_000);
+  state = apply(state, planReserve(state, request({ requestId: 'r1', lotMicros: 100_000 }), later(2_000)).mutation);
+  state = apply(state, planReserve(state, request({ requestId: 'r2', lotMicros: 100_000 }), later(2_500)).mutation);
+  assert.deepEqual(state.reservations.map((r: any) => r.holds), [[{ lotId: 'cs_a', micros: 100_000 }], [{ lotId: 'cs_a', micros: 100_000 }]]);
+  state = apply(state, planRefund(state, refundOf('cs_a'), false, later(3_000)));
+  assert.deepEqual([lotsOf(state), state.debtMicros], [{ cs_a: 0, cs_b: 8_000 }, 0]);
+  const first = planSettle(state, 'r1', 5_000, later(4_000));
+  assert.deepEqual(first.split, { allowanceMicros: 0, topupMicros: 5_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_b', micros: 5_000 }] });
+  state = apply(state, first.mutation);
+  const second = planSettle(state, 'r2', 7_000, later(5_000));
+  assert.deepEqual(second.split, { allowanceMicros: 0, topupMicros: 3_000, unfundedMicros: 0, debtMicros: 4_000, lots: [{ lotId: 'cs_b', micros: 3_000 }] });
+  assert.deepEqual(second.mutation.history.map((entry: any) => [entry.kind, entry.ref, entry.usdMicros]), [['debt', 'r2', 4_000]]);
+  state = apply(state, second.mutation);
+  assert.deepEqual([lotsOf(state), state.debtMicros, state.reservations], [{ cs_a: 0, cs_b: 0 }, 4_000, []]);
+});
+
+test('a partial refund leaves the lot less than two requests hold on it: each is paid from the lot while it lasts and never takes it below zero', () => {
+  let state = setRemaining(buy(EMPTY_STATE, 'cs_a', 50), 'cs_a', 2_764_102);
+  state = apply(state, planReserve(state, request({ requestId: 'r1', lotMicros: 150_000 }), later(1_000)).mutation);
+  state = apply(state, planReserve(state, request({ requestId: 'r2', lotMicros: 150_000 }), later(1_500)).mutation);
+  // HK$20 of the HK$50 is refunded: US$2.564102 goes, US$0.20 is left under US$0.30 of holds.
+  state = apply(state, planRefund(state, refundOf('cs_a', 're_part', 2_000), false, later(2_000)));
+  assert.deepEqual([lotsOf(state), state.debtMicros], [{ cs_a: 200_000 }, 0]);
+  const first = planSettle(state, 'r1', 150_000, later(3_000));
+  assert.deepEqual(first.split, { allowanceMicros: 0, topupMicros: 150_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 150_000 }] });
+  state = apply(state, first.mutation);
+  const second = planSettle(state, 'r2', 150_000, later(4_000));
+  assert.deepEqual(second.split, { allowanceMicros: 0, topupMicros: 50_000, unfundedMicros: 0, debtMicros: 100_000, lots: [{ lotId: 'cs_a', micros: 50_000 }] });
+  state = apply(state, second.mutation);
+  assert.deepEqual([lotsOf(state), state.debtMicros], [{ cs_a: 0 }, 100_000]);
+});
+
+test('refund, then a second purchase, then settle: the request spends from the new lot and nothing is owed; a debt recorded first is paid by the purchase', () => {
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = apply(state, planReserve(state, request({ lotMicros: 100_000 }), later(1_000)).mutation);
+  state = apply(state, planRefund(state, refundOf('cs_a'), false, later(2_000)));
+  const held = state;
+  state = buy(state, 'cs_new', 50, later(3_000));
+  assert.deepEqual([lotsOf(state), lotOf(state, 'cs_new').debtPaidMicros], [{ cs_a: 0, cs_new: 6_410_256 }, 0]);
+  const settled = planSettle(state, 'r1', 5_000, later(4_000));
+  assert.deepEqual(settled.split, { allowanceMicros: 0, topupMicros: 5_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_new', micros: 5_000 }] });
+  state = apply(state, settled.mutation);
+  assert.deepEqual([lotsOf(state), state.debtMicros], [{ cs_a: 0, cs_new: 6_405_256 }, 0]);
+
+  // The other order: the request settles first (US$0.005 owed), then the purchase pays that debt before it becomes credit.
+  let other = apply(held, planSettle(held, 'r1', 5_000, later(3_000)).mutation);
+  assert.equal(other.debtMicros, 5_000);
+  other = buy(other, 'cs_new', 50, later(4_000));
+  assert.deepEqual([lotsOf(other), other.debtMicros, lotOf(other, 'cs_new').debtPaidMicros], [{ cs_a: 0, cs_new: 6_405_256 }, 0, 5_000]);
+  assert.equal(net(other), net(state));
+});
+
+test('a lost dispute in place of the refund: it takes the lot whatever a request holds, and the request settles from other free credit, then as a debt', () => {
+  const event = { disputeId: 'dp_1', lotId: 'cs_a', hkdCents: 5_000 };
+  for (const [free, fromOther, debt] of [[0, 0, 5_000], [3_000, 3_000, 2_000], [9_000, 5_000, 0]] as const) {
+    let state = buy(EMPTY_STATE, 'cs_a', 50);
+    if (free > 0) state = setRemaining(buy(state, 'cs_b', 50, later(500)), 'cs_b', free);
+    state = apply(state, planReserve(state, request({ lotMicros: 100_000 }), later(1_000)).mutation);
+    const opened = planDisputeOpened(state, event, null, later(2_000));
+    state = apply(state, opened);
+    const closed = planDisputeClosed(state, { ...event, outcome: 'lost' }, opened.dispute, false, later(3_000));
+    assert.deepEqual([closed.refund.fromLotMicros, closed.refund.fromOtherLotsMicros, closed.refund.debtMicros, closed.debtMicros], [6_410_256, 0, 0, 0], `lost, free ${free}`);
+    assert.deepEqual(closed.notices.map((notice: any) => [notice.kind, notice.takenHkdCents, notice.debtMicros]), [['dispute_lost', 0, 0]]);
+    assert.deepEqual(closed.flags.map((flag: any) => flag.kind), ['dispute_lost']);
+    state = apply(state, closed);
+    const settled = planSettle(state, 'r1', 5_000, later(4_000));
+    assert.deepEqual([settled.split.topupMicros, settled.split.debtMicros], [fromOther, debt], `settle, free ${free}`);
+    assert.deepEqual(settled.mutation.history.map((entry: any) => [entry.kind, entry.ref, entry.usdMicros]), debt > 0 ? [['debt', 'r1', debt]] : []);
+    state = apply(state, settled.mutation);
+    assert.deepEqual([sum(state), state.debtMicros], [free - fromOther, debt]);
+  }
+});
+
+test('a stale hold on a refunded lot is swept the same way: the estimate comes from other free credit, then is owed, and both flags are written', () => {
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = apply(state, planReserve(state, request({ lotMicros: 100_000 }), now).mutation);
+  state = apply(state, planRefund(state, refundOf('cs_a'), false, later(1_000)));
+  const at = later(STALE_RESERVATION_MS);
+  const swept = planSweep(state, 'r1', 1_000, 15_000, at);
+  assert.deepEqual(swept.split, { allowanceMicros: 0, topupMicros: 0, unfundedMicros: 0, debtMicros: 1_000, lots: [] });
+  assert.deepEqual(swept.mutation.flags.map((flag: any) => [flag.kind, flag.ref]), [['debt_recorded', 'r1'], ['stale_reservation', 'r1']]);
+  assert.deepEqual(swept.mutation.history.map((entry: any) => [entry.kind, entry.ref, entry.usdMicros]), [['debt', 'r1', 1_000]]);
+  assert.equal(apply(state, swept.mutation).debtMicros, 1_000);
+});
+
+test('two requests hold one lot: settling one never takes the credit the other holds', () => {
+  // r1 holds US$0.10 of cs_a; r2 holds the last US$0.03 of cs_a and US$0.07 of cs_b.
+  let state = setRemaining(buy(EMPTY_STATE, 'cs_a', 50), 'cs_a', 130_000);
+  state = buy(state, 'cs_b', 50, later(1_000));
+  state = apply(state, planReserve(state, request({ requestId: 'r1', lotMicros: 100_000 }), later(2_000)).mutation);
+  state = apply(state, planReserve(state, request({ requestId: 'r2', lotMicros: 100_000 }), later(3_000)).mutation);
+  assert.deepEqual(state.reservations[1].holds, [{ lotId: 'cs_a', micros: 30_000 }, { lotId: 'cs_b', micros: 70_000 }]);
+  const settled = planSettle(state, 'r2', 50_000, later(4_000));
+  // US$0.03 from cs_a (its hold there) and US$0.02 from cs_b: not US$0.05 from cs_a, which would eat into r1's hold.
+  assert.deepEqual(settled.split, { allowanceMicros: 0, topupMicros: 50_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 30_000 }, { lotId: 'cs_b', micros: 20_000 }] });
+  state = apply(state, settled.mutation);
+  assert.deepEqual(lotsOf(state), { cs_a: 100_000, cs_b: 6_390_256 });
+  // r1 still has all it was promised.
+  const last = planSettle(state, 'r1', 100_000, later(5_000));
+  assert.deepEqual(last.split, { allowanceMicros: 0, topupMicros: 100_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 100_000 }] });
+  assert.deepEqual(lotsOf(apply(state, last.mutation)), { cs_a: 0, cs_b: 6_390_256 });
+});
+
+test('a debt is paid from released credit up to the debt and no further', () => {
+  // US$0.03 is owed; a request releases US$0.05 it did not use. The debt takes US$0.03, never the whole US$0.05.
+  let state = setRemaining(buy(EMPTY_STATE, 'cs_a', 50), 'cs_a', 50_000);
+  state = apply(state, planReserve(state, request({ lotMicros: 50_000 }), later(1_000)).mutation);
+  state = { ...state, debtMicros: 30_000 };
+  const released = planRelease(state, 'r1', later(2_000));
+  assert.deepEqual(released.history, [{ kind: 'debt_settlement', at: later(2_000).toISOString(), ref: 'r1#cs_a', lotId: 'cs_a', usdMicros: 30_000, hkdCents: 23, sourceId: 'r1' }]);
+  assert.deepEqual([released.lots[0].remainingMicros, released.debtMicros], [20_000, 0]);
+  // Two lots free, a debt that ends inside the second: the first is emptied, the second pays only the rest.
+  let two = setRemaining(setRemaining(buy(buy(EMPTY_STATE, 'cs_a', 50), 'cs_b', 50, later(500)), 'cs_a', 10_000), 'cs_b', 50_000);
+  two = apply(two, planReserve(two, request({ lotMicros: 60_000 }), later(1_000)).mutation);
+  const paid = planRelease({ ...two, debtMicros: 25_000 }, 'r1', later(2_000));
+  assert.deepEqual(paid.history.map((entry: any) => [entry.lotId, entry.usdMicros]), [['cs_a', 10_000], ['cs_b', 15_000]]);
+  assert.deepEqual([paid.lots.map((lot: any) => [lot.lotId, lot.remainingMicros]), paid.debtMicros], [[['cs_a', 0], ['cs_b', 35_000]], 0]);
+});
+
+test('no order of purchases, holds, refunds, lost disputes, settlements, releases, sweeps and expiry creates credit, loses a debt or takes a lot below zero', () => {
+  // A fixed pseudo-random sequence per seed, so a failure can be replayed.
+  for (let seed = 1; seed <= 300; seed++) {
+    let n = seed * 2_654_435_761 % 4_294_967_296;
+    const pick = (max: number) => { n = (n * 1_664_525 + 1_013_904_223) % 4_294_967_296; return Math.floor(n / 4_294_967_296 * max); };
+    let state: any = EMPTY_STATE;
+    let clock = now.getTime();
+    // Totals taken from what the planners report, to compare with the state at every step.
+    const totals = { bought: 0, spent: 0, refundedFromLots: 0, expired: 0, debtRecorded: 0, debtPaid: 0 };
+    const refundCents: Record<string, number> = {};
+    let ids = 0;
+    const track = (mutation: any, split?: any) => {
+      if (!mutation) return;
+      for (const entry of mutation.history) {
+        if (entry.kind === 'purchase') totals.bought += entry.usdMicros;
+        if (entry.kind === 'expiry') totals.expired += entry.usdMicros;
+        if (entry.kind === 'debt') totals.debtRecorded += entry.usdMicros;
+        if (entry.kind === 'debt_settlement') totals.debtPaid += entry.usdMicros;
+        if (entry.kind === 'refund_shortfall') totals.refundedFromLots += entry.usdMicros;
+      }
+      if (mutation.refund) {
+        const refund = mutation.refund;
+        totals.refundedFromLots += refund.fromLotMicros;
+        // Every micro of a refund is accounted for: from the lot, from its expired credit, from other lots, or owed.
+        assert.equal(refund.usdMicros, refund.fromLotMicros + refund.fromExpiredMicros + refund.fromOtherLotsMicros + refund.debtMicros, `seed ${seed}: refund`);
+      }
+      if (split) totals.spent += split.topupMicros;
+      state = apply(state, mutation);
+    };
+    for (let step = 0; step < 40; step++) {
+      clock += 1_000 + pick(400) * 86_400_000 * (pick(12) === 0 ? 1 : 0);
+      const at = new Date(clock);
+      const before = lotsOf(state);
+      const lot = state.lots.length > 0 ? state.lots[pick(state.lots.length)] : null;
+      const held = state.reservations.length > 0 ? state.reservations[pick(state.reservations.length)] : null;
+      const action = pick(10);
+      if (action <= 1 || !lot) {
+        track(planPurchase(state, { lotId: `cs_${ids++}`, paymentIntentId: null, hkdPaidCents: [5_000, 10_000, 20_000][pick(3)], rateE4: RATE, purchasedAt: at.toISOString(), expiryMonths: 12 }, at));
+      } else if (action <= 3) {
+        const planned = planReserve(state, request({ requestId: `r${ids++}`, lotMicros: 1 + pick(900_000), exact: pick(2) === 0, allowanceMicros: pick(3) === 0 ? pick(50_000) : 0 }), at);
+        if (planned.ok) track(planned.mutation);
+      } else if (action <= 5 && held) {
+        const billed = pick(held.totalMicros + held.allowanceMicros + 200_000);
+        const settled = planSettle(state, held.requestId, billed, at);
+        // Every micro of the bill is accounted for: the allowance, lots, JARVIS, or owed.
+        assert.equal(billed, settled.split.allowanceMicros + settled.split.topupMicros + settled.split.unfundedMicros + settled.split.debtMicros, `seed ${seed}: split`);
+        assert.equal(settled.split.topupMicros, settled.split.lots.reduce((total: number, hold: any) => total + hold.micros, 0));
+        assert.ok(settled.split.topupMicros + settled.split.debtMicros <= held.totalMicros, `seed ${seed}: never more than was held`);
+        track(settled.mutation, settled.split);
+      } else if (action === 6 && held) {
+        if (pick(2) === 0) track(planRelease(state, held.requestId, at));
+        else {
+          const swept = planSweep(state, held.requestId, pick(20_000), 15_000, new Date(Math.max(clock, Date.parse(held.createdAt) + STALE_RESERVATION_MS)));
+          track(swept.mutation, swept.split);
+        }
+      } else if (action === 7) {
+        track(planExpiry(state, at));
+      } else {
+        const room = lot.hkdPaidCents - (refundCents[lot.lotId] ?? 0);
+        if (room > 0) {
+          const hkdCents = pick(3) === 0 ? room : 1 + pick(room);
+          refundCents[lot.lotId] = (refundCents[lot.lotId] ?? 0) + hkdCents;
+          const refundId = `re_${ids++}`;
+          if (action === 8) track(planRefund(state, { refundId, kind: 'refund', lotId: lot.lotId, hkdCents }, false, at));
+          else track(planDisputeClosed(state, { disputeId: refundId, lotId: lot.lotId, hkdCents, outcome: 'lost' }, null, false, at));
+        }
+      }
+      const where = `seed ${seed} step ${step}`;
+      for (const current of state.lots) {
+        assert.ok(Number.isSafeInteger(current.remainingMicros) && current.remainingMicros >= 0, `${where}: ${current.lotId} below zero`);
+        assert.ok(current.remainingMicros <= current.usdMicros, `${where}: ${current.lotId} above what was bought`);
+        // Credit only ever appears with a purchase: an existing lot never grows.
+        if (current.lotId in before) assert.ok(current.remainingMicros <= before[current.lotId], `${where}: ${current.lotId} grew`);
+      }
+      assert.ok(Number.isSafeInteger(state.debtMicros) && state.debtMicros >= 0, `${where}: debt`);
+      assert.equal(sum(state), totals.bought - totals.spent - totals.refundedFromLots - totals.expired - totals.debtPaid, `${where}: credit`);
+      assert.equal(state.debtMicros, totals.debtRecorded - totals.debtPaid, `${where}: debt total`);
+    }
+  }
 });
 
 test('a refund of credit that expired unused takes nothing from the rest of the balance', () => {
@@ -475,7 +768,7 @@ test('a stale reservation is resolved by the sweep with an estimate and flagged;
   assert.equal(planSweep(state, 'nope', 1_000, 15_000, later(STALE_RESERVATION_MS)), null);
   const at = later(STALE_RESERVATION_MS);
   const swept = planSweep(state, 'r1', 1_000, 15_000, at);
-  assert.deepEqual(swept.split, { allowanceMicros: 0, topupMicros: 1_000, unfundedMicros: 0, lots: [{ lotId: 'cs_a', micros: 1_000 }] });
+  assert.deepEqual(swept.split, { allowanceMicros: 0, topupMicros: 1_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 1_000 }] });
   assert.equal(swept.reservation.requestId, 'r1');
   assert.deepEqual(swept.mutation.flags, [{ kind: 'stale_reservation', ref: 'r1', at: at.toISOString(), details: { requestId: 'r1', heldMicros: 500_000, estimatedMicros: 1_000, absorbedMaxMicros: 15_000, createdAt: now.toISOString() } }]);
   assert.throws(() => planSweep(state, 'r1', 1_000, 0.5, at), RangeError);
@@ -549,19 +842,31 @@ test('provisional default 5: with allowance left, the hold is what the allowance
   assert.deepEqual([admission.ok, admission.lotMicros, admission.exact], [true, 0, false]);
 });
 
-test('provisional default 6: a refund takes only credit that no request in flight is holding', () => {
+test('provisional default 6: a refund or a lost dispute takes credit whatever requests in flight hold; what such a request then lacks comes from free credit, and the rest is owed', () => {
+  // At the refund: the lot's credit, held or not.
   assert.equal(refundTakeable(1_000_000, 0), 1_000_000);
-  assert.equal(refundTakeable(1_000_000, 300_000), 700_000);
-  assert.equal(refundTakeable(1_000_000, 1_000_000), 0);
-  assert.equal(refundTakeable(200_000, 300_000), 0);
-  // The shortfall of a refund leaves a hold on another lot alone as well.
+  assert.equal(refundTakeable(1_000_000, 300_000), 1_000_000);
+  assert.equal(refundTakeable(1_000_000, 1_000_000), 1_000_000);
+  assert.equal(refundTakeable(200_000, 300_000), 200_000);
+  assert.equal(refundTakeable(0, 300_000), 0);
+  // At the settlement: free credit first, the rest is a debt; never more than is missing.
+  assert.deepEqual(shortOfHold(5_000, 8_000), { fromFreeMicros: 5_000, debtMicros: 0 });
+  assert.deepEqual(shortOfHold(5_000, 5_000), { fromFreeMicros: 5_000, debtMicros: 0 });
+  assert.deepEqual(shortOfHold(5_000, 2_000), { fromFreeMicros: 2_000, debtMicros: 3_000 });
+  assert.deepEqual(shortOfHold(5_000, 0), { fromFreeMicros: 0, debtMicros: 5_000 });
+  assert.deepEqual(shortOfHold(0, 8_000), { fromFreeMicros: 0, debtMicros: 0 });
+  // The shortfall of a refund takes credit on another lot the same way, held or not.
   let state = buy(EMPTY_STATE, 'cs_a', 50);
   state = buy(state, 'cs_b', 50, later(1_000));
   state = apply(state, planReserve(state, request({ requestId: 'r0', lotMicros: 6_410_256 }), later(2_000)).mutation);
   state = apply(state, planSettle(state, 'r0', 6_410_256, later(3_000)).mutation);
   state = apply(state, planReserve(state, request({ lotMicros: 6_000_000 }), later(4_000)).mutation);
   const refunded = planRefund(state, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 }, false, later(5_000));
-  // cs_a is spent. cs_b has US$6.410256, of which US$6 is held: only US$0.410256 is taken, the rest is owed.
-  assert.deepEqual([refunded.refund.fromLotMicros, refunded.refund.fromOtherLotsMicros, refunded.debtMicros], [0, 410_256, 6_000_000]);
-  assert.equal(refunded.lots.find((lot: any) => lot.lotId === 'cs_b').remainingMicros, 6_000_000);
+  // cs_a is spent, so all US$6.410256 comes from cs_b, of which US$6 was held. Nothing is owed yet.
+  assert.deepEqual([refunded.refund.fromLotMicros, refunded.refund.fromOtherLotsMicros, refunded.debtMicros], [0, 6_410_256, 0]);
+  assert.equal(refunded.lots.find((lot: any) => lot.lotId === 'cs_b').remainingMicros, 0);
+  // The request in flight used US$0.25 of what it held: that is the debt, recorded when it settles.
+  state = apply(state, refunded);
+  const settled = planSettle(state, 'r1', 250_000, later(6_000));
+  assert.deepEqual([settled.split.topupMicros, settled.split.debtMicros, settled.mutation.debtMicros], [0, 250_000, 250_000]);
 });
