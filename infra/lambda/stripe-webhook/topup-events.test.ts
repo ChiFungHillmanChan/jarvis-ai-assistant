@@ -380,21 +380,27 @@ test('the succeeded report and the failure of one refund delivered at the same m
       h.ledger.hooks.beforeWrite = null;
       const where = `slow ${slow}, failure first ${failureFirst}`;
       for (const [i, answer] of answers.entries()) if (answer.statusCode !== 200) assert.equal((await order[i]()).statusCode, 200, `${where}: redelivery`);
-      assert.equal((await failed()).statusCode, 200);
-      assert.equal((await succeeded()).statusCode, 200);
-      const current = await lot(h, 'cs_a');
-      const told = flags(h).map((row: any) => row.kind);
-      const notices = rows(h, 'n#').map((row: any) => row.kind);
-      if (current.remainingMicros === 6_410_256) {
-        // The failure was known first: nothing was deducted, and the founder is flagged once.
-        assert.deepEqual([told, notices, current.unrefundedCents, current.refundedCents], [['refund_not_applied'], [], 0, 0], where);
-        outcomes.add('not deducted');
-      } else {
+      const ending = async (stage: string) => {
+        const current = await lot(h, 'cs_a');
+        const told = flags(h).map((row: any) => row.kind);
+        const notices = rows(h, 'n#').map((row: any) => row.kind);
+        if (current.remainingMicros === 6_410_256) {
+          // The failure was known first: nothing was deducted, and the founder is flagged once.
+          assert.deepEqual([told, notices, current.unrefundedCents, current.refundedCents], [['refund_not_applied'], [], 0, 0], `${where}, ${stage}`);
+          return 'not deducted';
+        }
         // The deduction was written first: the credit stays removed, the user and the founder are told once, and the
         // amount is noted on the lot so that the refund issued again is not taken twice.
-        assert.deepEqual([current.remainingMicros, told, notices, current.unrefundedCents], [6_410_256 - 2_564_102, ['refund_reversed'], ['refund', 'refund_failed'], 2_000], where);
-        outcomes.add('deducted and told');
-      }
+        assert.deepEqual([current.remainingMicros, told, notices, current.unrefundedCents], [6_410_256 - 2_564_102, ['refund_reversed'], ['refund', 'refund_failed'], 2_000], `${where}, ${stage}`);
+        return 'deducted and told';
+      };
+      // Checked once each event has been acknowledged, before Stripe repeats them: a repeat could otherwise repair an
+      // ending in which the credit is gone and nobody was told (the order of the failure handler's first two steps).
+      const settled = await ending('once acknowledged');
+      assert.equal((await failed()).statusCode, 200);
+      assert.equal((await succeeded()).statusCode, 200);
+      assert.equal(await ending('after both are repeated'), settled, where);
+      outcomes.add(settled);
     }
   }
   // Both ways of ending were reached, so both are covered.
