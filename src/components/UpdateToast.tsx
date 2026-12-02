@@ -52,17 +52,19 @@ export default function UpdateToast() {
 
   const busy = state.phase === "restarting";
   const failed = state.phase === "install-failed";
+  const downloadFailed = state.phase === "download-failed";
   const heading =
     failed ? t("updateFailed")
-      : state.phase === "restart-failed" ? t("updateReopen")
-        : t("updateReady", { version: state.version ?? "" });
+      : downloadFailed ? t("updateDownloadFailed", { version: state.version ?? "" })
+        : state.phase === "restart-failed" ? t("updateReopen")
+          : t("updateReady", { version: state.version ?? "" });
 
   return (
-    <div className={`update-toast${failed ? " is-error" : ""}`} role="status" aria-live="polite">
+    <div className={`update-toast${failed || downloadFailed ? " is-error" : ""}`} role="status" aria-live="polite">
       <span className={busy ? "update-toast-dot" : "update-toast-dot animate-glow"} aria-hidden="true" />
       <div className="update-toast-body">
         <strong>{heading}</strong>
-        {state.phase !== "restart-failed" && (
+        {state.phase !== "restart-failed" && !downloadFailed && (
           <button type="button" className="update-toast-action" onClick={() => void updates.restart()} disabled={busy}>
             <RotateCw size={13} aria-hidden="true" />{busy ? t("restartingUpdate") : t("restartToUpdate")}
           </button>

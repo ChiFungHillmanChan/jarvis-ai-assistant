@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_DOWNLOAD_ATTEMPTS,
   RECHECK_MS,
   RESTART_GRACE_MS,
   RETRY_MS,
@@ -96,6 +97,37 @@ test('a download that fails or stalls retries in minutes, without a toast', asyn
   assert.deepEqual(failing.calls, ['close'], 'the failed handle is released');
   await fire(RETRY_MS);
   assert.equal(runner.getState().phase, 'ready');
+});
+
+test('downloads stop after a few failures and the toast says the update could not be downloaded', async () => {
+  // Each try fetches the whole update. A release that can never pass (a bad
+  // signature, a broken upload) would otherwise be downloaded every RETRY_MS
+  // for as long as JARVIS stays open, with nothing on screen.
+  const attempts: string[][] = [];
+  const { runner, timers, fire } = harness({
+    check: async () => {
+      const failing = update('0.5.17', { download: async () => { throw new Error('signature verification failed'); } });
+      attempts.push(failing.calls);
+      return failing.pending;
+    },
+  });
+  runner.start();
+  await settle();
+  for (let retry = 1; retry < MAX_DOWNLOAD_ATTEMPTS; retry += 1) {
+    assert.equal(isToastVisible(runner.getState()), false, 'an early failure stays silent');
+    await fire(RETRY_MS);
+  }
+  assert.equal(attempts.length, MAX_DOWNLOAD_ATTEMPTS);
+  assert.ok(attempts.every(calls => calls.join() === 'close'), 'every failed handle is released');
+  assert.equal(timers.length, 0, 'no further download this session');
+  const state = runner.getState();
+  assert.equal(state.phase, 'download-failed');
+  assert.equal(state.version, '0.5.17');
+  assert.equal(isToastVisible(state), true);
+  await runner.restart();
+  assert.equal(runner.getState().phase, 'download-failed', 'there is nothing to install');
+  runner.dismiss();
+  assert.equal(isToastVisible(runner.getState()), false);
 });
 
 test('a check that fails retries in minutes', async () => {
