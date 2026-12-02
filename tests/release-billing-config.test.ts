@@ -74,7 +74,7 @@ function releaseMode(flags: Record<string, string>, held: Record<string, string>
     env: { PATH: process.env.PATH ?? '', ...held, ...flags },
   });
   const build = Object.fromEntries(run.stdout.split('\n').filter(line => line.startsWith('JARVIS_') && !line.startsWith('JARVIS_RELEASE_')).map(line => line.split('=', 2)));
-  return { status: run.status, build, said: run.stdout.split('\n').find(line => line.startsWith('==>')) ?? '', err: run.stderr };
+  return { status: run.status, build, said: run.stdout.split('\n').find(line => line.startsWith('==>')) ?? '', err: run.stderr, out: run.stdout };
 }
 
 test('the default release is the free build, whatever the .env holds', () => {
@@ -93,11 +93,62 @@ test('a billing release is what it was: accounts, paywall and checkout, and no J
   assert.match(said, /Billing build/);
 });
 
-test('JARVIS_RELEASE_ACCOUNTS=1 builds accounts and JARVIS AI without the paywall', () => {
-  const { status, build, said } = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1' }, accounts);
-  assert.equal(status, 0);
+/**
+ * The mode block at a terminal, with `typed` entered at its prompt. macOS's
+ * `script` gives the block a terminal; the pauses let the prompt be read
+ * before the line arrives and before the input closes.
+ */
+function releaseModeAtTerminal(flags: Record<string, string>, held: Record<string, string>, typed: string) {
+  const script = readFileSync(new URL('../scripts/release.sh', import.meta.url), 'utf8');
+  const block = script.slice(script.indexOf('RELEASE_MODES=0'), script.indexOf('echo "==> 0/10'));
+  const run = spawnSync('bash', ['-c', `(sleep 0.5; printf '%s\\n' "$TYPED"; sleep 0.5) | script -q /dev/null bash -c "$BLOCK"`], {
+    cwd: new URL('..', import.meta.url), encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '', ...held, ...flags, TYPED: typed, BLOCK: `set -euo pipefail\n${block}\nenv | { grep '^JARVIS_' || true; } | sort\necho BLOCK-DONE` },
+  });
+  const lines = run.stdout.replaceAll('\r', '').split('\n');
+  const build = Object.fromEntries(lines.filter(line => line.startsWith('JARVIS_') && !line.startsWith('JARVIS_RELEASE_')).map(line => line.split('=', 2)));
+  return { done: lines.includes('BLOCK-DONE'), build, said: lines.find(line => line.startsWith('==>')) ?? '', out: run.stdout };
+}
+
+const terminal = { skip: process.platform === 'darwin' ? false : 'needs macOS script(1) for a terminal' };
+
+test('JARVIS_RELEASE_ACCOUNTS=1 builds accounts and JARVIS AI without the paywall, once the operator confirms', terminal, () => {
+  const { done, build, said, out } = releaseModeAtTerminal({ JARVIS_RELEASE_ACCOUNTS: '1' }, accounts, 'all users');
+  assert.ok(done, out);
   assert.deepEqual(build, { ...accounts, JARVIS_ACCOUNTS_ONLY: '1' }, 'the script itself sets the accounts-only flag');
   assert.match(said, /Accounts build/);
+  assert.match(out, /ALL existing users will receive it through auto-update/);
+});
+
+test('an accounts release is not built on any other answer', terminal, () => {
+  for (const typed of ['', 'yes', 'ALL USERS']) {
+    const { done, said, out } = releaseModeAtTerminal({ JARVIS_RELEASE_ACCOUNTS: '1' }, accounts, typed);
+    assert.ok(!done, `${JSON.stringify(typed)}: ${out}`);
+    assert.equal(said, '');
+    assert.match(out, /Not confirmed\. Nothing was built\./);
+  }
+});
+
+test('an accounts release cannot run unattended: it says who gets it and which hosts, then stops', () => {
+  const held = { JARVIS_PAYMENT_API: 'https://api.example.com/prod-stage', JARVIS_COGNITO_DOMAIN: 'auth.example.com', JARVIS_COGNITO_CLIENT_ID: 'client123secret', JARVIS_AI_PROXY_URL: 'https://ai.example.com/private-path/' };
+  const run = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1' }, held);
+  assert.equal(run.status, 1);
+  assert.equal(run.said, '', 'no build was announced');
+  assert.match(run.out, /ALL existing users will receive it through auto-update/);
+  assert.match(run.out, /account sign-in {2}auth\.example\.com\n/);
+  assert.match(run.out, /account API {6}api\.example\.com\n/);
+  assert.match(run.out, /JARVIS AI {8}ai\.example\.com\n/);
+  assert.match(run.out, /No terminal is attached, so this cannot be confirmed\. Nothing was built\./);
+  // Host names only: no path, no client id.
+  assert.doesNotMatch(run.out + run.err, /prod-stage|private-path|client123secret/);
+});
+
+test('the free and billing releases ask for no confirmation', () => {
+  for (const flags of [{}, { JARVIS_RELEASE_BILLING: '1' }]) {
+    const run = releaseMode(flags);
+    assert.equal(run.status, 0);
+    assert.doesNotMatch(run.out, /WARNING|all users/i);
+  }
 });
 
 test('an accounts release stops before anything is built when a setting is missing, naming it without its value', () => {

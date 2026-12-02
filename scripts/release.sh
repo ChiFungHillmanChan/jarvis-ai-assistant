@@ -62,6 +62,12 @@ fi
 # set here and nowhere else. The other two modes clear it and the JARVIS AI
 # address, so a billing build and a free build are exactly what they were
 # before this mode existed, whatever the .env holds.
+#
+# Every mode is published to the same place, so an accounts build reaches ALL
+# existing users through auto-update, not only testers. The script says so,
+# names the three hosts the build was configured against, and goes on only
+# when the operator types the confirmation at a terminal. With no terminal
+# attached it stops: this mode cannot be run unattended.
 RELEASE_MODES=0
 for mode in "${JARVIS_RELEASE_BILLING:-}" "${JARVIS_RELEASE_FREE:-}" "${JARVIS_RELEASE_ACCOUNTS:-}"; do
   if [ "${mode}" = "1" ]; then RELEASE_MODES=$((RELEASE_MODES + 1)); fi
@@ -81,6 +87,23 @@ elif [ "${JARVIS_RELEASE_ACCOUNTS:-}" = "1" ]; then
   export JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID JARVIS_AI_PROXY_URL
   export JARVIS_ACCOUNTS_ONLY=1
   node scripts/release-billing-config.mjs accounts
+  # The host of a setting, never the setting: a path or an id is not shown.
+  host_of() { node -e 'const value = process.argv[1]; console.log(new URL(value.includes("://") ? value : `https://${value}`).host)' "$1"; }
+  echo "WARNING: an accounts build is published where every release is published."
+  echo "         ALL existing users will receive it through auto-update, not only testers."
+  echo "         It is configured against these hosts:"
+  echo "           account sign-in  $(host_of "${JARVIS_COGNITO_DOMAIN}")"
+  echo "           account API      $(host_of "${JARVIS_PAYMENT_API}")"
+  echo "           JARVIS AI        $(host_of "${JARVIS_AI_PROXY_URL}")"
+  if [ ! -t 0 ]; then
+    echo "No terminal is attached, so this cannot be confirmed. Nothing was built."
+    exit 1
+  fi
+  read -r -p "Type 'all users' to publish this build to all users: " CONFIRM_ACCOUNTS_RELEASE
+  if [ "${CONFIRM_ACCOUNTS_RELEASE}" != "all users" ]; then
+    echo "Not confirmed. Nothing was built."
+    exit 1
+  fi
   echo "==> Accounts build: account sign-in and JARVIS AI are included; the paywall and checkout are left out"
 else
   unset JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID JARVIS_AI_PROXY_URL JARVIS_ACCOUNTS_ONLY
