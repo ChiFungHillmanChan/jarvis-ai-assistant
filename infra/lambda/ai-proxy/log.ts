@@ -56,3 +56,30 @@ export function writeGlobalCeilingMetric(env: string): void {
     GlobalDailyCeilingReached: 1,
   }));
 }
+
+/**
+ * EMF line for a credit flag: something about top-up credit the founder must look at (a dispute, a debt, a
+ * payment that matched no pack, a stale hold). It carries the kind and the id it is about (a Stripe id or a
+ * request id) and nothing else: no user id, no amount, no content. The full flag is in the credit table.
+ */
+export function writeCreditFlagMetric(flag: { kind: string; ref: string }, env: string): void {
+  console.log(JSON.stringify({
+    _aws: {
+      Timestamp: Date.now(),
+      CloudWatchMetrics: [{ Namespace: 'Jarvis/Credits', Dimensions: [['Env']], Metrics: [{ Name: 'CreditFlag', Unit: 'Count' }] }],
+    },
+    Env: env,
+    CreditFlag: 1,
+    kind: flag.kind,
+    ref: flag.ref,
+  }));
+}
+
+/**
+ * A change to the credit ledger that DynamoDB refused for a reason other than a lost race. For each refused
+ * write: its place in the transaction, its kind, its table and DynamoDB's reason code. No user id, no row key,
+ * no amount and no content.
+ */
+export function writeCreditRejectedLog(items: { index: number; op: string; table: string; code: string }[]): void {
+  console.log(JSON.stringify({ event: 'credit_write_rejected', items: items.map(({ index, op, table, code }) => ({ index, op, table, code })) }));
+}

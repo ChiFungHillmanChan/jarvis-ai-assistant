@@ -1,10 +1,13 @@
 import { CATALOG } from './config';
 import type { AiConfig, CatalogEntry, Workload } from './config';
-import { denial, ensureTrial, resolvePlan } from './entitlement';
+import type { Reserved } from './credit-store';
+import { admit } from './credits';
+import type { CreditState, Reservation, ReserveRequest, Split } from './credits';
+import { ensureTrial, resolvePlan } from './entitlement';
 import type { Grant, GrantItem } from './entitlement';
 import { userHash } from './log';
 import type { RequestLog } from './log';
-import { billedMicros, costMicros, estimateUsage } from './pricing';
+import { billedMicros, costMicros, estimateUsage, maxBilledMicros } from './pricing';
 import type { Usage } from './pricing';
 import { parseRequest } from './request';
 import { relay } from './stream';
@@ -12,11 +15,13 @@ import type { ProxyEvent } from './stream';
 
 export type ErrorCode =
   | 'unauthenticated' | 'bad_request' | 'not_entitled' | 'cap_reached' | 'trial_credit_used' | 'suspended'
-  | 'duplicate_request' | 'rate_limited' | 'paused' | 'model_unavailable' | 'upstream_error';
+  | 'duplicate_request' | 'rate_limited' | 'paused' | 'model_unavailable' | 'upstream_error'
+  | 'settle_balance' | 'insufficient_credit';
 
 export const ERROR_STATUS: Record<ErrorCode, number> = {
   unauthenticated: 401, bad_request: 400, not_entitled: 402, cap_reached: 402, trial_credit_used: 402, suspended: 403,
   duplicate_request: 409, rate_limited: 429, paused: 503, model_unavailable: 502, upstream_error: 502,
+  settle_balance: 402, insufficient_credit: 402,
 };
 
 export const RATE_PER_MINUTE: Record<Workload, number> = { chat: 30, mail_analysis: 30, mail_sort: 150, voice: 30 };
@@ -75,6 +80,26 @@ export interface BedrockInput {
   inferenceConfig: { maxTokens: number };
 }
 
+/** Prepaid top-up credit. Every call reads or writes the credit table with strong consistency. */
+export interface CreditDeps {
+  /** The user's lots, holds, debt and open disputes. */
+  load(userId: string): Promise<CreditState>;
+  /** Holds credit for a request before the model is called; refused when the credit is not there. */
+  reserve(userId: string, request: ReserveRequest, now: Date): Promise<Reserved>;
+  /**
+   * Settles the request's hold with its real cost and writes the usage row and the period counters in the same
+   * transaction. Null when the hold no longer exists (an earlier attempt already settled it).
+   */
+  settle(record: UsageRecord, hkdPerUsdE4: number, now: Date): Promise<Split | null>;
+  /** Gives back the hold of a request that was not billed. */
+  release(userId: string, requestId: string, now: Date): Promise<void>;
+  /**
+   * Keeps the request's real usage with its hold when the settlement could not be written, so that the sweep
+   * charges exactly this later. Counts, amounts and ids only.
+   */
+  keepCost(reservation: Reservation, record: UsageRecord): Promise<void>;
+}
+
 export interface Deps {
   now(): Date;
   loadUser(userId: string): Promise<{ meta: Record<string, unknown> | undefined; grants: Grant[] }>;
@@ -89,6 +114,7 @@ export interface Deps {
   limits: Limits;
   openStream(entry: CatalogEntry, input: BedrockInput): Promise<AsyncIterable<Record<string, any>>>;
   meter(record: UsageRecord): Promise<void>;
+  credits: CreditDeps;
   log(entry: RequestLog): void;
   dailyAlarm(userHash: string): void;
   globalCeilingAlarm(): void;
@@ -150,7 +176,7 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
     if (!request) return refuse('bad_request', {}, 'error');
     entry.workload = request.workload;
 
-    const [{ meta, grants: stored }, config] = await Promise.all([deps.loadUser(caller.userId), deps.loadConfig()]);
+    const [{ meta, grants: stored }, config, credit] = await Promise.all([deps.loadUser(caller.userId), deps.loadConfig(), deps.credits.load(caller.userId)]);
     const now = deps.now();
     const grants = await ensureTrial(caller.userId, meta, stored, config, now, {
       reload: () => deps.loadGrants(caller.userId),
@@ -159,9 +185,17 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
     });
     const plan = resolvePlan(meta, grants, config, now);
     const used = plan.periodKey ? await deps.periodUsed(caller.userId, plan.periodKey) : 0;
-    const denied = denial(plan, used, config.globalPause);
-    if (denied) {
-      return refuse(denied, denied === 'cap_reached' ? { capMicros: plan.capMicros, periodEndsAt: plan.periodEndsAt } : {});
+    // The monthly allowance pays first, then top-up credit. Credit is held for the most the request can cost.
+    const route = config.models[request.workload];
+    const servable = [route.primary, ...(route.fallback === null ? [] : [route.fallback])];
+    const maxCost = maxBilledMicros(request.requestChars, request.maxTokens, servable.map(id => config.prices[id]), config.multiplierBps);
+    const admission = admit(plan, used, credit, maxCost, config.globalPause, now);
+    if (!admission.ok) {
+      const { code } = admission;
+      if (code === 'cap_reached') return refuse(code, { capMicros: plan.capMicros, periodEndsAt: plan.periodEndsAt });
+      if (code === 'settle_balance') return refuse(code, { debtMicros: credit.debtMicros });
+      if (code === 'insufficient_credit') return refuse(code, { balanceMicros: admission.balanceMicros, requiredMicros: admission.requiredMicros });
+      return refuse(code);
     }
 
     const { limits } = deps;
@@ -172,10 +206,27 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
     if (!(await limits.hit(caller.userId, request.workload, RATE_PER_MINUTE[request.workload], now))) return refuse('rate_limited');
     if (!(await limits.acquire(caller.userId, now))) return refuse('rate_limited');
 
+    /** The hold on top-up credit, from the moment it is taken until it is settled or given back. */
+    let held: Reservation | null = null;
+    /** True once the model has been opened: from then on AWS may bill the request, so the hold is never simply given back. */
+    let opened = false;
     try {
       if (!(await limits.claim(caller.userId, request.requestId, now))) return refuse('duplicate_request');
 
-      const route = config.models[request.workload];
+      if (admission.lotMicros > 0) {
+        const reserved = await deps.credits.reserve(caller.userId, {
+          requestId: request.requestId, periodKey: admission.periodKey, allowanceMicros: admission.allowanceMicros,
+          lotMicros: admission.lotMicros, exact: admission.exact, workload: request.workload, modelId: route.primary,
+          requestBytes: request.requestChars, maxTokens: request.maxTokens, appVersion: caller.appVersion,
+        }, now);
+        // The credit was there when the request was admitted and is not now: another request, a refund or a dispute took it.
+        if (!reserved.ok) {
+          if (reserved.code === 'insufficient_credit') return refuse(reserved.code, { balanceMicros: reserved.balanceMicros, requiredMicros: reserved.requiredMicros });
+          return refuse(reserved.code);
+        }
+        held = reserved.reservation;
+      }
+
       const input = (modelId: string): BedrockInput => ({
         modelId,
         messages: request.messages,
@@ -200,25 +251,53 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
       entry.modelId = modelId;
       const catalog = CATALOG[modelId];
 
+      opened = true;
       start();
       streaming = true;
       const summary = await relay(events, { dsml: catalog.dsml, hasTools: request.tools !== null }, send);
 
       const tokens: Usage | null = summary.usage ?? (summary.streamedChars > 0 ? estimateUsage(request.requestChars, summary.streamedChars) : null);
       let billed = 0;
+      // What the allowance paid; equal to `billed` unless top-up credit paid a part.
+      let fromAllowance = 0;
       if (tokens) {
         const cost = costMicros(tokens, config.prices[modelId]);
         billed = billedMicros(cost, config.multiplierBps);
         const record: UsageRecord = {
-          userId: caller.userId, requestId: request.requestId, ts: now.toISOString(), periodKey: plan.periodKey!,
+          userId: caller.userId, requestId: request.requestId, ts: now.toISOString(), periodKey: admission.periodKey,
           workload: request.workload, modelId, region: catalog.region,
           inputTokens: tokens.inputTokens, outputTokens: tokens.outputTokens, costMicros: cost, billedMicros: billed,
           status: summary.failed ? 'error' : 'ok', latencyMs: deps.now().getTime() - startedAt, appVersion: caller.appVersion,
         };
-        try {
-          await deps.meter(record);
-        } catch {
-          try { await deps.meter(record); } catch { entry.meterFailed = true; }
+        fromAllowance = billed;
+        if (held) {
+          // One transaction debits the lots, frees the rest of the hold and writes the usage row and the counters.
+          // If it cannot be written the hold stays, with the real cost kept on it, and the sweep settles it at that
+          // cost later. Only when the cost cannot be kept either does the sweep charge an estimate.
+          const reservation = held;
+          const settle = async () => {
+            const split = await deps.credits.settle(record, config.hkdPerUsdE4, deps.now());
+            if (split) fromAllowance = split.allowanceMicros;
+            else fromAllowance = Math.min(billed, reservation.allowanceMicros);
+          };
+          try {
+            await settle();
+          } catch {
+            try {
+              await settle();
+            } catch {
+              entry.meterFailed = true;
+              const keep = () => deps.credits.keepCost(reservation, record);
+              try { await keep(); } catch { try { await keep(); } catch { /* the sweep charges an estimate */ } }
+            }
+          }
+          held = null;
+        } else {
+          try {
+            await deps.meter(record);
+          } catch {
+            try { await deps.meter(record); } catch { entry.meterFailed = true; }
+          }
         }
         // The alarm is best effort: a failing counter must not fail a request that was already served.
         try {
@@ -233,6 +312,9 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
         entry.inputTokens = tokens.inputTokens;
         entry.outputTokens = tokens.outputTokens;
         entry.billedMicros = billed;
+      } else {
+        // The model reported no usage and produced nothing: nothing is billed, as before top-ups existed.
+        opened = false;
       }
 
       if (summary.failed) {
@@ -243,11 +325,14 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
         send({
           type: 'done', stopReason: summary.stopReason ?? 'end_turn', modelId,
           inputTokens: entry.inputTokens, outputTokens: entry.outputTokens, billedMicros: billed,
-          period: { key: plan.periodKey!, usedMicros: used + billed, capMicros: plan.capMicros },
+          period: { key: admission.periodKey, usedMicros: used + fromAllowance, capMicros: plan.capMicros },
         });
       }
       end();
     } finally {
+      // Nothing was billed (the model could not be opened, or it produced nothing): the hold goes back in full.
+      // A request that failed after the model was opened keeps its hold: the sweep charges an estimate and flags it.
+      if (held && !opened) { try { await deps.credits.release(caller.userId, held.requestId, deps.now()); } catch { /* the sweep resolves it */ } }
       try { await limits.release(caller.userId); } catch { /* the slot expires on its own */ }
     }
   } catch {

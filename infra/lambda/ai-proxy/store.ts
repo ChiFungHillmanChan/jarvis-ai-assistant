@@ -5,6 +5,10 @@ import { effectiveConfig } from './config';
 import type { AiConfig, CatalogEntry, Workload } from './config';
 import { MAX_IN_FLIGHT } from './converse';
 import type { BedrockInput, Deps, UsageRecord } from './converse';
+import { creditStore } from './credit-db';
+import { keepKnownCost, loadState, releaseCredit, reserveCredit, settleCredit } from './credit-store';
+import type { TransactItem } from './credit-store';
+import type { KnownCost, Split } from './credits';
 import { autoTrialPut, autoTrialSlotUpdate } from './entitlement';
 import type { Grant, GrantItem } from './entitlement';
 import { writeDailyAlarmMetric, writeGlobalCeilingMetric, writeLog } from './log';
@@ -125,6 +129,53 @@ export function usageItem(record: UsageRecord): Record<string, unknown> {
   };
 }
 
+/** What is kept of a usage record when its settlement could not be written: the fields its hold does not have already. */
+export function knownCost(record: UsageRecord): KnownCost {
+  return {
+    modelId: record.modelId, region: record.region, inputTokens: record.inputTokens, outputTokens: record.outputTokens,
+    costMicros: record.costMicros, billedMicros: record.billedMicros, status: record.status, latencyMs: record.latencyMs,
+  };
+}
+
+/**
+ * The usage row and the period counters of a request that held top-up credit, written in the transaction that
+ * debits the lots. `billedMicros` on the period stays what the allowance paid, so the allowance check is unchanged;
+ * the per-feature counters are totals. `estimate` is given for a row the sweep wrote for a request that never
+ * settled: the row is marked `estimated` and carries the most JARVIS may have absorbed by charging only that.
+ * `unfundedMicros` is what JARVIS absorbed for certain: billed cost beyond what was held, which nobody is charged.
+ * `debtMicros` is held cost that no lot could pay because a refund took the credit meanwhile: the user owes it.
+ * The four parts always add up to `billedMicros`.
+ *
+ * `creditCentsE8` is the HK$ value of the top-up and debt parts, each at its own lot's rate (see centsE8). It is
+ * kept on the row, and added up per feature on the period beside the micros it stands for, so that the HK$ shown
+ * for a request or a feature is exact: the rest of the cost is valued at the period's rate when it is read.
+ */
+export function fundedWrites(tables: { usage: string; period: string }, record: UsageRecord, split: Split, creditCentsE8: number, hkdPerUsdE4: number, estimate: { absorbedMaxMicros: number } | null): TransactItem[] {
+  const creditMicros = split.topupMicros + split.debtMicros;
+  return [
+    {
+      Put: {
+        TableName: tables.usage,
+        Item: { ...usageItem(record), allowanceMicros: split.allowanceMicros, topupMicros: split.topupMicros, unfundedMicros: split.unfundedMicros, debtMicros: split.debtMicros, creditCentsE8, estimated: estimate !== null, ...(estimate ? { absorbedMaxMicros: estimate.absorbedMaxMicros } : {}) },
+        ConditionExpression: 'attribute_not_exists(sk)',
+      },
+    },
+    {
+      Update: {
+        TableName: tables.period,
+        Key: { userId: record.userId, periodKey: record.periodKey },
+        UpdateExpression: 'ADD billedMicros :a, topupMicros :t, unfundedMicros :u, debtMicros :d, costMicros :c, requests :one, #wb :b, #wr :one, #wk :k, #we :e SET updatedAt = :ts, hkdRateE4 = if_not_exists(hkdRateE4, :rate)',
+        ExpressionAttributeNames: { '#wb': `billed_${record.workload}`, '#wr': `requests_${record.workload}`, '#wk': `credit_${record.workload}`, '#we': `creditCentsE8_${record.workload}` },
+        ExpressionAttributeValues: {
+          ':k': creditMicros, ':e': creditCentsE8,
+          ':a': split.allowanceMicros, ':t': split.topupMicros, ':u': split.unfundedMicros, ':d': split.debtMicros, ':b': record.billedMicros,
+          ':c': record.costMicros, ':one': 1, ':ts': record.ts, ':rate': hkdPerUsdE4,
+        },
+      },
+    },
+  ];
+}
+
 const hkDay = (now: Date): string => new Date(now.getTime() + HK_OFFSET_MS).toISOString().slice(0, 10);
 const globalDayKey = (now: Date) => ({ pk: `day#global#${hkDay(now)}` });
 
@@ -166,6 +217,8 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
   const configTable = env.AI_CONFIG_TABLE!;
   const userMetaTable = env.USER_META_TABLE!;
   const alarmEnv = env.ENV ?? 'unknown';
+  const credits = creditStore(ddb, env.AI_CREDITS_TABLE!, alarmEnv);
+  const usageTables = { usage: usageTable, period: periodTable };
 
   const bedrock = new Map<string, BedrockRuntimeClient>();
   let configWarned = false;
@@ -263,6 +316,8 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
       return out.stream as AsyncIterable<Record<string, any>>;
     },
     async meter(record) {
+      // The period keeps the HK$ rate in effect when it was first used: the allowance is shown at that rate.
+      const { hkdPerUsdE4 } = await config();
       // The Put is conditional so converse's one retry with the same record cannot count the period twice.
       await send(new TransactWriteCommand({
         TransactItems: [
@@ -271,13 +326,21 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
             Update: {
               TableName: periodTable,
               Key: { userId: record.userId, periodKey: record.periodKey },
-              UpdateExpression: 'ADD billedMicros :b, costMicros :c, requests :one, #wb :b, #wr :one SET updatedAt = :ts',
+              UpdateExpression: 'ADD billedMicros :b, costMicros :c, requests :one, #wb :b, #wr :one SET updatedAt = :ts, hkdRateE4 = if_not_exists(hkdRateE4, :rate)',
               ExpressionAttributeNames: { '#wb': `billed_${record.workload}`, '#wr': `requests_${record.workload}` },
-              ExpressionAttributeValues: { ':b': record.billedMicros, ':c': record.costMicros, ':one': 1, ':ts': record.ts },
+              ExpressionAttributeValues: { ':b': record.billedMicros, ':c': record.costMicros, ':one': 1, ':ts': record.ts, ':rate': hkdPerUsdE4 },
             },
           },
         ],
       }));
+    },
+    credits: {
+      load: userId => loadState(credits, userId),
+      reserve: (userId, request, now) => reserveCredit(credits, userId, request, now),
+      settle: (record, hkdPerUsdE4, now) => settleCredit(credits, record.userId, record.requestId, record.billedMicros, now,
+        (split, creditCentsE8) => fundedWrites(usageTables, record, split, creditCentsE8, hkdPerUsdE4, null)),
+      release: (userId, requestId, now) => releaseCredit(credits, userId, requestId, now),
+      keepCost: async (reservation, record) => { await keepKnownCost(credits, record.userId, reservation, knownCost(record)); },
     },
     log: writeLog,
     dailyAlarm: userHash => writeDailyAlarmMetric(userHash, alarmEnv),

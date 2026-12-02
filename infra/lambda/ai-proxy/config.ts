@@ -23,6 +23,15 @@ export interface AiConfig {
   subscriptionAccess: boolean;
   /** Billed total across all users per Hong Kong day at which every request is paused, in real time. */
   globalDailyCapMicros: number;
+  /**
+   * Hong Kong dollars per US dollar, times 10,000 (78000 = HK$7.80), so no money sum ever uses a fraction.
+   * A top-up lot keeps the rate it was bought at; this value applies to new lots and to how the allowance is shown.
+   */
+  hkdPerUsdE4: number;
+  /** Top-up pack sizes in whole Hong Kong dollars. */
+  topUpPacksHkd: number[];
+  /** Calendar months after purchase at which top-up credit expires. */
+  creditExpiryMonths: number;
   models: Record<Workload, { primary: string; fallback: string | null }>;
   prices: Record<string, ModelPrice>;
   pricesCheckedOn: string;
@@ -40,6 +49,12 @@ const MAX_AUTO_TRIAL_CREDIT_MICROS = 20_000_000;
 /** The day's counter row holds one user id per trial, so the limit also bounds the size of that row. */
 const MAX_AUTO_TRIALS_PER_DAY = 1000;
 const wholeUpTo = (value: unknown, max: number): value is number => Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= max;
+/** HK$7.00 to HK$9.00: the peg band is 7.75 to 7.85, so a value outside this is a typing mistake (7.8 or 780 entered raw). */
+const MIN_HKD_PER_USD_E4 = 70_000;
+const MAX_HKD_PER_USD_E4 = 90_000;
+const MAX_TOP_UP_PACKS = 10;
+const MAX_TOP_UP_PACK_HKD = 10_000;
+const MAX_CREDIT_EXPIRY_MONTHS = 60;
 
 function parsePrice(value: unknown): ModelPrice | null {
   if (!isObject(value) || !positive(value.inputMicrosPerMTok) || !positive(value.outputMicrosPerMTok)) return null;
@@ -66,6 +81,13 @@ export function parseConfig(value: unknown): AiConfig | null {
   if (!wholeUpTo(credit, MAX_AUTO_TRIAL_CREDIT_MICROS) || !wholeUpTo(autoTrialMaxPerDay, MAX_AUTO_TRIALS_PER_DAY)) return null;
   if (!positive(autoTrialDays) || autoTrialDays > MAX_AUTO_TRIAL_DAYS) return null;
   const autoTrialCreditMicros = value.autoTrialDays === undefined || value.autoTrialMaxPerDay === undefined ? 0 : credit;
+  // Commercial settings for top-ups. A row written before they existed takes the shipped values; a row that states
+  // one wrongly is invalid as a whole, so a mistyped rate can never price a purchase.
+  const { hkdPerUsdE4 = DEFAULT_CONFIG.hkdPerUsdE4, topUpPacksHkd = DEFAULT_CONFIG.topUpPacksHkd, creditExpiryMonths = DEFAULT_CONFIG.creditExpiryMonths } = value;
+  if (!Number.isSafeInteger(hkdPerUsdE4) || (hkdPerUsdE4 as number) < MIN_HKD_PER_USD_E4 || (hkdPerUsdE4 as number) > MAX_HKD_PER_USD_E4) return null;
+  if (!Array.isArray(topUpPacksHkd) || topUpPacksHkd.length === 0 || topUpPacksHkd.length > MAX_TOP_UP_PACKS) return null;
+  if (!topUpPacksHkd.every(pack => positive(pack) && pack <= MAX_TOP_UP_PACK_HKD) || new Set(topUpPacksHkd).size !== topUpPacksHkd.length) return null;
+  if (!positive(creditExpiryMonths) || creditExpiryMonths > MAX_CREDIT_EXPIRY_MONTHS) return null;
   if (typeof pricesCheckedOn !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(pricesCheckedOn)) return null;
 
   if (!isObject(value.models) || !isObject(value.prices)) return null;
@@ -98,6 +120,9 @@ export function parseConfig(value: unknown): AiConfig | null {
     globalPause,
     subscriptionAccess,
     globalDailyCapMicros,
+    hkdPerUsdE4: hkdPerUsdE4 as number,
+    topUpPacksHkd: [...topUpPacksHkd] as number[],
+    creditExpiryMonths,
     models,
     prices,
     pricesCheckedOn,

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
 const { CATALOG, DEFAULT_CONFIG, parseConfig, effectiveConfig } = loadTs('lambda/ai-proxy/config.ts');
@@ -125,4 +126,44 @@ test('trial fields outside their bounds make the row invalid, which pauses the s
   assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialCreditMicros: 20_000_000 }).autoTrialCreditMicros, 20_000_000);
   assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialDays: 366 }).autoTrialDays, 366);
   assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialMaxPerDay: 1000 }).autoTrialMaxPerDay, 1000);
+});
+
+test('top-ups ship at HK$7.80 per US$1, packs of HK$50, HK$100 and HK$200, and 12 months to expiry', () => {
+  assert.deepEqual([DEFAULT_CONFIG.hkdPerUsdE4, DEFAULT_CONFIG.topUpPacksHkd, DEFAULT_CONFIG.creditExpiryMonths], [78_000, [50, 100, 200], 12]);
+});
+
+test('the top-up settings equal the registry, so the two cannot drift', () => {
+  const registry = JSON.parse(readFileSync(new URL('../../../registry/registry.json', import.meta.url), 'utf8'));
+  const { hkd_per_usd, top_up_packs_hkd, credit_expiry_months } = registry.managed;
+  // The registry holds the rate as a decimal. Read its digits; no fraction is multiplied.
+  const [units, decimals = ''] = String(hkd_per_usd).split('.');
+  assert.match(String(hkd_per_usd), /^\d+(\.\d{1,4})?$/, 'a rate with more than four decimals cannot be held exactly');
+  assert.equal(DEFAULT_CONFIG.hkdPerUsdE4, Number(units + decimals.padEnd(4, '0')));
+  assert.deepEqual(DEFAULT_CONFIG.topUpPacksHkd, top_up_packs_hkd);
+  assert.equal(DEFAULT_CONFIG.creditExpiryMonths, credit_expiry_months);
+});
+
+test('a stored row that omits the top-up settings takes the shipped ones; a wrong value makes the row invalid, which pauses', () => {
+  const { hkdPerUsdE4, topUpPacksHkd, creditExpiryMonths, ...old } = DEFAULT_CONFIG;
+  assert.deepEqual(effectiveConfig({ config: 'current', body: JSON.stringify(old) }), { config: DEFAULT_CONFIG, invalid: false });
+  const custom = { ...DEFAULT_CONFIG, hkdPerUsdE4: 77_512, topUpPacksHkd: [100, 500], creditExpiryMonths: 24 };
+  assert.deepEqual(parseConfig(custom), custom);
+  const bad: [string, unknown[]][] = [
+    // 7.8 and 780 are the rate typed without the scale; both would misprice every purchase.
+    ['hkdPerUsdE4', [7.8, 780, 7_800, 69_999, 90_001, 780_000, 0, -78_000, '78000', null, true]],
+    ['topUpPacksHkd', [[], [0], [-50], [50.5], [50, 50], [10_001], ['50'], 50, null, {}, Array.from({ length: 11 }, (_, i) => i + 1)]],
+    ['creditExpiryMonths', [0, -1, 1.5, 61, '12', null, true]],
+  ];
+  for (const [field, values] of bad) {
+    for (const odd of values) {
+      assert.equal(parseConfig({ ...DEFAULT_CONFIG, [field]: odd }), null, `${field} ${JSON.stringify(odd)}`);
+      const row = effectiveConfig({ config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, [field]: odd }) });
+      assert.deepEqual([row.invalid, row.config.globalPause], [true, true], `${field} ${JSON.stringify(odd)}`);
+    }
+  }
+  assert.equal(parseConfig({ ...DEFAULT_CONFIG, hkdPerUsdE4: 70_000 }).hkdPerUsdE4, 70_000);
+  assert.equal(parseConfig({ ...DEFAULT_CONFIG, hkdPerUsdE4: 90_000 }).hkdPerUsdE4, 90_000);
+  // The parsed packs are a copy: changing them cannot change the shipped defaults.
+  parseConfig(DEFAULT_CONFIG).topUpPacksHkd.push(1);
+  assert.deepEqual(DEFAULT_CONFIG.topUpPacksHkd, [50, 100, 200]);
 });

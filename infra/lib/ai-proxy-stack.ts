@@ -76,6 +76,7 @@ export class AiProxyStack extends cdk.Stack {
         AI_PERIOD_TABLE: props.aiTables.period.tableName,
         AI_GRANTS_TABLE: props.aiTables.grants.tableName,
         AI_CONFIG_TABLE: props.aiTables.config.tableName,
+        AI_CREDITS_TABLE: props.aiTables.credits.tableName,
         AI_LIMITS_TABLE: limitsTable.tableName,
         ENV: props.envName,
       },
@@ -99,6 +100,10 @@ export class AiProxyStack extends cdk.Stack {
     }));
     allow(props.aiTables.period, 'dynamodb:GetItem', 'dynamodb:UpdateItem');
     allow(props.aiTables.usage, 'dynamodb:PutItem');
+    // Top-up credit: one consistent Query reads a user's lots and holds; a hold is put, then deleted when the
+    // request settles, and the lots it spent are put back whole, all inside TransactWriteItems. The proxy reads
+    // no index and never touches another table's rows through this grant.
+    allow(props.aiTables.credits, 'dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:DeleteItem');
     allow(limitsTable, 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem');
     // Plain table grants carry no key permissions, so the data key keeps the same actions the table read/write grants gave it.
     props.kmsKey.grant(proxyFn, 'kms:Decrypt', 'kms:DescribeKey', 'kms:Encrypt', 'kms:GenerateDataKey*', 'kms:ReEncrypt*');

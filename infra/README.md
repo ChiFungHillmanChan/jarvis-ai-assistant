@@ -5,9 +5,9 @@ Cloud control plane for JARVIS. Deploys to account `759626151650` in `ap-southea
 ## Stacks
 
 - `Jarvis-<env>-Auth` -- Cognito user pool (managed login, Google IdP, account-link trigger) + KMS CMK
-- `Jarvis-<env>-Data` -- S3 sync bucket + DynamoDB user meta + plugin registry
+- `Jarvis-<env>-Data` -- S3 sync bucket + DynamoDB user meta + plugin registry + JARVIS AI tables (usage, period, grants, config, credits)
 - `Jarvis-<env>-Observability` -- CloudWatch dashboard + budget alarms + SNS
-- `Jarvis-<env>-Payment` -- control-plane HTTP API: Stripe webhook, JWT-authorised `/checkout`, `/portal` and `/me`
+- `Jarvis-<env>-Payment` -- control-plane HTTP API: Stripe webhook, JWT-authorised `/checkout`, `/portal`, `/me`, `/topup`, `/usage` and `/billing/history`; scheduled credit maintenance and its alarms
 - `Jarvis-<env>-Registry` -- signed model registry: private S3 bucket, GitHub OIDC publisher role, public `GET /v1/registry` on the Payment stack's HTTP API (dev and prod only)
 - `Jarvis-<env>-AiProxy` -- JARVIS AI: streaming Lambda Function URL (`POST /v1/converse`) that relays to Bedrock, with the limits table, alarms, the Bedrock budget and its kill switch (sandbox only)
 
@@ -167,7 +167,7 @@ Checkout、Webhook、Portal 及 `/me` Lambda 均為 `Active`／`Successful`，�
 - `TRIAL_DAYS`（CDK context：`trialDays`，預設 28，只接受 1 至 730 的整數）是首次訂閱者的免費試用日數；更改只需重新部署 Payment stack，毋須發佈 App。`/me` 以同一設定顯示試用日數。
 - Stripe restricted key 另需 **Promotion Codes: Read**，App 內「我有優惠碼」才可查核優惠碼。
 - JWT 驗證後的 `POST /checkout` 接受 `{tier, locale?, code?}`，`POST /portal` 接受 `{locale?}`，身份只取已驗證的 `sub`。`locale` 只使用 `en` 或 `zh-HK`，其餘預設 `en`。成功回傳 `{url, session_id}`；已有訂閱的 Checkout 會回 Portal 並包含 `already_subscribed: true`；未能識別或被拒絕的 `code` 回 `400 invalid_code`；`TRIAL_DAYS` 設定無效時回 `503 billing_trial_not_configured`。
-- Webhook 必須訂閱 `checkout.session.completed`、`checkout.session.async_payment_succeeded`、`checkout.session.async_payment_failed`、`customer.subscription.created`、`customer.subscription.updated`、`customer.subscription.deleted`、`customer.subscription.paused`、`customer.subscription.resumed`、`invoice.paid`、`invoice.payment_failed`。請使用上述 API 版本的 endpoint，簽章 secret 必須與 endpoint 配對；事件的原始 body 不能先重新編碼。
+- Webhook 必須訂閱 `checkout.session.completed`、`checkout.session.async_payment_succeeded`、`checkout.session.async_payment_failed`、`customer.subscription.created`、`customer.subscription.updated`、`customer.subscription.deleted`、`customer.subscription.paused`、`customer.subscription.resumed`、`invoice.paid`、`invoice.payment_failed`。增值額度另需 `refund.created`、`refund.updated`、`refund.failed`、`charge.dispute.created`、`charge.dispute.closed` 五個事件（見下文「增值額度」；未加入前，退款及爭議不會反映在額度上）。請使用上述 API 版本的 endpoint，簽章 secret 必須與 endpoint 配對；事件的原始 body 不能先重新編碼。
 - API key 需能讀取 customer、subscription、invoice、Checkout Session，並建立 customer／Checkout／Portal Session 及 expire Checkout Session。Lambda 的 Portal IAM 只讀取 user-meta 與 Stripe secret；Checkout／webhook 可更新 user-meta 的 billing 欄位及 lease。
 - Checkout 以每帳戶 120 秒 lease 配合穩定 Stripe 冪等鍵串行處理；`billing_busy` 或 `billing_checkout_processing` 的 409 表示稍後重試。AWS 寫入失敗後會保存 attempt，優先回復已建立的 customer／session。未能確認的 attempt 超過 23 小時會回 503，必須先在 Stripe 核對及修復映射；不要直接刪除 attempt 再付款，以免越過 Stripe 冪等保證期限建立重複交易。已知 session 正常到期或訂閱取消後可重新付款。
 - Webhook 不使用事件時間排序或事件中的舊 tier；每次重讀當前 Stripe 狀態並核對 customer／user。重送只重新寫入當前狀態，不建立付款；讀取、身份核對、鎖或寫入失敗回非 2xx，供 Stripe 重試。`past_due` 保留既有寬限政策；首次非同步付款未完成不授予付費 tier。付費版 App 現已加入付費牆：帳戶未達 Pro 或 Team（包含試用期）前會擋在牆前。
@@ -201,6 +201,22 @@ export STRIPE_PORTAL_CONFIGURATION_ID="$(live stripe-portal STRIPE_PORTAL_CONFIG
 ```
 
 讀到的值是空的，或變數不存在（aws 會輸出 `None`）時，合成同樣會停止。更換 Stripe 帳戶時才改用新帳戶的 id，並以 `--context` 或環境變數提供。
+
+增值面額的 Price id 是第四項設定，但**不屬於上述必須提供的三個值**：
+
+| CDK context | 環境變數 | 格式 |
+| --- | --- | --- |
+| `stripeTopUpPriceIds` | `STRIPE_TOPUP_PRICE_IDS` | `<港元面額>=<price id>`，以逗號分隔，例如 `50=price_a,100=price_b,200=price_c` |
+
+沒有提供時合成照常完成，topup 及 webhook 兩個函式的 `STRIPE_TOPUP_PRICE_IDS` 會是空字串：`POST /topup` 回應 503 `topup_prices_not_configured`，不會建立任何付款；webhook 收到已付款的增值時回應非 2xx，Stripe 會持續重送，直至設定部署為止。有提供但格式不對時，合成會停止。**已設定的環境其後每次部署 Payment stack 都要再提供這個值**，否則它會被空字串取代、增值即時停售；部署前可用上文的 `live stripe-topup STRIPE_TOPUP_PRICE_IDS` 讀出現有的值。面額必須與設定列的 `topUpPacksHkd` 完全對應：任何一個面額欠缺 Price id，全部面額一併停售。
+
+prod（live 模式）三個面額的 Price id 如下，只在部署 prod 時以 context 或環境變數提供，不寫入程式碼：
+
+```bash
+export STRIPE_TOPUP_PRICE_IDS='50=price_1UiErVFnOSzNPaYKHvNeOZWI,100=price_1UiErVFnOSzNPaYKr2fGCH8y,200=price_1UiErWFnOSzNPaYKTRDTX6z0'
+```
+
+sandbox 使用 test 模式，須另行在 test 模式建立三個港元一次性 Price（HK$50、HK$100、HK$200），不能使用上面的 live id。
 
 只有尚未設定 Stripe id 的環境可以明確略過檢查：加上 `--context allowMissingStripeIds=true`，三個值會以空字串部署。dev 現時屬於這種情況。sandbox 及 prod 已有 id，不應使用這個選項。只在本機合成範本、不作部署時，亦可使用它。
 
@@ -275,11 +291,12 @@ HTTP 200，`content-type: text/event-stream`。每個事件是一行 `data: <JSO
 用戶端須留意：
 
 - **`done.modelId` 可以每次不同。** 主模型開啟串流時出現任何錯誤（不限於節流或無法使用），伺服器都會改用備用模型，所以同一個 `workload` 的兩次請求可以由不同模型回答。用戶端不應假設 `modelId` 固定，亦不應以它作判斷。
+- **`done.period` 只反映月度額度（或試用）。** 由增值額度支付的部分不計入 `period.usedMicros`。沒有授權、只靠增值額度的用戶，`period.key` 是香港曆月（`mYYYY-MM`）、`usedMicros` 及 `capMicros` 都是 0。`billedMicros` 仍是這次請求的全部收費。增值餘額以 `GET /me` 的 `jarvisAi.balance` 為準。
 - **`done.period.usedMicros` 只供參考。** 它是請求開始時讀到的用量加上這次的收費。同一用戶有多個請求同時進行時，這個數字不包括其他請求的收費，所以會偏低；多個請求同時通過上限檢查時，實際用量亦可以超過 `capMicros`。準確的用量以 `GET /me` 的 `jarvisAi.usedMicros` 為準。
 
 ### 拒絕的回應
 
-串流開始前被拒絕時，回應是 `content-type: application/json` 的 `{"error": "<代碼>"}`。只有 `cap_reached` 另有 `capMicros` 及 `periodEndsAt` 兩個欄位。檢查次序由上至下：
+串流開始前被拒絕時，回應是 `content-type: application/json` 的 `{"error": "<代碼>"}`。`cap_reached` 另有 `capMicros` 及 `periodEndsAt` 兩個欄位；`settle_balance` 及 `insufficient_credit` 的附加欄位見下表。檢查次序由上至下：
 
 | HTTP | `error` | 何時出現 |
 | --- | --- | --- |
@@ -287,16 +304,20 @@ HTTP 200，`content-type: text/event-stream`。每個事件是一行 `data: <JSO
 | 401 | `unauthenticated` | 沒有 token、token 無效或過期、不是 access token、不是這個 app client |
 | 503 | `upstream_error` | 暫時取不到 Cognito 的簽署金鑰。可以重試，不應因此登出用戶 |
 | 400 | `bad_request` | 請求內容不符合上文的規則 |
-| 403 | `suspended` | 帳戶的 AI 使用權被停用 |
+| 403 | `suspended` | 帳戶的 AI 使用權被停用，或該用戶有一宗增值付款的爭議（dispute）尚未了結 |
+| 402 | `settle_balance` | 用戶有欠款（退款時已使用的額度無法從餘額扣回，或請求完成時其預留的額度已被退款收回）。附 `debtMicros`（整數微美元；極少數情況下沒有這個欄位）。下一次增值會先償還欠款，還清後才可使用 |
 | 402 | `not_entitled` | 沒有有效授權：試用已過期或被撤銷、自動試用已關閉、當日的自動試用名額已滿，或新用戶在全域暫停期間到來 |
 | 503 | `paused` | 全域暫停（包括設定列無效） |
 | 402 | `trial_credit_used` | 試用授權的額度已用完 |
 | 402 | `cap_reached` | `complimentary` 授權（或日後的訂閱）在本期的用量已達上限。附 `capMicros`、`periodEndsAt` |
+| 402 | `insufficient_credit` | 月度額度（或試用）已用完或沒有授權，用戶有增值餘額，但未被其他進行中請求佔用的餘額不足以支付這次請求的最高可能收費。附 `balanceMicros`（可動用的增值餘額）及 `requiredMicros`（這次請求的最高可能收費） |
 | 503 | `paused` | 所有用戶合計已達全域每日上限（香港時間每日重設），或無法讀取該合計 |
 | 429 | `rate_limited` | 超過每分鐘上限、同時進行中的請求已有 8 個，或 Bedrock 節流 |
 | 409 | `duplicate_request` | `requestId` 在 24 小時內用過 |
 | 502 | `model_unavailable` | 主模型及備用模型都無法使用（包括預算 kill switch 已啟動） |
 | 502 | `upstream_error` | 串流開始前的其他失敗，包括 Bedrock 不接受這個請求的內容。極少數情況下是 500 |
+
+有增值餘額（未到期、未用完）的用戶，不會得到 `not_entitled`、`trial_credit_used` 或 `cap_reached`：這三種情況會改由增值額度支付，餘額不足時回應 `insufficient_credit`。沒有增值餘額的用戶，回應與以往完全相同。`suspended`、`settle_balance` 及 `insufficient_credit` 亦可以在 `duplicate_request` 的檢查之後出現（請求開始後，餘額被同時進行的另一個請求佔用，或剛好有退款、爭議到來）。
 
 Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429，內容不是上述格式。
 
@@ -323,8 +344,8 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 | 欄位 | 類型 | 說明 |
 | --- | --- | --- |
 | `entitled` | boolean | 現時是否有使用權 |
-| `source` | `"grant"`、`"subscription"` 或 `null` | 使用權的來源。訂閱來源現時關閉 |
-| `state` | 字串 | `"grant_trial"`（試用授權，包括自動試用）、`"complimentary"`（按月的贈送授權）、`"suspended"`、`"none"`；訂閱開啟後另有 `"trial"`、`"pro"` |
+| `source` | `"grant"`、`"subscription"`、`"topup"` 或 `null` | 使用權的來源。訂閱來源現時關閉。`"topup"` 只在沒有授權、只靠增值餘額時出現 |
+| `state` | 字串 | `"grant_trial"`（試用授權，包括自動試用）、`"complimentary"`（按月的贈送授權）、`"suspended"`、`"none"`；訂閱開啟後另有 `"trial"`、`"pro"`。增值額度加入 `"topup"`（沒有授權但有增值餘額）及 `"debt"`（有欠款） |
 | `periodKey` | 字串或 `null` | 計算期的識別碼，不透明。沒有使用權時是 `null` |
 | `periodEndsAt` | ISO 時間或 `null` | 試用授權：試用到期時間。按月授權：本月結束時間（香港時間） |
 | `usedMicros` | 整數 | 本期已收費用量；沒有使用權時是 0 |
@@ -333,6 +354,8 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 | `hardStop` | boolean | 現時一律是 `true`：到達上限即停止 |
 | `paused` | boolean | 設定列的全域暫停。不反映全域每日上限 |
 | `accessRequestedAt` | ISO 時間或 `null` | 用戶上次以 `POST /me/ai-access-request` 申請使用權的時間 |
+
+以上十一個欄位的名稱及意義與以往相同。增值額度在同一物件內另加七個欄位（`balance`、`allowance`、`lots`、`debt_usd_micros`、`debt_hkd`、`usage_by_feature`、`notices`），見下文「增值額度」。下面兩個例子只列出原有的欄位。
 
 自動試用的例子（剛建立）：
 
@@ -371,6 +394,327 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 ```
 
 指令先在該環境的 user pool 找出用戶，顯示該 Cognito 帳戶的狀態（`UserStatus`、是否啟用、是否外部供應商身份）及將要寫入的內容，輸入 `yes` 後才寫入；`--env prod` 須輸入 `prod`。輸入其他內容，或 stdin 已關閉（例如以管道執行），不會寫入，指令顯示「Nothing was written.」並以非零狀態結束。已停用的帳戶不能建立授權（仍可列出及撤銷）。`--usd` 是已收費金額（大於 0、最多 100）；`--days` 是 1 至 366。`trial` 是整個有效期內的一筆額度；`complimentary_pro` 是每個香港曆月的額度。用戶同時有多於一筆有效授權時，以最新建立的一筆為準。撤銷只標記 `revokedAt`，不會刪除該列。
+
+## 增值額度（預付 HK$ 額度）
+
+用戶可以一次性付款購買 JARVIS AI 額度。本節是桌面程式所依據的合約，內容與 `lambda/ai-proxy/credits.ts`（金額規則）、`credit-store.ts`（帳本）、`lambda/stripe-checkout/topup.ts`、`lambda/stripe-webhook/topup-events.ts`、`lambda/me/` 的程式碼一致。**桌面程式尚未使用這些端點**（付費牆及「購買額度」按鈕在另一個 PR）。
+
+### 規則
+
+- **面額**：HK$50、HK$100、HK$200（設定列的 `topUpPacksHkd`）。
+- **匯率**：每 1 美元兌 7.8 港元（設定列的 `hkdPerUsdE4`，78000 即 7.8000）。每筆額度在入帳時固定其匯率，其後更改設定不影響已購買的額度：未動用的 HK$50 永遠顯示 HK$50.00。額度以整數微美元記帳（HK$50 = 6,410,256 微美元），港元金額以整數仙記帳，全部計算不使用浮點數。
+- **有效期**：由付款時間起計 12 個月（`creditExpiryMonths`）。到期的一刻起，該筆額度不能再使用，讀取時亦不再計入餘額；每日的排程其後把餘額歸零並留下帳本紀錄及通知。
+- **使用次序**：先用月度額度（或試用），用完才用增值額度；增值額度之間先用最早到期的一筆。
+- **預留再結算**：月度額度不足以支付一次請求的最高可能收費時，伺服器先在增值額度預留差額，回覆完成後按實際收費扣除，餘下的即時釋放。月度額度已用完（或沒有授權）時，增值餘額必須足以支付整次請求的最高可能收費，否則回應 402 `insufficient_credit`。預留不會多於可動用的餘額，八個同時進行的請求亦不會令餘額變成負數。
+- **未能結算的預留**：請求在模型開始後中斷而無法結算時，預留會保留，由每 15 分鐘執行一次的排程處理：預留滿 15 分鐘後，按請求的輸入大小估算收費（不計輸出），用量紀錄標示為估算（`estimated: true`），並通知創辦人。例外：請求已經完成、實際用量已知，只是結算兩次都寫不進帳本時，伺服器會把實際用量（模型、區域、token 數目、成本、收費、狀態及延遲，不含任何內容）記在該預留上（`knownCost`）；排程其後按這個**實際金額**結算，寫入的用量紀錄與正常結算完全相同，不標示為估算，亦不產生標記（代理的 `meterFailed` 警報已經通知）。只有連實際用量也記不下時，才按上述估算收費。
+- **退款**：以 Stripe 退款成功（`succeeded`）為準，按退款佔該次付款的比例收回額度。該筆額度的餘額不足（已使用）時，不足之數從其他額度扣除；仍不足時記為欠款。有欠款的用戶不能使用 JARVIS AI（402 `settle_balance`），下一次增值會先償還欠款。同一筆退款重複送達只處理一次；同一次付款可以分多次部分退款。
+- **退款與進行中的請求**：退款（或敗訴的爭議）收回額度時，不理會該額度是否正被進行中的請求預留，所以退款當下的通知、帳目及欠款數字都是準確的，用戶亦不會因為有請求仍在進行而被擋住。該請求完成結算時，如果它預留的額度已被收回，欠缺的部分先從其他**沒有被預留**的額度按使用次序扣除；仍不足時才記為欠款，並另有一行帳目（`debt`，`reference` 是請求 id）、一則通知（`kind: "debt"`）及一個創辦人標記（`debt_recorded`）。請求沒有產生收費的話，不會有欠款。退款與結算無論誰先誰後，用戶最終的餘額減欠款都相同。「沒有被預留」是以該請求結算當刻計算：被收回額度的預留不會預先佔用其他額度，所以其間另一個請求可以預留其他額度的全部餘額；先前的請求結算時如果找不到未被預留的額度，其收費會暫時記為欠款，待另一個請求結算並釋放未用的預留時立即償還（測試：`credits.test.ts`「credit a refund removed from under a hold…」）。額度在請求進行期間到期而又被退款時（不論先後），用戶不會因未使用的額度而欠款或失去其他額度：退款先從該筆額度本身扣除，請求只就實際使用而該筆額度已不足的部分動用其他額度或記為欠款（測試：「a lot expires and is refunded while a request holds it…」）。
+- **退款失敗**：Stripe 回報退款失敗或被取消（`failed`、`canceled`）時，伺服器會記下這筆退款已失敗。尚未收回額度的，其後即使收到同一筆退款「已成功」的事件（Stripe 不保證事件次序，重送的事件可能遲到），亦不會收回額度，並通知創辦人（`refund_not_applied`）。額度已被收回的，額度不會自動補回：用戶收到 `refund_failed` 通知，創辦人收到 `refund_reversed` 標記，而該筆退款的金額會記在該筆額度上（「已收回額度但未退款」，`unrefundedCents`）。其後同一筆額度再有退款成功（即創辦人在 Stripe 重新發出退款，退款 id 不同）或爭議敗訴時，先抵銷這個金額，只就超出的部分再收回額度，所以重新發出的退款不會令用戶被扣兩次。
+- **爭議（dispute）**：爭議開啟期間，該用戶的 JARVIS AI 停用（403 `suspended`），亦不能再增值。爭議勝訴後恢復；敗訴則當作該金額的退款處理。
+- **金額來源**：入帳金額只取自 Stripe 回報的實付資料（貨幣必須是 `hkd`、`amount_total` 及項目的 Price 必須與一個已設定的面額完全相符），不採用用戶端或 metadata 的任何數值。不相符的付款不會建立額度，只會記錄並通知創辦人處理。
+
+### `GET /me` 的 `jarvisAi` 新增欄位
+
+新欄位使用 snake_case。港元金額是兩位小數的字串（例如 `"63.20"`），美元金額是整數微美元。
+
+| 欄位 | 類型 | 說明 |
+| --- | --- | --- |
+| `balance` | `{usd_micros, hkd}` | 未到期的增值餘額合計（不包括月度額度）。`hkd` 按每筆額度各自的匯率換算後相加。進行中請求所預留的部分仍計算在內 |
+| `allowance` | `{included_usd_micros, used_usd_micros, resets_at, hkd_rate, included_hkd, used_hkd, remaining_hkd}` | 月度額度（或試用）：額度、已用、期末時間（沒有授權時是 `null`），以及顯示用的匯率（例如 `"7.8000"`）。匯率在該期第一次使用時固定；該期未有用量時是現行匯率。三個港元欄位按這個匯率計算：`included_hkd` 及 `used_hkd` 各自由微美元換算並四捨五入至仙；`remaining_hkd` 是 `included_hkd` 減 `used_hkd`（不會少於 `"0.00"`），所以三個數字必定相符 |
+| `lots` | 陣列 | 每筆增值額度：`id`、`hkd_paid`、`remaining_usd_micros`、`remaining_hkd`、`purchased_at`、`expires_at`、`status`（`"active"`、`"depleted"`、`"expired"`、`"refunded"`）。可使用的排在最前（按使用次序），其餘按購買時間由新至舊；最多 50 筆 |
+| `debt_usd_micros` | 整數 | 欠款；沒有時是 0 |
+| `debt_hkd` | 字串 | 欠款的港元金額；沒有時是 `"0.00"`。計算方法見下文「港元金額的計算」 |
+| `usage_by_feature` | 物件 | 本期每項功能（`chat`、`mail_analysis`、`mail_sort`、`voice`）的 `requests`、`billed_usd_micros` 及 `billed_hkd`，月度額度與增值額度支付的合計。沒有授權時，「本期」是香港曆月 |
+| `notices` | 陣列 | 最近 10 則通知，由新至舊：`kind`（`"refund"`、`"refund_failed"`、`"debt"`、`"expiry"`、`"dispute_opened"`、`"dispute_won"`、`"dispute_lost"`）、`at`、`lot_id`、`hkd`（退款、到期或爭議的金額；`"debt"` 則是欠款金額）、`taken_hkd`（退款時，該次購買已使用而要從其他餘額扣回的金額）、`debt_usd_micros`、`debt_hkd`（未能扣回而記為欠款的金額） |
+
+#### 港元金額的計算
+
+桌面程式只顯示伺服器提供的港元金額，不自行換算。所有港元金額都以整數運算得出，不使用浮點數；每個金額只在最後進位一次。
+
+| 金額 | 採用的匯率 | 進位 |
+| --- | --- | --- |
+| `lots[].remaining_hkd`、`balance.hkd` | 每筆額度入帳時固定的匯率；`balance.hkd` 是各筆額度的金額相加 | 每筆額度四捨五入至仙 |
+| `allowance.included_hkd`、`allowance.used_hkd` | 該期固定的匯率（`allowance.hkd_rate`） | 四捨五入至仙 |
+| `allowance.remaining_hkd` | 不另行換算：`included_hkd` 減 `used_hkd`，不少於 0 | 不適用 |
+| `usage_by_feature.<功能>.billed_hkd`、`GET /usage` 每筆紀錄的 `billed_hkd` | 一次收費按付款來源分開計值：由月度額度支付（及由 JARVIS 承擔）的部分按該期固定的匯率；由每筆增值額度支付的部分按該筆額度自己的匯率；記為欠款的部分按欠款所屬額度的匯率 | 各部分先以整數準確相加，最後才四捨五入至仙一次 |
+| `debt_hkd` | 現行設定的匯率（`hkdPerUsdE4`） | 無條件進位至仙 |
+| `notices[]` 及 `GET /billing/history` 的金額 | 相關額度入帳時固定的匯率（寫入時已計算並儲存，其後不變） | 四捨五入至仙 |
+
+- **`debt_hkd` 的來由**：欠款以微美元記帳，不屬於任何一筆額度，所以沒有自己的匯率。欠款由下一次增值償還，而新增值的額度按當時設定的匯率換算，因此 `debt_hkd` 採用現行設定的匯率，並無條件進位：它是「按現行匯率，最少要增值多少港元才足以還清欠款」。只要有欠款，這個數字不會是 `"0.00"`。設定的匯率更改後，這個數字會隨之改變；`debt_usd_micros` 不變。通知內的 `debt_hkd` 是記下欠款當時按該筆額度匯率計算的金額，兩者可以相差一仙；帳戶的欠款總額一律以頂層的 `debt_hkd` 為準。
+- **一次收費由多個來源支付時**（例如月度額度加兩筆不同匯率的增值額度），`billed_hkd` 是各部分的準確金額相加後才進位，不是各部分分別進位後相加，所以不會因為拆分而多出或少了一仙。
+- **不要把多筆 `billed_hkd` 相加**：每筆請求的金額一般少於一仙，各自進位後相加會與 `usage_by_feature` 的合計不同。要顯示合計，請使用 `usage_by_feature.<功能>.billed_hkd`。同理，`usage_by_feature` 四項功能的 `billed_hkd` 相加，與 `allowance.used_hkd` 亦可能相差數仙。
+
+退款通知的三個金額對應這句話：「已退款 HK$`hkd`；該次購買已使用的額度中，HK$`taken_hkd` 已從你的餘額扣回」，有欠款時再加「尚欠 HK$`debt_hkd`」。通知文字由用戶端按語言顯示，伺服器只提供金額。
+
+`"refund_failed"` 表示一筆退款在額度已被收回之後，Stripe 回報該退款失敗或被取消：款項沒有退回用戶，而額度亦沒有自動補回，須由創辦人處理。`hkd` 是該筆退款的金額，其餘金額欄位是 0。每筆退款最多出現一次。用戶端應顯示「這筆退款未能完成，我們會跟進」一類的訊息。
+
+`"debt"` 表示一個請求完成時，它預留的額度已被退款（或敗訴的爭議）收回，而其他額度亦不足以支付，該請求的收費因而記為欠款。`hkd` 與 `debt_hkd` 都是這次記下的欠款（按被收回的那筆額度的匯率換算），`debt_usd_micros` 是同一金額的微美元，`taken_hkd` 是 0，`lot_id` 是被收回的那筆額度。每個請求最多出現一次。這與退款通知內的欠款是兩回事：退款通知的欠款在退款當下記下，`"debt"` 通知的欠款在請求結算時記下；帳戶的欠款總額一律以 `debt_usd_micros`（`jarvisAi` 頂層）為準。用戶端應顯示「有一次使用在退款後才完成，費用 HK$`hkd` 已記為欠款，下次增值時會先扣除」一類的訊息。
+
+**用戶端必須處理的值**（遇到不認識的值時應顯示通用訊息，不可當作錯誤）：`notices[].kind` 現有七種（上表）；`state` 的 `"topup"`、`"debt"`；`source` 的 `"topup"`；`GET /usage` 的 `funding_source` 四種及 `debt_usd_micros`；`GET /billing/history` 的 `type` 九種；`/v1/converse` 的 402 `settle_balance`、402 `insufficient_credit`。
+
+原有欄位在以下三種情況有新的值，其他情況與以往完全相同：
+
+| 情況 | `entitled` | `source` | `state` | 其他 |
+| --- | --- | --- | --- | --- |
+| 沒有授權，但有增值餘額 | `true` | `"topup"` | `"topup"` | `periodKey` 是香港曆月（`mYYYY-MM`），`periodEndsAt` 是月底；`usedMicros`、`includedMicros`、`capMicros` 都是 0 |
+| 有欠款 | `false` | 不變 | `"debt"` | 其餘欄位不變。請求會得到 402 `settle_balance` |
+| 有未了結的爭議 | `false` | 不變 | `"suspended"` | 其餘欄位不變。請求會得到 403 `suspended` |
+
+**有授權而月度額度已用完的用戶**（`usedMicros >= capMicros`），只要 `balance.usd_micros` 大於 0，請求仍會獲接納並由增值額度支付。用戶端判斷可否使用時，須同時查看 `balance`，不能只看 `usedMicros` 與 `capMicros`。
+
+讀取增值資料失敗時，`jarvisAi` 整個是 `null`（與讀取其他 AI 資料失敗時相同），不會只回傳部分欄位。
+
+### `POST /topup`
+
+`POST <ApiBaseUrl>/topup`，需 Cognito access token。請求內容 `{"pack": 50, "locale": "zh-HK"}`：`pack` 是面額（整數港元），`locale` 可省略（`en` 或 `zh-HK`，預設 `en`）。成功時回應 200 `{"checkoutUrl": "https://checkout.stripe.com/..."}`，用戶端在瀏覽器開啟。付款完成後 Stripe 轉到 `https://jarvis-automation.com/<locale>/payment/success?session_id=...`，取消則到 `/payment/cancel`，與訂閱付款相同。
+
+這個端點不會入帳。額度由 webhook 在 Stripe 確認付款後建立，一般在數秒內；用戶端在付款頁關閉後應重新讀取 `GET /me`，並容許短暫延遲。延遲到帳的付款方式會在款項確認後才入帳。
+
+| HTTP | `error` | 何時出現 |
+| --- | --- | --- |
+| 401 | `missing_identity` | token 內沒有用戶身份 |
+| 400 | `invalid_pack` | `pack` 不是現有的面額 |
+| 503 | `topup_prices_not_configured` | 這個環境未設定面額的 Stripe Price id |
+| 503 | `topup_unavailable` | 設定列無效 |
+| 503 | `paused` | 全域暫停期間不售賣額度 |
+| 403 | `suspended` | 帳戶的 AI 使用權被停用，或有未了結的爭議 |
+| 409 | `billing_busy` | 同一帳戶另一個付款操作正在進行，稍後重試 |
+
+有欠款的用戶可以增值（增值正是償還欠款的方法）。API Gateway 對這條路由的限流是每秒 2 次、burst 5。
+
+### `GET /usage`
+
+`GET <ApiBaseUrl>/usage?cursor=&limit=`，需 Cognito access token。回傳登入用戶自己的請求紀錄，由新至舊。`limit` 是 1 至 100，預設 50；`cursor` 是上一頁回應的 `next_cursor`。
+
+```json
+{
+  "items": [{
+    "request_id": "…", "time": "2026-12-02T04:00:00.000Z", "feature": "chat", "model": "qwen.qwen3-32b-v1:0",
+    "input_tokens": 1000, "output_tokens": 500, "billed_usd_micros": 1090, "billed_hkd": "0.01", "status": "ok",
+    "funding_source": "mixed", "allowance_usd_micros": 300, "topup_usd_micros": 790, "debt_usd_micros": 0, "estimated": false
+  }],
+  "next_cursor": null
+}
+```
+
+`billed_hkd` 是 `billed_usd_micros` 的港元金額（兩位小數的字串），計算方法見上文「港元金額的計算」；所屬期間沒有記錄匯率的舊紀錄，按現行設定的匯率計算。`funding_source` 是 `"allowance"`、`"topup"`、`"mixed"` 或 `"none"`（沒有任何額度支付的收費，極少出現）。`debt_usd_micros` 一般是 0；大於 0 時，該請求預留的額度在它完成前已被退款收回，這部分收費記為用戶的欠款（見上文 `"debt"` 通知），並當作由增值額度支付來決定 `funding_source`。`allowance_usd_micros`、`topup_usd_micros`、`debt_usd_micros` 加上 JARVIS 自行承擔的部分，等於 `billed_usd_micros`。`status` 是 `"ok"` 或 `"error"`。`estimated` 是 `true` 時，該請求未能正常結算，收費是估算。紀錄只有時間、功能、模型、token 數目及金額，沒有任何提示、訊息或回覆內容；用量紀錄保留約 400 日。`next_cursor` 是 `null` 即沒有下一頁。錯誤：400 `invalid_limit`、400 `invalid_cursor`、401 `missing_identity`、500 `history_unavailable`。
+
+### `GET /billing/history`
+
+`GET <ApiBaseUrl>/billing/history?cursor=`，需 Cognito access token。回傳登入用戶自己的額度帳目，由新至舊，每頁 50 筆。
+
+```json
+{
+  "items": [
+    { "type": "refund", "at": "2026-12-02T04:00:00.000Z", "lot_id": "cs_…", "hkd": "20.00", "usd_micros": 2564102, "reference": "re_…" },
+    { "type": "purchase", "at": "2026-12-01T04:00:00.000Z", "lot_id": "cs_…", "hkd": "50.00", "usd_micros": 6410256, "reference": "cs_…" }
+  ],
+  "next_cursor": null
+}
+```
+
+`type` 是 `"purchase"`（購買）、`"debt_settlement"`（新購買的額度，或請求完成後釋放的預留，用於償還欠款）、`"refund"`（退款收回的額度）、`"refund_shortfall"`（退款時從其他額度扣回的部分）、`"debt"`（未能扣回而記下的欠款：退款時記下的，`reference` 是退款或爭議的 id；請求結算時記下的，`reference` 是請求 id）、`"expiry"`（到期）、`"dispute_opened"`、`"dispute_won"`、`"dispute_lost"`。金額一律是正數，增減由 `type` 決定；`hkd` 在沒有港元金額時是 `null`。`reference` 是相關的 Stripe Checkout session、退款或爭議的 id，或請求 id。帳目不會自動刪除。錯誤：400 `invalid_cursor`、401 `missing_identity`、500 `history_unavailable`。
+
+### 合約清單（由測試核對）
+
+以下六個清單是完整的：每一項都與程式碼逐一核對，程式碼多了或少了一項，測試（`credits.test.ts`、`lambda/me/index.test.ts`、`lambda/me/history.test.ts` 內「the README lists…」的測試，讀取本檔案內 `<!-- contract:… -->` 標記之間的表格第一欄）便會失敗。欄位路徑的寫法：`a.b` 是物件 `a` 的欄位 `b`，`a[].b` 是陣列 `a` 每個項目的欄位 `b`。各欄位的詳細說明見上文各節；金額欄位的計算方法見「港元金額的計算」。
+
+#### 通知種類（`jarvisAi.notices[].kind`）
+
+<!-- contract:notice-kinds -->
+| `kind` | 何時出現 | `hkd` 的意思 |
+| --- | --- | --- |
+| `refund` | 一筆退款成功，額度已收回 | 退款金額 |
+| `refund_failed` | 額度已收回的退款其後失敗或被取消；額度沒有自動補回 | 該筆退款的金額 |
+| `debt` | 請求完成時，它預留的額度已被退款收回，收費記為欠款 | 這次記下的欠款 |
+| `expiry` | 一筆額度到期，餘額歸零 | 到期時餘下的金額 |
+| `dispute_opened` | 銀行就一筆付款提出爭議，JARVIS AI 暫停 | 爭議金額 |
+| `dispute_won` | 爭議勝訴，額度不變 | 爭議金額 |
+| `dispute_lost` | 爭議敗訴，額度按爭議金額收回 | 爭議金額 |
+<!-- /contract:notice-kinds -->
+
+#### 帳目種類（`GET /billing/history` 的 `items[].type`）
+
+<!-- contract:history-types -->
+| `type` | 意思 | 額度增減 | `reference` |
+| --- | --- | --- | --- |
+| `purchase` | 購買 | 增加 | Checkout session id |
+| `debt_settlement` | 以新購買的額度，或請求完成後釋放的預留，償還欠款 | 減少（欠款同時減少） | 新購買的 Checkout session id，或釋放預留的請求 id |
+| `refund` | 退款收回的額度。重新發出的退款如果已由先前失敗的退款抵銷，金額是 0 | 減少 | 退款 id |
+| `refund_shortfall` | 退款時，該次購買已使用的部分從其他額度扣回 | 減少 | 退款或爭議 id |
+| `debt` | 未能扣回而記下的欠款（退款時，或請求結算時） | 不變（欠款增加） | 退款或爭議 id，或請求 id |
+| `expiry` | 額度到期 | 減少 | 額度 id |
+| `dispute_opened` | 爭議提出 | 不變 | 爭議 id |
+| `dispute_won` | 爭議勝訴 | 不變 | 爭議 id |
+| `dispute_lost` | 爭議敗訴，按爭議金額收回額度 | 減少 | 爭議 id |
+<!-- /contract:history-types -->
+
+#### 標記種類（只供創辦人，寫入帳本的 `#flag` 分割區，用戶端看不到）
+
+<!-- contract:flag-kinds -->
+| `kind` | 意思 |
+| --- | --- |
+| `payment_mismatch` | 付款與任何面額不符，沒有入帳 |
+| `currency_mismatch` | 退款或爭議的貨幣不是港元，沒有處理 |
+| `dispute_opened` | 爭議提出，該用戶的 JARVIS AI 已暫停 |
+| `dispute_lost` | 爭議敗訴，額度已收回 |
+| `dispute_status_unknown` | 爭議以未知的狀態結束，用戶維持暫停 |
+| `debt_recorded` | 記下了一筆欠款（退款時或請求結算時） |
+| `refund_exceeds_purchase` | 退款合計超過購買金額，超出部分沒有計算 |
+| `refund_reversed` | 已收回額度的退款其後失敗或被取消 |
+| `refund_not_applied` | 退款先被回報失敗，其後的「已成功」事件沒有收回額度 |
+| `stale_reservation` | 逾時的預留按估算收費 |
+| `hold_already_recorded` | 逾時的預留已有用量紀錄，已釋放而沒有再收費 |
+| `unfunded_spend` | 實際收費超出預留，超出部分由 JARVIS 承擔 |
+| `change_too_large` | 變更超出單一交易上限，沒有寫入 |
+<!-- /contract:flag-kinds -->
+
+#### `GET /me` 的 `jarvisAi` 全部欄位
+
+<!-- contract:me -->
+| 欄位 | 類型 | 說明 |
+| --- | --- | --- |
+| `entitled` | boolean | 現時是否有使用權 |
+| `source` | 字串或 `null` | `"grant"`、`"subscription"`、`"topup"` |
+| `state` | 字串 | `"grant_trial"`、`"complimentary"`、`"suspended"`、`"none"`、`"topup"`、`"debt"`（訂閱開啟後另有 `"trial"`、`"pro"`） |
+| `periodKey` | 字串或 `null` | 計算期的識別碼 |
+| `periodEndsAt` | ISO 時間或 `null` | 計算期結束時間 |
+| `usedMicros` | 整數 | 本期月度額度已收費用量（微美元） |
+| `includedMicros` | 整數 | 本期月度額度（微美元） |
+| `capMicros` | 整數 | 本期上限（微美元） |
+| `hardStop` | boolean | 現時一律是 `true` |
+| `paused` | boolean | 全域暫停 |
+| `accessRequestedAt` | ISO 時間或 `null` | 上次申請使用權的時間 |
+| `balance.usd_micros` | 整數 | 未到期的增值餘額（微美元） |
+| `balance.hkd` | 港元字串 | 同上，各筆額度按自己的匯率換算後相加 |
+| `allowance.included_usd_micros` | 整數 | 月度額度（微美元） |
+| `allowance.used_usd_micros` | 整數 | 月度額度已用（微美元） |
+| `allowance.resets_at` | ISO 時間或 `null` | 期末時間；沒有授權時是 `null` |
+| `allowance.hkd_rate` | 字串 | 該期的匯率，四位小數，例如 `"7.8000"` |
+| `allowance.included_hkd` | 港元字串 | 月度額度，按該期匯率 |
+| `allowance.used_hkd` | 港元字串 | 月度額度已用，按該期匯率 |
+| `allowance.remaining_hkd` | 港元字串 | `included_hkd` 減 `used_hkd`，不少於 `"0.00"` |
+| `lots[].id` | 字串 | 額度 id（Checkout session id） |
+| `lots[].hkd_paid` | 港元字串 | 購買金額 |
+| `lots[].remaining_usd_micros` | 整數 | 餘額（微美元）；到期後是 0 |
+| `lots[].remaining_hkd` | 港元字串 | 餘額，按該筆額度的匯率 |
+| `lots[].purchased_at` | ISO 時間 | 購買時間 |
+| `lots[].expires_at` | ISO 時間 | 到期時間 |
+| `lots[].status` | 字串 | `"active"`、`"depleted"`、`"expired"`、`"refunded"` |
+| `debt_usd_micros` | 整數 | 欠款（微美元）；沒有時是 0 |
+| `debt_hkd` | 港元字串 | 欠款，按現行設定匯率無條件進位；沒有時是 `"0.00"` |
+| `usage_by_feature.<feature>.requests` | 整數 | 本期該功能的請求數目。`<feature>` 是 `chat`、`mail_analysis`、`mail_sort`、`voice` |
+| `usage_by_feature.<feature>.billed_usd_micros` | 整數 | 本期該功能的收費（微美元） |
+| `usage_by_feature.<feature>.billed_hkd` | 港元字串 | 同上的港元金額 |
+| `notices[].kind` | 字串 | 見「通知種類」 |
+| `notices[].at` | ISO 時間 | 通知時間 |
+| `notices[].lot_id` | 字串或 `null` | 相關額度 |
+| `notices[].hkd` | 港元字串 | 見「通知種類」 |
+| `notices[].taken_hkd` | 港元字串 | 退款時從其他餘額扣回的金額；其他種類是 `"0.00"` |
+| `notices[].debt_usd_micros` | 整數 | 這則通知記下的欠款（微美元） |
+| `notices[].debt_hkd` | 港元字串 | 同上的港元金額，按相關額度的匯率 |
+<!-- /contract:me -->
+
+#### `GET /usage` 全部欄位
+
+<!-- contract:usage -->
+| 欄位 | 類型 | 說明 |
+| --- | --- | --- |
+| `items[].request_id` | 字串 | 請求 id |
+| `items[].time` | ISO 時間 | 請求時間 |
+| `items[].feature` | 字串 | `chat`、`mail_analysis`、`mail_sort`、`voice` |
+| `items[].model` | 字串 | 模型 id |
+| `items[].input_tokens` | 整數 | 輸入 token 數目 |
+| `items[].output_tokens` | 整數 | 輸出 token 數目 |
+| `items[].billed_usd_micros` | 整數 | 收費（微美元） |
+| `items[].billed_hkd` | 港元字串 | 收費的港元金額 |
+| `items[].status` | 字串 | `"ok"` 或 `"error"` |
+| `items[].funding_source` | 字串 | `"allowance"`、`"topup"`、`"mixed"`、`"none"` |
+| `items[].allowance_usd_micros` | 整數 | 由月度額度支付的部分 |
+| `items[].topup_usd_micros` | 整數 | 由增值額度支付的部分 |
+| `items[].debt_usd_micros` | 整數 | 記為欠款的部分；一般是 0 |
+| `items[].estimated` | boolean | `true` 表示收費是估算 |
+| `next_cursor` | 字串或 `null` | 下一頁的游標；`null` 即沒有下一頁 |
+<!-- /contract:usage -->
+
+#### `GET /billing/history` 全部欄位
+
+<!-- contract:history -->
+| 欄位 | 類型 | 說明 |
+| --- | --- | --- |
+| `items[].type` | 字串 | 見「帳目種類」 |
+| `items[].at` | ISO 時間 | 帳目時間 |
+| `items[].lot_id` | 字串或 `null` | 相關額度 |
+| `items[].hkd` | 港元字串或 `null` | 金額，一律是正數；沒有港元金額時是 `null` |
+| `items[].usd_micros` | 整數 | 金額（微美元），一律是正數或 0 |
+| `items[].reference` | 字串 | 引起這行帳目的 Checkout session、退款、爭議或請求的 id |
+| `next_cursor` | 字串或 `null` | 下一頁的游標；`null` 即沒有下一頁 |
+<!-- /contract:history -->
+
+### 設定
+
+設定列（見下文「JARVIS AI 營運」）的三個欄位：`hkdPerUsdE4`（70000 至 90000）、`topUpPacksHkd`（1 至 10 個互不相同的正整數，每個不多於 10000）、`creditExpiryMonths`（1 至 60）。預設值在 `config/jarvis-ai.json`，並有測試確保與 `registry/registry.json` 的 `managed.hkd_per_usd`、`managed.top_up_packs_hkd`、`managed.credit_expiry_months` 相同。設定列存在但缺少這三個欄位時使用預設值；任何一個超出範圍時整個設定列無效，等同全域暫停。更改匯率只影響其後入帳的額度。更改面額時，須同時部署對應的 `stripeTopUpPriceIds`。
+
+### Stripe 設定
+
+- 每個面額一個港元、一次性的 Price，id 以 `stripeTopUpPriceIds` 提供（見「Stripe id 與合成」）。
+- Webhook endpoint 在現有十個事件之外，加入 `refund.created`、`refund.updated`、`refund.failed`、`charge.dispute.created`、`charge.dispute.closed`。已訂閱的 `checkout.session.completed`、`checkout.session.async_payment_succeeded`、`checkout.session.async_payment_failed` 同時用於增值（以 `mode: "payment"` 及 metadata `project: "jarvis"`、`kind: "topup"` 識別）。
+- Restricted key 毋須新增權限：增值只建立及讀取 Checkout Session（連同 `line_items`）和 customer；退款及爭議的資料取自 webhook 事件本身，不會另行向 Stripe 查詢。
+- **退款以 `refund.*` 事件為來源，不使用 `charge.refunded`。** 原因：每個 `refund.*` 事件的內容就是一筆退款本身，帶有該退款的 id、金額及狀態，可以逐筆、按 id 只處理一次，並且能分辨「已成功」「仍在處理」及「失敗」；`charge.refunded` 的內容是整筆 charge，其中各筆退款的清單（`refunds`）在 Stripe SDK 的型別定義中是可選欄位，相信在這個 API 版本須另行展開才會附帶（未向 Stripe 實測），事件內可靠的只有累計的 `amount_refunded`，而規格訂明不可單憑累計金額推算扣減。只處理事件本身的內容，亦毋須為 restricted key 增加讀取退款的權限。
+- Stripe 不保證事件次序。退款或爭議比其購買紀錄先到時，會暫存最多 30 日，待購買入帳後處理。退款失敗的事件比「已成功」的事件先到時，該筆退款不會收回額度（見上文「退款失敗」）；失敗紀錄存放在該筆付款之下（`pi#<付款>`／`failed#<退款>`），不會自動過期。
+- 退款或爭議未能寫入帳本時，webhook 回覆非 2xx，由 Stripe 重送；重送時只會套用一次。唯一例外是永遠無法寫入的變更（見下文「單一交易的上限」），會記下標記並回覆成功。
+
+### 資料及排程
+
+- 帳本在 DynamoDB 表 `jarvis-<env>-ai-credits`（客戶自管金鑰加密；prod 啟用時間點還原並保留資料表）。每名用戶的帳戶列、額度、預留、帳目、通知、退款及爭議紀錄都在同一個分割區，每次變動是一個交易，並以帳戶列的版本號防止同時寫入。只有等待購買紀錄的暫存列會自動過期。
+- `jarvis-<env>-ai-credit-maintenance` 由 EventBridge 觸發：每 15 分鐘處理逾時的預留；每日香港時間 00:10 處理到期的額度。兩項工作都逐頁讀取索引（每頁 100 項，每次執行最多 20 頁），個別項目失敗不會擋住其後的項目；只要有一項失敗，該次執行便以失敗結束，`jarvis-<env>-credit-maintenance-errors` 警報會觸發，失敗的項目留待下次執行。到期的額度每筆是一個獨立的交易。
+- 這一輪新增的儲存欄位（全部是整數金額、數目或 id，沒有任何內容；舊資料列沒有這些欄位時按括號內的預設值讀取）：
+  - 額度列 `unrefundedCents`：已收回額度但未退款的港仙（預設 0）。
+  - 退款紀錄 `countedCents`（這筆退款計入該額度的港仙；預設是 `hkdCents`）及 `reusedCents`（其中由先前失敗的退款抵銷的港仙；預設 0）。
+  - 預留列 `knownCost`：結算兩次失敗時保留的實際用量（模型、區域、token 數目、成本、收費、狀態、延遲）；一般沒有這個欄位。
+  - 用量列 `creditCentsE8`，以及期間統計列的 `credit_<功能>` 及 `creditCentsE8_<功能>`：由增值額度支付（及記為欠款）的部分，及其按各筆額度匯率計算的港元價值（港仙 × 10⁸，整數），用來計算 `billed_hkd`；舊資料列沒有時，該部分按期間匯率計算。
+- 逾時的預留如果其請求的用量紀錄已經存在（正常流程不會出現：結算時用量紀錄與預留是同一個交易），排程會釋放該預留，不再寫第二筆用量紀錄，亦不扣額度，並記下標記 `hold_already_recorded` 讓創辦人核對。
+- **寫入失敗的處理**：帳本的每次變動只有在「另一個寫入搶先更改了同一用戶的資料」（帳戶版本檢查不成立）或 DynamoDB 回報交易衝突時才會重新讀取再試，最多 24 次，仍失敗才回報忙碌。其他原因（另一個條件不成立、節流、驗證錯誤）會立即失敗，並在日誌寫入一行 `credit_write_rejected`，內容只有每項被拒寫入的次序、種類、資料表及 DynamoDB 的原因代碼，沒有用戶、金額或內容。
+- **單一交易的上限**：DynamoDB 一個交易最多 100 項寫入。到期處理每筆額度一個交易，不受影響。一筆退款（或敗訴的爭議）如果要從大約 45 筆以上的其他額度扣回不足之數，便會超出上限，永遠無法寫入：這時帳本不作任何變更，記下標記 `change_too_large`（`details` 有種類、退款或爭議 id、額度 id、金額及所需寫入數目），webhook 回覆成功以免 Stripe 反覆重送，須由創辦人人手處理（爭議敗訴的話，該用戶會維持停用直至處理）。一般使用不會遇到：用戶須同時持有數十筆仍有餘額的額度。
+- 需要人手處理的事件會寫入帳本的 `#flag` 分割區，並送出 CloudWatch 指標 `Jarvis/Credits` 的 `CreditFlag`；警報 `jarvis-<env>-credit-flag` 及 `jarvis-<env>-credit-maintenance-errors` 經 SNS topic `jarvis-<env>-credit-alerts` 以電郵通知（首次部署後須在電郵內確認訂閱）。種類：`payment_mismatch`（付款與任何面額不符，沒有入帳）、`currency_mismatch`、`dispute_opened`、`dispute_lost`、`dispute_status_unknown`、`debt_recorded`、`refund_exceeds_purchase`、`refund_reversed`（已收回額度的退款其後失敗或取消，額度不會自動補回；用戶同時收到 `refund_failed` 通知；處理方法見下文「創辦人處理標記的方法」）、`refund_not_applied`（退款先被回報失敗，其後到達的「已成功」事件沒有收回額度；每筆退款只記一次）、`stale_reservation`（按估算收費）、`hold_already_recorded`（逾時的預留已有用量紀錄，已釋放而沒有再收費）、`unfunded_spend`（實際收費超出預留，超出部分沒有扣除）、`change_too_large`（變更超出單一交易上限，沒有寫入）。`debt_recorded` 有兩個來源：退款或爭議敗訴時記下的欠款（`ref` 是退款或爭議 id），以及請求結算時記下的欠款（`ref` 是請求 id，`details` 有 `requestId`、`lotId`、`debtMicros`）。
+- **JARVIS 自行承擔的金額有記錄，可以加總。** `unfunded_spend` 的 `details.unfundedMicros` 是確實承擔的金額（已收費金額中，月度額度及增值額度都沒有支付的部分）；同一數字亦寫在該請求的用量列（`unfundedMicros`）及該期的統計列（`unfundedMicros` 累計）。`stale_reservation` 的 `details.absorbedMaxMicros` 是按估算收費時**最多可能**承擔的金額（該請求的最高可能收費減去已收的估算），同一數字亦寫在該用量列（`absorbedMaxMicros`）；實際數字無從得知，因為回覆從未送達伺服器。兩者都是整數微美元、已收費金額。查詢帳本 `#flag` 分割區並按種類加總，即得出總數。請求結算時記為欠款的金額不是 JARVIS 承擔的金額：它記在用量列及統計列的 `debtMicros`，由用戶下一次增值償還。
+- 日誌及資料列只有 id、金額、時間及種類，沒有電郵或任何內容。
+
+### 創辦人處理標記的方法
+
+- **`refund_reversed`（退款在額度收回後失敗或被取消）**：款項仍在 JARVIS，用戶的額度已被收回，而且不會自動補回。處理方法是**在 Stripe 重新發出這筆退款**。新的退款成功後，伺服器會以先前已收回的額度抵銷，不會再扣一次：
+  - 重新退款的金額與原來相同：不再收回任何額度；用戶收到一則新的「已退款」通知；帳目多一行金額為 0 的 `refund`（表示這筆退款沒有再動用額度）。
+  - 金額較大：只就超出的部分收回額度。
+  - 金額較小：不再收回額度，餘下未抵銷的金額繼續記在該筆額度上（標記 `details.unrefundedCents` 是記下當時該筆額度未抵銷的總額），留待下一次退款抵銷。
+  - 重新發出的退款再次失敗：再有一則 `refund_failed` 通知及一個 `refund_reversed` 標記，金額重新記在額度上，可以再發出一次。
+  - 第一次收回額度時已記下的欠款或已從其他額度扣回的部分維持不變（這是用戶已使用的額度，退款最終成功後本應如此）。
+- **已知限制**：系統**沒有**「把額度補回給用戶」的工具。如果創辦人決定不再退款，而想把額度還給用戶，只能人手修改帳本資料列（額度的 `remainingMicros`、`refundedCents`、`refundedMicros`、`unrefundedCents`，以及有關的欠款），並自行確保各數字一致；不建議這樣做。
+- **`refund_not_applied`**：退款先被回報失敗，其後到達的「已成功」事件沒有收回額度。請在 Stripe 核對該筆退款的最終狀態；如果它確實失敗，毋須處理。
+- **`change_too_large`**：見上文「單一交易的上限」。
+- **`hold_already_recorded`**：一個逾時的預留已有用量紀錄，已釋放而沒有再收費；請核對該請求的用量紀錄是否正確。
+
+### 暫定規則（由 Claude 決定，創辦人可以更改）
+
+以下六項規則在規格、DECISIONS 及指示中都沒有訂明，現按下表實作。每一項是一個獨立的小函式，並有一個以「provisional default N」命名的測試；要更改決定，只需更改該函式及其測試。
+
+| 編號 | 現行做法 | 函式 | 沒有採用的做法 |
+| --- | --- | --- | --- |
+| 1 | 未能結算的預留只按輸入估算收費，不收輸出，並標示為估算。可能承擔的上限記在 `absorbedMaxMicros` | `staleHoldUsage`（`pricing.ts`） | 收取整筆預留（最高可能收費）；或完全不收費 |
+| 2 | 退款在 Stripe 回報成功後才收回額度。其後失敗或取消時，不自動補回額度，只向用戶顯示 `refund_failed` 通知並通知創辦人；該金額記在額度上，重新發出的退款先抵銷它 | `refundStep`、`planRefundFailed`（`credits.ts`） | 退款一建立即收回額度；或退款失敗時自動補回額度 |
+| 3 | 實際收費超出預留的部分，不從額度扣除，亦不記為欠款，由 JARVIS 承擔並記在 `unfundedMicros`；請求獲接納時仍有月度額度的，超出部分計入月度額度 | `beyondHold`（`credits.ts`） | 從用戶其餘額度扣除；或記為欠款 |
+| 4 | 額度的匯率取 webhook 處理付款時設定列的匯率；開啟結帳頁時寫在 session 的匯率只供稽核 | `lotRateE4`（`credits.ts`） | 採用開啟結帳頁時向用戶顯示的匯率 |
+| 5 | 仍有月度額度時，即使增值餘額不足以支付最高可能收費的餘數，請求仍獲接納；超出的部分計入月度額度，與增值功能出現前相同 | `holdBesideAllowance`（`credits.ts`） | 月度額度與增值餘額合計不足以支付最高可能收費時拒絕請求 |
+| 6 | 退款或敗訴的爭議收回額度時，不理會進行中請求的預留（被退款的那筆額度及用來補足的其他額度都一樣）。該請求結算時，欠缺的部分先從其他沒有被預留的額度按使用次序扣除，仍不足才記為欠款，並有獨立的帳目、通知及標記 | `refundTakeable`、`shortOfHold`（`credits.ts`） | 退款時保留已預留的額度，把不足之數即時記為欠款（最初的做法；審查發現通知及欠款數字會偏高，而且用戶在預留釋放前會被擋住，已按 DECISIONS 原文改回）；或由 JARVIS 承擔該請求的收費；或動用其他請求正在預留的額度 |
+
+### 已知限制（維持現狀）
+
+- **月度額度在多個請求同時進行時可以超支。** 月度額度將近用完時，同時到達的多個請求各自以同一個剩餘額度獲接納，實際用量可以超過上限。超出的部分計入月度額度，不會從用戶的增值額度扣除。這是增值功能出現前已有的行為（見上文 `done.period.usedMicros` 的說明），每名用戶每期最多發生一次。
+- **`POST /topup` 一律向 Stripe 傳送 `managed_payments: {enabled: false}`**，而訂閱的結帳只在自行結算的情況下傳送。這個參數在現用的 API 版本（`2025-02-24.acacia`）是否獲接受，尚未向 Stripe 實測；若被拒絕，增值會無法開始（不會有款項變動），須在測試模式的實測中確認。
+- **通知不能由用戶關閉。** `GET /me` 一直回傳最近 10 則通知，數個月前的退款通知仍會出現。是否顯示、顯示多久，由桌面程式決定（屬於另一個 PR）。
+
+### 法律事項（待創辦人確認）
+
+預付額度只能用於 JARVIS 本身的服務，相信不屬於香港儲值支付工具的發牌範圍；正式收款前建議由律師確認。
 
 ## JARVIS AI 營運（kill switch、全域暫停、安全服務）
 

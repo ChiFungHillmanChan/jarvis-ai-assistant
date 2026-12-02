@@ -86,7 +86,7 @@ test('the trial write also gets the encrypt permissions a customer-key grants ta
   const template = paymentTemplate({}, (base: any, cdk: any) => ({
     aiAutoTrial: true,
     aiTables: {
-      ...Object.fromEntries(['usage', 'period', 'config'].map(k => [k, cdk.aws_dynamodb.Table.fromTableName(base, `keyed-${k}`, `fixture-ai-${k}`)])),
+      ...Object.fromEntries(['usage', 'period', 'config', 'credits'].map(k => [k, cdk.aws_dynamodb.Table.fromTableName(base, `keyed-${k}`, `fixture-ai-${k}`)])),
       grants: new cdk.aws_dynamodb.Table(base, 'KeyedGrants', {
         partitionKey: { name: 'userId', type: cdk.aws_dynamodb.AttributeType.STRING },
         sortKey: { name: 'grantId', type: cdk.aws_dynamodb.AttributeType.STRING },

@@ -12,6 +12,7 @@ process.env.USER_META_TABLE = 'user-meta';
 process.env.AI_GRANTS_TABLE = 'grants';
 process.env.AI_CONFIG_TABLE = 'config';
 process.env.AI_PERIOD_TABLE = 'period';
+process.env.AI_CREDITS_TABLE = 'credits';
 process.env.USER_POOL_ID = 'ap-southeast-1_fixture';
 
 const failing = new Set<string>();
@@ -26,6 +27,11 @@ let dayUsers: Record<string, Set<string>> = {};
 let dayUpdates: any[] = [];
 // A parallel request's trial row, written just before this request's own put reaches the table.
 let racingRow: any = null;
+// The credit ledger rows of the signed-in user, and every read made of them.
+let creditRows: any[] = [];
+let creditReads: any[] = [];
+let periodReads: any[] = [];
+let periodRow: any = { billedMicros: 1234 };
 const conditionFailed = () => Object.assign(new Error('exists'), { name: 'ConditionalCheckFailedException' });
 const fakeDdb = {
   async send(command: any) {
@@ -56,7 +62,13 @@ const fakeDdb = {
       grantReads.push(command.input);
       return { Items: grantRows.map(r => ({ ...r })) };
     }
-    if (table === 'period') return { Item: { billedMicros: 1234 } };
+    if (table === 'period') { periodReads.push(command.input); return { Item: periodRow }; }
+    if (table === 'credits') {
+      creditReads.push(command.input);
+      const prefix = command.input.ExpressionAttributeValues[':prefix'];
+      const found = creditRows.filter(r => r.pk === command.input.ExpressionAttributeValues[':pk'] && r.sk.startsWith(prefix));
+      return { Items: command.input.ScanIndexForward === false ? found.reverse() : found };
+    }
     return {};
   },
 };
@@ -64,6 +76,7 @@ function reset(rows: any[] = [G1], autoTrial = false) {
   failing.clear();
   grantRows = rows; grantReads = []; grantPuts = []; failGrantPut = false;
   dayUsers = {}; dayUpdates = []; racingRow = null;
+  creditRows = []; creditReads = []; periodReads = []; periodRow = { billedMicros: 1234 };
   if (autoTrial) process.env.AI_AUTO_TRIAL = 'on'; else delete process.env.AI_AUTO_TRIAL;
 }
 DynamoDBDocumentClient.from = () => fakeDdb;
@@ -90,8 +103,16 @@ test('a signed-in user with no grant gets the automatic trial when they read the
   reset([], true);
   const before = Date.now();
   const body = await me();
-  const { periodEndsAt, ...status } = body.jarvisAi;
+  // The fields /me had before top-ups keep their names and meanings; the top-up fields are added beside them.
+  const { periodEndsAt, balance, allowance, lots, debt_usd_micros, debt_hkd, usage_by_feature, notices, ...status } = body.jarvisAi;
   assert.deepEqual(status, { entitled: true, source: 'grant', state: 'grant_trial', periodKey: 'gauto-trial', usedMicros: 1234, includedMicros: 1_000_000, capMicros: 1_000_000, hardStop: true, paused: false, accessRequestedAt: null });
+  assert.deepEqual({ balance, allowance, lots, debt_usd_micros, debt_hkd, notices }, {
+    balance: { usd_micros: 0, hkd: '0.00' },
+    // US$1 of trial at 7.80, of which 1,234 micros (0.96 of a cent) is used.
+    allowance: { included_usd_micros: 1_000_000, used_usd_micros: 1234, resets_at: periodEndsAt, hkd_rate: '7.8000', included_hkd: '7.80', used_hkd: '0.01', remaining_hkd: '7.79' },
+    lots: [], debt_usd_micros: 0, debt_hkd: '0.00', notices: [],
+  });
+  assert.deepEqual(Object.keys(usage_by_feature), ['chat', 'mail_analysis', 'mail_sort', 'voice']);
   const thirtyDays = 30 * 86_400_000;
   assert.ok(Date.parse(periodEndsAt) >= before + thirtyDays && Date.parse(periodEndsAt) <= Date.now() + thirtyDays);
 
@@ -236,4 +257,94 @@ test('a failing user-meta read still fails /me', async () => {
   failing.add('user-meta');
   await assert.rejects(handler(event));
   failing.clear();
+});
+
+// ---- top-up credit ----
+
+const hkMonthKey = () => `m${new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 7)}`;
+const lotRow = (lotId: string, remainingMicros: number, purchasedAt: string, expiresAt: string, over: Record<string, unknown> = {}) => ({
+  pk: 'user#u1', sk: `a#lot#${lotId}`, userId: 'u1', lotId, paymentIntentId: `pi_${lotId}`, hkdPaidCents: 5_000, rateE4: 78_000, usdMicros: 6_410_256, remainingMicros,
+  refundedCents: 0, refundedMicros: 0, expiredMicros: 0, expiredReturnedMicros: 0, debtPaidMicros: 0, purchasedAt, expiresAt, ...over,
+});
+const account = (over: Record<string, unknown> = {}) => ({ pk: 'user#u1', sk: 'a#acct', userId: 'u1', version: 4, debtMicros: 0, disputes: [], ...over });
+
+test('a user with no grant but with top-up credit is entitled through the top-up, and /me shows balance, lots and usage', async () => {
+  reset([]);
+  creditRows = [
+    account(),
+    lotRow('cs_full', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z'),
+    lotRow('cs_half', 3_205_128, '2026-10-01T00:00:00.000Z', '2999-10-01T00:00:00.000Z'),
+    lotRow('cs_gone', 1_000_000, '2020-01-01T00:00:00.000Z', '2021-01-01T00:00:00.000Z'),
+    { pk: 'user#u1', sk: 'n#2026-11-02T00:00:00.000Z#refund#re_1', kind: 'refund', at: '2026-11-02T00:00:00.000Z', ref: 're_1', lotId: 'cs_half', hkdCents: 2_500, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 },
+  ];
+  // The period's own rate is 7.75. Chat was paid from a lot bought at 7.80; the mail sorting has no credit value recorded, so it is valued at the period's rate.
+  periodRow = {
+    billedMicros: 0, topupMicros: 4_000_000, requests: 3, billed_chat: 3_000_000, requests_chat: 2, credit_chat: 3_000_000, creditCentsE8_chat: 3_000_000 * 78_000,
+    billed_mail_sort: 1_000_000, requests_mail_sort: 1, hkdRateE4: 77_500,
+  };
+  const { jarvisAi } = await me();
+  assert.deepEqual(Object.keys(jarvisAi).sort(), [
+    'accessRequestedAt', 'allowance', 'balance', 'capMicros', 'debt_hkd', 'debt_usd_micros', 'entitled', 'hardStop', 'includedMicros', 'lots', 'notices', 'paused',
+    'periodEndsAt', 'periodKey', 'source', 'state', 'usage_by_feature', 'usedMicros',
+  ]);
+  assert.deepEqual([jarvisAi.entitled, jarvisAi.source, jarvisAi.state, jarvisAi.periodKey, jarvisAi.usedMicros, jarvisAi.includedMicros, jarvisAi.capMicros], [true, 'topup', 'topup', hkMonthKey(), 0, 0, 0]);
+  // HK$50.00 unspent shows HK$50.00; half of a lot shows HK$25.00; the expired lot adds nothing.
+  assert.deepEqual(jarvisAi.balance, { usd_micros: 9_615_384, hkd: '75.00' });
+  assert.deepEqual(jarvisAi.lots, [
+    { id: 'cs_half', hkd_paid: '50.00', remaining_usd_micros: 3_205_128, remaining_hkd: '25.00', purchased_at: '2026-10-01T00:00:00.000Z', expires_at: '2999-10-01T00:00:00.000Z', status: 'active' },
+    { id: 'cs_full', hkd_paid: '50.00', remaining_usd_micros: 6_410_256, remaining_hkd: '50.00', purchased_at: '2026-11-01T00:00:00.000Z', expires_at: '2999-11-01T00:00:00.000Z', status: 'active' },
+    { id: 'cs_gone', hkd_paid: '50.00', remaining_usd_micros: 0, remaining_hkd: '0.00', purchased_at: '2020-01-01T00:00:00.000Z', expires_at: '2021-01-01T00:00:00.000Z', status: 'expired' },
+  ]);
+  assert.deepEqual(jarvisAi.allowance, { included_usd_micros: 0, used_usd_micros: 0, resets_at: null, hkd_rate: '7.7500', included_hkd: '0.00', used_hkd: '0.00', remaining_hkd: '0.00' });
+  assert.deepEqual([jarvisAi.debt_usd_micros, jarvisAi.debt_hkd], [0, '0.00']);
+  assert.deepEqual(jarvisAi.usage_by_feature, {
+    chat: { requests: 2, billed_usd_micros: 3_000_000, billed_hkd: '23.40' }, mail_analysis: { requests: 0, billed_usd_micros: 0, billed_hkd: '0.00' },
+    mail_sort: { requests: 1, billed_usd_micros: 1_000_000, billed_hkd: '7.75' }, voice: { requests: 0, billed_usd_micros: 0, billed_hkd: '0.00' },
+  });
+  assert.deepEqual(jarvisAi.notices, [{ kind: 'refund', at: '2026-11-02T00:00:00.000Z', lot_id: 'cs_half', hkd: '25.00', taken_hkd: '0.00', debt_usd_micros: 0, debt_hkd: '0.00' }]);
+  // The usage shown is the Hong Kong month's, and the lots are read with strong consistency.
+  assert.deepEqual(periodReads.map(read => read.Key), [{ userId: 'u1', periodKey: hkMonthKey() }]);
+  assert.equal(creditReads.find(read => read.ExpressionAttributeValues[':prefix'] === 'a#').ConsistentRead, true);
+});
+
+test('the README lists every field of jarvisAi that GET /me returns, and no other', async () => {
+  const { documented, paths } = require('../../test-support/readme-contract.cjs');
+  const { NOTICE_KINDS } = loadTs('lambda/ai-proxy/credits.ts');
+  const notice = (kind: string, i: number) => ({ pk: 'user#u1', sk: `n#2026-11-0${i + 1}T00:00:00.000Z#${kind}#x${i}`, kind, at: `2026-11-0${i + 1}T00:00:00.000Z`, ref: `x${i}`, lotId: 'cs_a', hkdCents: 100, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
+  const fields = (jarvisAi: any) => paths(jarvisAi, { usage_by_feature: '<feature>' });
+  // A user with only top-up credit, with a lot and one notice of every kind.
+  reset([]);
+  creditRows = [account(), lotRow('cs_a', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z'), ...NOTICE_KINDS.map(notice)];
+  periodRow = { billedMicros: 0, billed_chat: 5, requests_chat: 1 };
+  const topupOnly = (await me()).jarvisAi;
+  assert.deepEqual(fields(topupOnly), documented('me'));
+  assert.deepEqual(topupOnly.notices.map((n: any) => n.kind).sort(), [...NOTICE_KINDS].sort());
+  assert.deepEqual(topupOnly.notices.map((n: any) => n.kind).sort(), documented('notice-kinds'));
+  assert.deepEqual(Object.keys(topupOnly.usage_by_feature).sort(), ['chat', 'mail_analysis', 'mail_sort', 'voice']);
+  // The same fields for a user with a grant, with a debt, and with an open dispute.
+  for (const over of [{}, { debtMicros: 5 }, { disputes: ['dp_1'] }]) {
+    reset();
+    creditRows = [account(over), lotRow('cs_a', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z'), notice('refund', 0)];
+    assert.deepEqual(fields((await me()).jarvisAi), documented('me'), JSON.stringify(over));
+  }
+});
+
+test('a debt or an open dispute is reported as it is enforced: not entitled, with the reason in state', async () => {
+  reset([G1]);
+  creditRows = [account({ debtMicros: 3_000_000 })];
+  let { jarvisAi } = await me();
+  assert.deepEqual([jarvisAi.entitled, jarvisAi.source, jarvisAi.state, jarvisAi.debt_usd_micros, jarvisAi.debt_hkd, jarvisAi.usedMicros], [false, 'grant', 'debt', 3_000_000, '23.40', 1234]);
+  creditRows = [account({ debtMicros: 3_000_000, disputes: ['dp_1'] })];
+  ({ jarvisAi } = await me());
+  assert.deepEqual([jarvisAi.entitled, jarvisAi.state], [false, 'suspended']);
+});
+
+test('a failing credit read leaves jarvisAi null and the rest of /me as it was', async (t) => {
+  reset([G1]);
+  failing.add('credits');
+  const log = t.mock.method(console, 'log', () => {});
+  const body = await me();
+  assert.equal(body.jarvisAi, null);
+  assert.equal(body.tier, 'free');
+  assert.ok(log.mock.calls.some(call => call.arguments[0] === JSON.stringify({ event: 'me_ai_unavailable' })));
 });

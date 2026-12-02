@@ -14,6 +14,8 @@ export interface AiTables {
   period: ddb.ITable;
   grants: ddb.ITable;
   config: ddb.ITable;
+  /** The prepaid top-up ledger: lots, holds, ledger lines, notices, refunds and disputes (lambda/ai-proxy/credit-store.ts). */
+  credits: ddb.ITable;
 }
 
 export class DataStack extends cdk.Stack {
@@ -81,6 +83,9 @@ export class DataStack extends cdk.Stack {
     });
 
     // JARVIS AI credits (spec 5.1). All keys are strings; `ts` is an ISO timestamp.
+    // Usage rows expire after 400 days. In the credit table only a row waiting for its lot carries `purgeAt`;
+    // lots, ledger lines and refunds never do, so no money row can expire by itself.
+    const ttl: Record<string, string> = { usage: 'expiresAt', credits: 'purgeAt' };
     const aiTable = (id: string, suffix: string, partitionKey: string, sortKey?: string) =>
       new ddb.Table(this, id, {
         tableName: `jarvis-${props.envName}-ai-${suffix}`,
@@ -91,7 +96,7 @@ export class DataStack extends cdk.Stack {
         encryptionKey: props.kmsKey,
         pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: isProd },
         removalPolicy: removal,
-        ...(suffix === 'usage' ? { timeToLiveAttribute: 'expiresAt' } : {}),
+        ...(ttl[suffix] ? { timeToLiveAttribute: ttl[suffix] } : {}),
       });
     const aiUsage = aiTable('AiUsageTable', 'usage', 'userId', 'sk');
     aiUsage.addGlobalSecondaryIndex({
@@ -100,8 +105,18 @@ export class DataStack extends cdk.Stack {
       sortKey: { name: 'ts', type: ddb.AttributeType.STRING },
       projectionType: ddb.ProjectionType.ALL,
     });
+    const aiCredits = aiTable('AiCreditsTable', 'credits', 'pk', 'sk');
+    // Sparse: only a lot with credit left (due = 'lot', dueAt = its expiry) and a hold in flight (due = 'res',
+    // dueAt = when it was taken) are in it. The scheduled jobs read it and then re-read each row before acting.
+    aiCredits.addGlobalSecondaryIndex({
+      indexName: 'due-index',
+      partitionKey: { name: 'due', type: ddb.AttributeType.STRING },
+      sortKey: { name: 'dueAt', type: ddb.AttributeType.STRING },
+      projectionType: ddb.ProjectionType.KEYS_ONLY,
+    });
     this.aiTables = {
       usage: aiUsage,
+      credits: aiCredits,
       period: aiTable('AiPeriodTable', 'period', 'userId', 'periodKey'),
       grants: aiTable('AiGrantsTable', 'grants', 'userId', 'grantId'),
       config: aiTable('AiConfigTable', 'config', 'config'),
