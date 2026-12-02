@@ -9,7 +9,7 @@ Cloud control plane for JARVIS. Deploys to account `759626151650` in `ap-southea
 - `Jarvis-<env>-Observability` -- CloudWatch dashboard + budget alarms + SNS
 - `Jarvis-<env>-Payment` -- control-plane HTTP API: Stripe webhook, JWT-authorised `/checkout`, `/portal`, `/me`, `/topup`, `/usage` and `/billing/history`; scheduled credit maintenance and its alarms
 - `Jarvis-<env>-Registry` -- signed model registry: private S3 bucket, GitHub OIDC publisher role, public `GET /v1/registry` on the Payment stack's HTTP API (dev and prod only)
-- `Jarvis-<env>-AiProxy` -- JARVIS AI: streaming Lambda Function URL (`POST /v1/converse`) that relays to Bedrock, with the limits table, alarms, the Bedrock budget and its kill switch (sandbox only)
+- `Jarvis-<env>-AiProxy` -- JARVIS AI: streaming Lambda Function URL (`POST /v1/converse`) that relays to Bedrock, with the limits table, alarms, and that env's own Bedrock budget and kill switch
 
 `<env>` is one of `sandbox` / `dev` / `prod`.
 
@@ -240,7 +240,7 @@ sandbox 使用 test 模式，須另行在 test 模式建立三個港元一次性
 
 ### 網址及驗證
 
-- AI 代理：`POST <AiProxyUrl>v1/converse`。`AiProxyUrl` 是 `Jarvis-<env>-AiProxy` stack 的輸出（Lambda Function URL，以 `/` 結尾，形如 `https://<id>.lambda-url.ap-southeast-1.on.aws/`）。現時只有 sandbox 有這個 stack。路徑必須是 `/v1/converse`、方法必須是 `POST`，否則回應 404 `{"error":"not_found"}`。
+- AI 代理：`POST <AiProxyUrl>v1/converse`。`AiProxyUrl` 是 `Jarvis-<env>-AiProxy` stack 的輸出（Lambda Function URL，以 `/` 結尾，形如 `https://<id>.lambda-url.ap-southeast-1.on.aws/`）。sandbox、dev 及 prod 各有一個這個 stack（dev 及 prod 的要部署後才存在）。路徑必須是 `/v1/converse`、方法必須是 `POST`，否則回應 404 `{"error":"not_found"}`。
 - 狀態：`GET <ApiBaseUrl>/me`。`ApiBaseUrl` 是 `Jarvis-<env>-Payment` stack 的輸出。
 - 兩者都要 `Authorization: Bearer <Cognito access token>`。必須是該環境 user pool 的 app client 發出的 **access token**（不是 ID token）。
 - 可選標頭 `x-jarvis-app-version`：只接受 `1.2.3` 或 `1.2.3-beta.1` 這類版本字串，其他內容會被忽略。
@@ -335,7 +335,7 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 | 每名用戶同時進行 | 8 個請求 |
 | 單次請求時限 | 300 秒（Lambda timeout） |
 | 全域每日上限 | 已收費 US$10（`globalDailyCapMicros`，可在設定列更改） |
-| Bedrock 月度預算 | US$100；實際花費達 150% 時 kill switch 自動啟動 |
+| Bedrock 月度預算 | 每個環境各一個，預設 US$100（部署時以 `--context bedrockBudgetUsd=<美元>` 更改）；實際花費達 150% 時該環境的 kill switch 自動啟動。預算計算的是整個 AWS 帳戶的 Bedrock 花費，見「JARVIS AI 營運」 |
 
 ### `GET /me` 的 `jarvisAi`
 
@@ -380,7 +380,7 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 - 預設值只在**設定列不存在**時使用。設定列一旦存在，必須三個欄位齊備才有自動試用；缺少任何一個，自動試用即視為關閉（其他服務照常）。任何一個欄位超出範圍時，整個設定列無效，等同全域暫停。
 - 每日名額：每個香港日（00:00 起計）最多建立 `autoTrialMaxPerDay` 筆自動試用，所有用戶合計。伺服器在寫入試用之前，先對授權表內保留的計數列（`userId` 為 `#auto-trial-day`、`grantId` 為香港日期，內容是當日已計算的用戶 id）作一次條件式更新。已有任何授權列的用戶不會佔用名額；同一用戶同時到達的多個請求只佔一個名額。名額已滿時不寫入試用列，用戶得到 402 `not_entitled`。計數列不會自動刪除，每日一列。
 - 建立試用及因名額已滿而拒絕時，各記錄一行日誌（`auto_trial_created`、`auto_trial_refused`），內容只有用戶 id 的雜湊及香港日期，沒有電郵或任何內容。
-- `/me` 的自動試用只在有 AI 代理的環境（現時只有 sandbox）開啟。
+- `/me` 的自動試用在每個有 AI 代理的環境開啟；sandbox、dev 及 prod 都有 AI 代理。
 - 任何能登入的人都會得到試用：user pool 開放自行註冊，伺服器沒有測試者名單。全域每日上限及月度預算是總額的限制。
 
 ### 創辦人授權指令
@@ -720,19 +720,31 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 
 以下指令一律加 `--profile jarvis-deploy`，region 為 `ap-southeast-1`（Bedrock 與 Budgets 以外的資源都在這裡）。`<env>` 為 `sandbox` / `dev` / `prod`。
 
-**解除 Bedrock kill switch。** Bedrock 月度預算 `jarvis-bedrock-monthly`（US$100）的實際花費到 150% 時，budget action 會自動把 managed policy `jarvis-bedrock-kill-switch`（Deny `bedrock:InvokeModel*`）掛到 role `jarvis-<env>-ai-proxy`，所有 AI 請求隨即失敗。只有 sandbox stack 擁有這個預算與 policy。確認超支原因並決定恢復後：
+**Bedrock 月度預算及 kill switch。** 每個環境的 `Jarvis-<env>-AiProxy` stack 各有一個 Bedrock 月度預算、一個 kill switch（managed policy，Deny `bedrock:InvokeModel*`）及一個 budget action。實際花費超過預算的 50%、80% 及 100% 時以電郵通知創辦人；到 150% 時，budget action 自動把該環境的 kill switch 掛到該環境的 role `jarvis-<env>-ai-proxy`，該環境的所有 AI 請求隨即失敗（502 `model_unavailable`）。budget action 只可以把自己環境的 policy 掛到自己環境的 role，所以一個環境的 kill switch 不會停止另一個環境。
+
+| 環境 | 預算名稱 | kill switch policy |
+| --- | --- | --- |
+| sandbox | `jarvis-bedrock-monthly` | `jarvis-bedrock-kill-switch` |
+| dev | `jarvis-dev-bedrock-monthly` | `jarvis-dev-bedrock-kill-switch` |
+| prod | `jarvis-prod-bedrock-monthly` | `jarvis-prod-bedrock-kill-switch` |
+
+sandbox 沿用首次部署時的名稱。預算金額預設 US$100，部署 AiProxy stack 時以 `--context bedrockBudgetUsd=<1 至 10000 的整數美元>` 更改；之後每次部署該環境的 AiProxy stack 都要再提供同一個值，否則會回到 US$100。
+
+**三個預算計算的都是整個 AWS 帳戶的 Bedrock 花費。** 三個環境在同一個帳戶（`759626151650`），而 Bedrock 的帳單沒有環境之分，預算只能以服務（`Amazon Bedrock`）篩選。所以 prod 的花費會計入 dev 及 sandbox 的預算，反之亦然：預算較低的環境會較早觸發 kill switch，但只會停止它自己。例如 dev 的預算是 US$20 而 prod 一個月用了 US$30，dev 的 kill switch 便會觸發，prod 不受影響；各預算的提示電郵亦會因其他環境的花費而發出。每個環境自己的花費另有該環境的全域每日上限（見下文）限制。
+
+確認超支原因並決定恢復後（把 `<env>` 換成環境名稱；sandbox 的 policy 及預算名稱見上表）：
 
 ```bash
-# 1. 把 kill switch 從 proxy role 卸下，AI 即時恢復
+# 1. 把 kill switch 從 proxy role 卸下，該環境的 AI 即時恢復
 aws iam detach-role-policy --profile jarvis-deploy \
   --role-name jarvis-<env>-ai-proxy \
-  --policy-arn arn:aws:iam::759626151650:policy/jarvis-bedrock-kill-switch
+  --policy-arn arn:aws:iam::759626151650:policy/jarvis-<env>-bedrock-kill-switch
 
 # 2. action 已觸發後狀態不會自動回到待命；如需讓它能再次觸發，先查 action id 再 reset
 aws budgets describe-budget-actions-for-budget --profile jarvis-deploy \
-  --account-id 759626151650 --budget-name jarvis-bedrock-monthly
+  --account-id 759626151650 --budget-name jarvis-<env>-bedrock-monthly
 aws budgets execute-budget-action --profile jarvis-deploy \
-  --account-id 759626151650 --budget-name jarvis-bedrock-monthly \
+  --account-id 759626151650 --budget-name jarvis-<env>-bedrock-monthly \
   --action-id <ACTION_ID> --execution-type RESET_BUDGET_ACTION
 ```
 

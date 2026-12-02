@@ -110,11 +110,9 @@ test('without automatic trials the me function cannot write the grants table', (
   assert.deepEqual(writes(template, 'fixture-ai-grants'), []);
 });
 
-test('automatic trials are on only in the env that runs the AI proxy', () => {
-  assert.ok(appStackIds('sandbox').includes('Jarvis-sandbox-AiProxy'));
-  assert.equal(meFunctionEnvironment('sandbox').AI_AUTO_TRIAL, 'on');
-  for (const env of ['dev', 'prod']) {
-    assert.ok(!appStackIds(env).some((id: string) => id.endsWith('-AiProxy')), env);
-    assert.equal(meFunctionEnvironment(env).AI_AUTO_TRIAL, undefined, env);
+test('every env runs the AI proxy, and with it the automatic trial', () => {
+  for (const env of ['sandbox', 'dev', 'prod']) {
+    assert.ok(appStackIds(env).includes(`Jarvis-${env}-AiProxy`), env);
+    assert.equal(meFunctionEnvironment(env).AI_AUTO_TRIAL, 'on', env);
   }
 });

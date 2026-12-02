@@ -26,6 +26,20 @@ export interface AiProxyStackProps extends cdk.StackProps {
   billingAlertEmail: string;
 }
 
+/** Monthly Bedrock budget in whole US$ when no `bedrockBudgetUsd` context is given; the kill switch acts at 150% of it. */
+export const DEFAULT_BEDROCK_BUDGET_USD = 100;
+const MAX_BEDROCK_BUDGET_USD = 10_000;
+
+/** The `bedrockBudgetUsd` context as whole US$; synthesis stops on a value that is not a whole number from 1 to 10,000. */
+export function bedrockBudgetUsd(raw: unknown): number {
+  if (raw === undefined) return DEFAULT_BEDROCK_BUDGET_USD;
+  const value = typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : raw;
+  if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > MAX_BEDROCK_BUDGET_USD) {
+    throw new Error(`bedrockBudgetUsd must be a whole number of US dollars from 1 to ${MAX_BEDROCK_BUDGET_USD}; got ${JSON.stringify(raw)}`);
+  }
+  return value as number;
+}
+
 export class AiProxyStack extends cdk.Stack {
   public readonly proxyRole: iam.Role;
   public readonly proxyUrl: string;
@@ -237,11 +251,14 @@ export class AiProxyStack extends cdk.Stack {
       treatMissingData: cw.TreatMissingData.NOT_BREACHING,
     }).addAlarmAction(new cwActions.SnsAction(alertTopic));
 
-    // Account-wide Bedrock budget: one per account, so only the sandbox stack owns it.
-    if (props.envName !== 'sandbox') return;
+    // Every env owns its own budget, kill switch and action, and the action attaches the kill switch to this env's
+    // proxy role only, so one env's kill switch never stops another. Bedrock spend carries no env, so every budget
+    // measures the whole account's Bedrock spend. Sandbox keeps the names it was first deployed with.
+    const budgetUsd = bedrockBudgetUsd(this.node.tryGetContext('bedrockBudgetUsd'));
+    const budgetName = props.envName === 'sandbox' ? 'jarvis-bedrock-monthly' : `jarvis-${props.envName}-bedrock-monthly`;
 
     const killSwitch = new iam.ManagedPolicy(this, 'BedrockKillSwitch', {
-      managedPolicyName: 'jarvis-bedrock-kill-switch',
+      managedPolicyName: props.envName === 'sandbox' ? 'jarvis-bedrock-kill-switch' : `jarvis-${props.envName}-bedrock-kill-switch`,
       statements: [new iam.PolicyStatement({
         effect: iam.Effect.DENY,
         actions: ['bedrock:InvokeModel*'],
@@ -265,10 +282,10 @@ export class AiProxyStack extends cdk.Stack {
     const subscribers = [{ subscriptionType: 'EMAIL', address: props.billingAlertEmail }];
     const budget = new budgets.CfnBudget(this, 'BedrockMonthlyBudget', {
       budget: {
-        budgetName: 'jarvis-bedrock-monthly',
+        budgetName,
         budgetType: 'COST',
         timeUnit: 'MONTHLY',
-        budgetLimit: { amount: 100, unit: 'USD' },
+        budgetLimit: { amount: budgetUsd, unit: 'USD' },
         costFilters: { Service: ['Amazon Bedrock'] },
         // Count real spend only: with credits included, the alerts and the kill switch would fire late.
         costTypes: { includeCredit: false, includeRefund: false },
@@ -285,7 +302,7 @@ export class AiProxyStack extends cdk.Stack {
     });
 
     const action = new budgets.CfnBudgetsAction(this, 'BedrockKillSwitchAction', {
-      budgetName: 'jarvis-bedrock-monthly',
+      budgetName,
       notificationType: 'ACTUAL',
       actionType: 'APPLY_IAM_POLICY',
       actionThreshold: { type: 'PERCENTAGE', value: 150 },
