@@ -2,7 +2,7 @@ import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
-import { NOT_AVAILABLE, NOT_OFFERED, creditLine, disclosure, offered, refusalLine, signInAndUse, status, type JarvisAiCredit, type JarvisAiStatus } from '../src/lib/jarvis-ai-service.ts';
+import { NOT_AVAILABLE, NOT_OFFERED, cancelSignIn, creditLine, disclosure, offered, refusalLine, signInAndUse, signInCancelled, status, type JarvisAiCredit, type JarvisAiStatus } from '../src/lib/jarvis-ai-service.ts';
 import { jarvisAiAvailable } from '../src/settings/ai-choice.ts';
 import { gateScreen } from '../src/lib/paywall.ts';
 import { providerLabel } from '../src/lib/usage.ts';
@@ -95,6 +95,31 @@ test('signed in: no sign-in, and the caller\'s own way of saving a choice is use
   assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status']);
 });
 
+test('cancelling a sign-in that waits for the browser: the wait ends, nothing is chosen, and it is not an error', async () => {
+  // The backend holds account_sign_in until the cancel command arrives, then
+  // ends it with its sentinel, as auth/cognito.rs does.
+  let end: (reason: unknown) => void = () => {};
+  const calls = backend({ offered: true, signed_in: false, in_use: false, credit: null }, {
+    account_sign_in: () => new Promise((_, reject) => { end = reject; }),
+    account_cancel_sign_in: () => { end('sign_in_cancelled'); },
+  });
+  const waiting = signInAndUse().then(() => 'chosen', error => error);
+  while (!calls.some(call => call.command === 'account_sign_in')) await new Promise(resolve => setTimeout(resolve, 0));
+  await cancelSignIn();
+  const error = await waiting;
+  assert.equal(signInCancelled(error), true);
+  assert.equal(refusalLine(error, en), null, 'no sentence: a cancel is not an error');
+  assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status', 'account_sign_in', 'account_cancel_sign_in'], 'nothing was chosen');
+  // Only the sentinel counts as a cancel.
+  for (const other of [NOT_AVAILABLE, 'not_signed_in', new Error('sign_in_cancelled later'), null, undefined]) assert.equal(signInCancelled(other), false);
+});
+
+test('cancelling with no sign-in waiting asks the backend, which does nothing', async () => {
+  const calls = backend(NOT_OFFERED, { account_cancel_sign_in: () => null });
+  await cancelSignIn();
+  assert.deepEqual(calls.map(call => call.command), ['account_cancel_sign_in']);
+});
+
 test('a cancelled or failed sign-in chooses nothing', async () => {
   const calls = backend({ offered: true, signed_in: false, in_use: false, credit: null }, {
     account_sign_in: () => { throw 'sign_in_cancelled'; },
@@ -172,10 +197,13 @@ test('the Settings card: sign in when signed out, use it when signed in, the dis
   const card = read('../src/settings/ai/JarvisAiCard.tsx');
   assert.match(card, /text\('Sign in to use JARVIS AI', '登入以使用 JARVIS AI'\)/);
   assert.match(card, /text\('Use JARVIS AI', '使用 JARVIS AI'\)/);
-  assert.match(card, /signInAndUse\(undefined, onTestAndUse\)/, 'saved through the same path as every other choice');
   assert.match(card, /disclosure\(text\)/);
   assert.match(card, /creditLine\(status\.credit, text\)/);
-  assert.match(card, /SIGN_IN_CANCELLED/, 'a cancelled sign-in is no error');
+  assert.match(card, /if \(!signInCancelled\(e\)\) setError\(/, 'a cancelled sign-in is no error');
+  // While the browser is open for the sign-in, the card offers to cancel it.
+  assert.match(card, /setWaiting\(!status\.signed_in\)/);
+  assert.match(card, /\{waiting && <Button kind="quiet" onClick=\{cancelSignIn\}>\{text\('Cancel sign-in', '取消登入'\)\}<\/Button>\}/);
+  assert.match(card, /choice => \{ setWaiting\(false\); return onTestAndUse\(choice\); \}/, 'signed in: the wait is over, and the choice is saved through the same path as every other');
   // Paused for everyone: not shown as ready, in use or not.
   assert.match(card, /const paused = status\.signed_in && status\.credit\?\.paused === true/);
   assert.match(card, /!paused && <p id="ai-jarvis-in-use"/);

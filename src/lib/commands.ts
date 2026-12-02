@@ -66,6 +66,8 @@ export async function accountSignIn(provider?: "google"): Promise<AccountStatus>
   try { return await invoke("account_sign_in", { provider: provider ?? null }); }
   finally { finishAccountSessionChange(revision); }
 }
+/** Ends a sign-in that is waiting for the browser: accountSignIn then rejects with SIGN_IN_CANCELLED. Does nothing when none is waiting. */
+export async function accountCancelSignIn(): Promise<void> { return invoke("account_cancel_sign_in"); }
 export async function accountSignOut(): Promise<void> {
   const revision = beginAccountSessionChange();
   try { await invoke("account_sign_out"); }

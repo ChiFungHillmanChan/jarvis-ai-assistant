@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { useUiLocale } from '../../i18n';
-import { SIGN_IN_CANCELLED } from '../../lib/account';
-import { creditLine, disclosure, refusalLine, signInAndUse, type JarvisAiStatus } from '../../lib/jarvis-ai-service';
+import { cancelSignIn, creditLine, disclosure, refusalLine, signInAndUse, signInCancelled, type JarvisAiStatus } from '../../lib/jarvis-ai-service';
 import Button from '../../ui/Button';
 import { saveErrorLine, type TestAndUse } from './save';
 
@@ -21,13 +20,16 @@ interface JarvisAiCardProps {
 export default function JarvisAiCard({ status, busy, onTestAndUse, onChanged }: JarvisAiCardProps) {
   const { text } = useUiLocale();
   const [error, setError] = useState('');
+  // The browser is open for the sign-in. Closing its tab tells JARVIS nothing, so the card offers to cancel.
+  const [waiting, setWaiting] = useState(false);
   const credit = status.signed_in ? creditLine(status.credit, text) : '';
   // Paused for everyone: the credit line says so, and the card is not shown as ready.
   const paused = status.signed_in && status.credit?.paused === true;
   const use = async () => {
     setError('');
-    try { await signInAndUse(undefined, onTestAndUse); }
-    finally { onChanged(); }
+    setWaiting(!status.signed_in);
+    try { await signInAndUse(undefined, choice => { setWaiting(false); return onTestAndUse(choice); }); }
+    finally { setWaiting(false); onChanged(); }
   };
   const label = busy ? text('Testing…', '測試中…')
     : status.signed_in ? text('Use JARVIS AI', '使用 JARVIS AI') : text('Sign in to use JARVIS AI', '登入以使用 JARVIS AI');
@@ -39,7 +41,9 @@ export default function JarvisAiCard({ status, busy, onTestAndUse, onChanged }: 
     {status.in_use && status.signed_in
       ? !paused && <p id="ai-jarvis-in-use" className="ui-hint" role="status">{text('JARVIS AI is in use.', '正在使用 JARVIS AI。')}</p>
       : <div id="ai-jarvis-use">
-          <Button kind="primary" busy={busy} disabled={paused} onClick={use} onError={e => { if (String(e) !== SIGN_IN_CANCELLED) setError(refusalLine(e, text) ?? saveErrorLine(e, text)); }}>{label}</Button>
+          <Button kind="primary" busy={busy} disabled={paused} onClick={use} onError={e => { if (!signInCancelled(e)) setError(refusalLine(e, text) ?? saveErrorLine(e, text)); }}>{label}</Button>
+          {waiting && <Button kind="quiet" onClick={cancelSignIn}>{text('Cancel sign-in', '取消登入')}</Button>}
+          {waiting && <p className="ui-hint">{text('Finish signing in in your browser. If you closed the sign-in tab, choose Cancel sign-in.', '請在瀏覽器完成登入。如已關閉登入分頁，請按「取消登入」。')}</p>}
         </div>}
     {credit && <p id="ai-jarvis-credit" className="ui-hint" role="status">{credit}</p>}
     {error && <p className="ui-secret-error" role="alert">{error}</p>}
