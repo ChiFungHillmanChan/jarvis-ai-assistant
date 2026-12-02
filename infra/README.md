@@ -305,7 +305,7 @@ HTTP 200，`content-type: text/event-stream`。每個事件是一行 `data: <JSO
 | 503 | `upstream_error` | 暫時取不到 Cognito 的簽署金鑰。可以重試，不應因此登出用戶 |
 | 400 | `bad_request` | 請求內容不符合上文的規則 |
 | 403 | `suspended` | 帳戶的 AI 使用權被停用，或該用戶有一宗增值付款的爭議（dispute）尚未了結 |
-| 402 | `settle_balance` | 用戶有欠款（退款時已使用的額度無法從餘額扣回）。附 `debtMicros`（整數微美元；極少數情況下沒有這個欄位）。下一次增值會先償還欠款，還清後才可使用 |
+| 402 | `settle_balance` | 用戶有欠款（退款時已使用的額度無法從餘額扣回，或請求完成時其預留的額度已被退款收回）。附 `debtMicros`（整數微美元；極少數情況下沒有這個欄位）。下一次增值會先償還欠款，還清後才可使用 |
 | 402 | `not_entitled` | 沒有有效授權：試用已過期或被撤銷、自動試用已關閉、當日的自動試用名額已滿，或新用戶在全域暫停期間到來 |
 | 503 | `paused` | 全域暫停（包括設定列無效） |
 | 402 | `trial_credit_used` | 試用授權的額度已用完 |
@@ -408,6 +408,8 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 - **預留再結算**：月度額度不足以支付一次請求的最高可能收費時，伺服器先在增值額度預留差額，回覆完成後按實際收費扣除，餘下的即時釋放。月度額度已用完（或沒有授權）時，增值餘額必須足以支付整次請求的最高可能收費，否則回應 402 `insufficient_credit`。預留不會多於可動用的餘額，八個同時進行的請求亦不會令餘額變成負數。
 - **未能結算的預留**：請求在模型開始後中斷而無法結算時，預留會保留，由每 15 分鐘執行一次的排程處理：預留滿 15 分鐘後，按請求的輸入大小估算收費（不計輸出），用量紀錄標示為估算（`estimated: true`），並通知創辦人。
 - **退款**：以 Stripe 退款成功（`succeeded`）為準，按退款佔該次付款的比例收回額度。該筆額度的餘額不足（已使用）時，不足之數從其他額度扣除；仍不足時記為欠款。有欠款的用戶不能使用 JARVIS AI（402 `settle_balance`），下一次增值會先償還欠款。同一筆退款重複送達只處理一次；同一次付款可以分多次部分退款。
+- **退款與進行中的請求**：退款（或敗訴的爭議）收回額度時，不理會該額度是否正被進行中的請求預留，所以退款當下的通知、帳目及欠款數字都是準確的，用戶亦不會因為有請求仍在進行而被擋住。該請求完成結算時，如果它預留的額度已被收回，欠缺的部分先從其他**沒有被預留**的額度按使用次序扣除；仍不足時才記為欠款，並另有一行帳目（`debt`，`reference` 是請求 id）、一則通知（`kind: "debt"`）及一個創辦人標記（`debt_recorded`）。請求沒有產生收費的話，不會有欠款。退款與結算無論誰先誰後，用戶最終的餘額減欠款都相同。
+- **退款失敗**：Stripe 回報退款失敗或被取消（`failed`、`canceled`）時，伺服器會記下這筆退款已失敗。額度已被收回的，見下文 `refund_failed` 通知；尚未收回的，其後即使收到同一筆退款「已成功」的事件（Stripe 不保證事件次序，重送的事件可能遲到），亦不會收回額度，並通知創辦人（`refund_not_applied`）。
 - **爭議（dispute）**：爭議開啟期間，該用戶的 JARVIS AI 停用（403 `suspended`），亦不能再增值。爭議勝訴後恢復；敗訴則當作該金額的退款處理。
 - **金額來源**：入帳金額只取自 Stripe 回報的實付資料（貨幣必須是 `hkd`、`amount_total` 及項目的 Price 必須與一個已設定的面額完全相符），不採用用戶端或 metadata 的任何數值。不相符的付款不會建立額度，只會記錄並通知創辦人處理。
 
@@ -422,11 +424,15 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 | `lots` | 陣列 | 每筆增值額度：`id`、`hkd_paid`、`remaining_usd_micros`、`remaining_hkd`、`purchased_at`、`expires_at`、`status`（`"active"`、`"depleted"`、`"expired"`、`"refunded"`）。可使用的排在最前（按使用次序），其餘按購買時間由新至舊；最多 50 筆 |
 | `debt_usd_micros` | 整數 | 欠款；沒有時是 0 |
 | `usage_by_feature` | 物件 | 本期每項功能（`chat`、`mail_analysis`、`mail_sort`、`voice`）的 `requests` 及 `billed_usd_micros`，月度額度與增值額度支付的合計。沒有授權時，「本期」是香港曆月 |
-| `notices` | 陣列 | 最近 10 則通知，由新至舊：`kind`（`"refund"`、`"refund_failed"`、`"expiry"`、`"dispute_opened"`、`"dispute_won"`、`"dispute_lost"`）、`at`、`lot_id`、`hkd`（退款、到期或爭議的金額）、`taken_hkd`（退款時，該次購買已使用而要從其他餘額扣回的金額）、`debt_usd_micros`、`debt_hkd`（未能扣回而記為欠款的金額） |
+| `notices` | 陣列 | 最近 10 則通知，由新至舊：`kind`（`"refund"`、`"refund_failed"`、`"debt"`、`"expiry"`、`"dispute_opened"`、`"dispute_won"`、`"dispute_lost"`）、`at`、`lot_id`、`hkd`（退款、到期或爭議的金額；`"debt"` 則是欠款金額）、`taken_hkd`（退款時，該次購買已使用而要從其他餘額扣回的金額）、`debt_usd_micros`、`debt_hkd`（未能扣回而記為欠款的金額） |
 
 退款通知的三個金額對應這句話：「已退款 HK$`hkd`；該次購買已使用的額度中，HK$`taken_hkd` 已從你的餘額扣回」，有欠款時再加「尚欠 HK$`debt_hkd`」。通知文字由用戶端按語言顯示，伺服器只提供金額。
 
 `"refund_failed"` 表示一筆退款在額度已被收回之後，Stripe 回報該退款失敗或被取消：款項沒有退回用戶，而額度亦沒有自動補回，須由創辦人處理。`hkd` 是該筆退款的金額，其餘金額欄位是 0。每筆退款最多出現一次。用戶端應顯示「這筆退款未能完成，我們會跟進」一類的訊息。
+
+`"debt"` 表示一個請求完成時，它預留的額度已被退款（或敗訴的爭議）收回，而其他額度亦不足以支付，該請求的收費因而記為欠款。`hkd` 與 `debt_hkd` 都是這次記下的欠款（按被收回的那筆額度的匯率換算），`debt_usd_micros` 是同一金額的微美元，`taken_hkd` 是 0，`lot_id` 是被收回的那筆額度。每個請求最多出現一次。這與退款通知內的欠款是兩回事：退款通知的欠款在退款當下記下，`"debt"` 通知的欠款在請求結算時記下；帳戶的欠款總額一律以 `debt_usd_micros`（`jarvisAi` 頂層）為準。用戶端應顯示「有一次使用在退款後才完成，費用 HK$`hkd` 已記為欠款，下次增值時會先扣除」一類的訊息。
+
+**用戶端必須處理的值**（遇到不認識的值時應顯示通用訊息，不可當作錯誤）：`notices[].kind` 現有七種（上表）；`state` 的 `"topup"`、`"debt"`；`source` 的 `"topup"`；`GET /usage` 的 `funding_source` 四種及 `debt_usd_micros`；`GET /billing/history` 的 `type` 九種；`/v1/converse` 的 402 `settle_balance`、402 `insufficient_credit`。
 
 原有欄位在以下三種情況有新的值，其他情況與以往完全相同：
 
@@ -467,13 +473,13 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
   "items": [{
     "request_id": "…", "time": "2026-12-02T04:00:00.000Z", "feature": "chat", "model": "qwen.qwen3-32b-v1:0",
     "input_tokens": 1000, "output_tokens": 500, "billed_usd_micros": 1090, "status": "ok",
-    "funding_source": "mixed", "allowance_usd_micros": 300, "topup_usd_micros": 790, "estimated": false
+    "funding_source": "mixed", "allowance_usd_micros": 300, "topup_usd_micros": 790, "debt_usd_micros": 0, "estimated": false
   }],
   "next_cursor": null
 }
 ```
 
-`funding_source` 是 `"allowance"`、`"topup"`、`"mixed"` 或 `"none"`（沒有任何額度支付的收費，極少出現）。`status` 是 `"ok"` 或 `"error"`。`estimated` 是 `true` 時，該請求未能正常結算，收費是估算。紀錄只有時間、功能、模型、token 數目及金額，沒有任何提示、訊息或回覆內容；用量紀錄保留約 400 日。`next_cursor` 是 `null` 即沒有下一頁。錯誤：400 `invalid_limit`、400 `invalid_cursor`、401 `missing_identity`、500 `history_unavailable`。
+`funding_source` 是 `"allowance"`、`"topup"`、`"mixed"` 或 `"none"`（沒有任何額度支付的收費，極少出現）。`debt_usd_micros` 一般是 0；大於 0 時，該請求預留的額度在它完成前已被退款收回，這部分收費記為用戶的欠款（見上文 `"debt"` 通知），並當作由增值額度支付來決定 `funding_source`。`allowance_usd_micros`、`topup_usd_micros`、`debt_usd_micros` 加上 JARVIS 自行承擔的部分，等於 `billed_usd_micros`。`status` 是 `"ok"` 或 `"error"`。`estimated` 是 `true` 時，該請求未能正常結算，收費是估算。紀錄只有時間、功能、模型、token 數目及金額，沒有任何提示、訊息或回覆內容；用量紀錄保留約 400 日。`next_cursor` 是 `null` 即沒有下一頁。錯誤：400 `invalid_limit`、400 `invalid_cursor`、401 `missing_identity`、500 `history_unavailable`。
 
 ### `GET /billing/history`
 
@@ -489,7 +495,7 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 }
 ```
 
-`type` 是 `"purchase"`（購買）、`"debt_settlement"`（新購買的額度用於償還欠款）、`"refund"`（退款收回的額度）、`"refund_shortfall"`（退款時從其他額度扣回的部分）、`"debt"`（未能扣回而記下的欠款）、`"expiry"`（到期）、`"dispute_opened"`、`"dispute_won"`、`"dispute_lost"`。金額一律是正數，增減由 `type` 決定；`hkd` 在沒有港元金額時是 `null`。`reference` 是相關的 Stripe Checkout session、退款或爭議的 id。帳目不會自動刪除。錯誤：400 `invalid_cursor`、401 `missing_identity`、500 `history_unavailable`。
+`type` 是 `"purchase"`（購買）、`"debt_settlement"`（新購買的額度，或請求完成後釋放的預留，用於償還欠款）、`"refund"`（退款收回的額度）、`"refund_shortfall"`（退款時從其他額度扣回的部分）、`"debt"`（未能扣回而記下的欠款：退款時記下的，`reference` 是退款或爭議的 id；請求結算時記下的，`reference` 是請求 id）、`"expiry"`（到期）、`"dispute_opened"`、`"dispute_won"`、`"dispute_lost"`。金額一律是正數，增減由 `type` 決定；`hkd` 在沒有港元金額時是 `null`。`reference` 是相關的 Stripe Checkout session、退款或爭議的 id，或請求 id。帳目不會自動刪除。錯誤：400 `invalid_cursor`、401 `missing_identity`、500 `history_unavailable`。
 
 ### 設定
 
@@ -501,14 +507,18 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 - Webhook endpoint 在現有十個事件之外，加入 `refund.created`、`refund.updated`、`refund.failed`、`charge.dispute.created`、`charge.dispute.closed`。已訂閱的 `checkout.session.completed`、`checkout.session.async_payment_succeeded`、`checkout.session.async_payment_failed` 同時用於增值（以 `mode: "payment"` 及 metadata `project: "jarvis"`、`kind: "topup"` 識別）。
 - Restricted key 毋須新增權限：增值只建立及讀取 Checkout Session（連同 `line_items`）和 customer；退款及爭議的資料取自 webhook 事件本身，不會另行向 Stripe 查詢。
 - **退款以 `refund.*` 事件為來源，不使用 `charge.refunded`。** 原因：每個 `refund.*` 事件的內容就是一筆退款本身，帶有該退款的 id、金額及狀態，可以逐筆、按 id 只處理一次，並且能分辨「已成功」「仍在處理」及「失敗」；`charge.refunded` 的內容是整筆 charge，其中各筆退款的清單（`refunds`）在 Stripe SDK 的型別定義中是可選欄位，相信在這個 API 版本須另行展開才會附帶（未向 Stripe 實測），事件內可靠的只有累計的 `amount_refunded`，而規格訂明不可單憑累計金額推算扣減。只處理事件本身的內容，亦毋須為 restricted key 增加讀取退款的權限。
-- Stripe 不保證事件次序。退款或爭議比其購買紀錄先到時，會暫存最多 30 日，待購買入帳後處理。
+- Stripe 不保證事件次序。退款或爭議比其購買紀錄先到時，會暫存最多 30 日，待購買入帳後處理。退款失敗的事件比「已成功」的事件先到時，該筆退款不會收回額度（見上文「退款失敗」）；失敗紀錄存放在該筆付款之下（`pi#<付款>`／`failed#<退款>`），不會自動過期。
+- 退款或爭議未能寫入帳本時，webhook 回覆非 2xx，由 Stripe 重送；重送時只會套用一次。唯一例外是永遠無法寫入的變更（見下文「單一交易的上限」），會記下標記並回覆成功。
 
 ### 資料及排程
 
 - 帳本在 DynamoDB 表 `jarvis-<env>-ai-credits`（客戶自管金鑰加密；prod 啟用時間點還原並保留資料表）。每名用戶的帳戶列、額度、預留、帳目、通知、退款及爭議紀錄都在同一個分割區，每次變動是一個交易，並以帳戶列的版本號防止同時寫入。只有等待購買紀錄的暫存列會自動過期。
-- `jarvis-<env>-ai-credit-maintenance` 由 EventBridge 觸發：每 15 分鐘處理逾時的預留；每日香港時間 00:10 處理到期的額度。
-- 需要人手處理的事件會寫入帳本的 `#flag` 分割區，並送出 CloudWatch 指標 `Jarvis/Credits` 的 `CreditFlag`；警報 `jarvis-<env>-credit-flag` 及 `jarvis-<env>-credit-maintenance-errors` 經 SNS topic `jarvis-<env>-credit-alerts` 以電郵通知（首次部署後須在電郵內確認訂閱）。種類：`payment_mismatch`（付款與任何面額不符，沒有入帳）、`currency_mismatch`、`dispute_opened`、`dispute_lost`、`dispute_status_unknown`、`debt_recorded`、`refund_exceeds_purchase`、`refund_reversed`（已收回額度的退款其後失敗或取消，額度不會自動補回；用戶同時收到 `refund_failed` 通知）、`stale_reservation`（按估算收費）、`unfunded_spend`（實際收費超出預留，超出部分沒有扣除）。
-- **JARVIS 自行承擔的金額有記錄，可以加總。** `unfunded_spend` 的 `details.unfundedMicros` 是確實承擔的金額（已收費金額中，月度額度及增值額度都沒有支付的部分）；同一數字亦寫在該請求的用量列（`unfundedMicros`）及該期的統計列（`unfundedMicros` 累計）。`stale_reservation` 的 `details.absorbedMaxMicros` 是按估算收費時**最多可能**承擔的金額（該請求的最高可能收費減去已收的估算），同一數字亦寫在該用量列（`absorbedMaxMicros`）；實際數字無從得知，因為回覆從未送達伺服器。兩者都是整數微美元、已收費金額。查詢帳本 `#flag` 分割區並按種類加總，即得出總數。
+- `jarvis-<env>-ai-credit-maintenance` 由 EventBridge 觸發：每 15 分鐘處理逾時的預留；每日香港時間 00:10 處理到期的額度。兩項工作都逐頁讀取索引（每頁 100 項，每次執行最多 20 頁），個別項目失敗不會擋住其後的項目；只要有一項失敗，該次執行便以失敗結束，`jarvis-<env>-credit-maintenance-errors` 警報會觸發，失敗的項目留待下次執行。到期的額度每筆是一個獨立的交易。
+- 逾時的預留如果其請求的用量紀錄已經存在（正常流程不會出現：結算時用量紀錄與預留是同一個交易），排程會釋放該預留，不再寫第二筆用量紀錄，亦不扣額度，並記下標記 `hold_already_recorded` 讓創辦人核對。
+- **寫入失敗的處理**：帳本的每次變動只有在「另一個寫入搶先更改了同一用戶的資料」（帳戶版本檢查不成立）或 DynamoDB 回報交易衝突時才會重新讀取再試，最多 24 次，仍失敗才回報忙碌。其他原因（另一個條件不成立、節流、驗證錯誤）會立即失敗，並在日誌寫入一行 `credit_write_rejected`，內容只有每項被拒寫入的次序、種類、資料表及 DynamoDB 的原因代碼，沒有用戶、金額或內容。
+- **單一交易的上限**：DynamoDB 一個交易最多 100 項寫入。到期處理每筆額度一個交易，不受影響。一筆退款（或敗訴的爭議）如果要從大約 45 筆以上的其他額度扣回不足之數，便會超出上限，永遠無法寫入：這時帳本不作任何變更，記下標記 `change_too_large`（`details` 有種類、退款或爭議 id、額度 id、金額及所需寫入數目），webhook 回覆成功以免 Stripe 反覆重送，須由創辦人人手處理（爭議敗訴的話，該用戶會維持停用直至處理）。一般使用不會遇到：用戶須同時持有數十筆仍有餘額的額度。
+- 需要人手處理的事件會寫入帳本的 `#flag` 分割區，並送出 CloudWatch 指標 `Jarvis/Credits` 的 `CreditFlag`；警報 `jarvis-<env>-credit-flag` 及 `jarvis-<env>-credit-maintenance-errors` 經 SNS topic `jarvis-<env>-credit-alerts` 以電郵通知（首次部署後須在電郵內確認訂閱）。種類：`payment_mismatch`（付款與任何面額不符，沒有入帳）、`currency_mismatch`、`dispute_opened`、`dispute_lost`、`dispute_status_unknown`、`debt_recorded`、`refund_exceeds_purchase`、`refund_reversed`（已收回額度的退款其後失敗或取消，額度不會自動補回；用戶同時收到 `refund_failed` 通知）、`refund_not_applied`（退款先被回報失敗，其後到達的「已成功」事件沒有收回額度；每筆退款只記一次）、`stale_reservation`（按估算收費）、`hold_already_recorded`（逾時的預留已有用量紀錄，已釋放而沒有再收費）、`unfunded_spend`（實際收費超出預留，超出部分沒有扣除）、`change_too_large`（變更超出單一交易上限，沒有寫入）。`debt_recorded` 有兩個來源：退款或爭議敗訴時記下的欠款（`ref` 是退款或爭議 id），以及請求結算時記下的欠款（`ref` 是請求 id，`details` 有 `requestId`、`lotId`、`debtMicros`）。
+- **JARVIS 自行承擔的金額有記錄，可以加總。** `unfunded_spend` 的 `details.unfundedMicros` 是確實承擔的金額（已收費金額中，月度額度及增值額度都沒有支付的部分）；同一數字亦寫在該請求的用量列（`unfundedMicros`）及該期的統計列（`unfundedMicros` 累計）。`stale_reservation` 的 `details.absorbedMaxMicros` 是按估算收費時**最多可能**承擔的金額（該請求的最高可能收費減去已收的估算），同一數字亦寫在該用量列（`absorbedMaxMicros`）；實際數字無從得知，因為回覆從未送達伺服器。兩者都是整數微美元、已收費金額。查詢帳本 `#flag` 分割區並按種類加總，即得出總數。請求結算時記為欠款的金額不是 JARVIS 承擔的金額：它記在用量列及統計列的 `debtMicros`，由用戶下一次增值償還。
 - 日誌及資料列只有 id、金額、時間及種類，沒有電郵或任何內容。
 
 ### 暫定規則（由 Claude 決定，創辦人可以更改）
@@ -522,7 +532,13 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 | 3 | 實際收費超出預留的部分，不從額度扣除，亦不記為欠款，由 JARVIS 承擔並記在 `unfundedMicros`；請求獲接納時仍有月度額度的，超出部分計入月度額度 | `beyondHold`（`credits.ts`） | 從用戶其餘額度扣除；或記為欠款 |
 | 4 | 額度的匯率取 webhook 處理付款時設定列的匯率；開啟結帳頁時寫在 session 的匯率只供稽核 | `lotRateE4`（`credits.ts`） | 採用開啟結帳頁時向用戶顯示的匯率 |
 | 5 | 仍有月度額度時，即使增值餘額不足以支付最高可能收費的餘數，請求仍獲接納；超出的部分計入月度額度，與增值功能出現前相同 | `holdBesideAllowance`（`credits.ts`） | 月度額度與增值餘額合計不足以支付最高可能收費時拒絕請求 |
-| 6 | 退款或敗訴的爭議不動用進行中請求所預留的額度；該請求沒有用完的部分在結算時用於償還欠款 | `refundTakeable`（`credits.ts`） | 即時收回已預留的額度，令進行中的請求失去已承諾的額度 |
+| 6 | 退款或敗訴的爭議收回額度時，不理會進行中請求的預留（被退款的那筆額度及用來補足的其他額度都一樣）。該請求結算時，欠缺的部分先從其他沒有被預留的額度按使用次序扣除，仍不足才記為欠款，並有獨立的帳目、通知及標記 | `refundTakeable`、`shortOfHold`（`credits.ts`） | 退款時保留已預留的額度，把不足之數即時記為欠款（最初的做法；審查發現通知及欠款數字會偏高，而且用戶在預留釋放前會被擋住，已按 DECISIONS 原文改回）；或由 JARVIS 承擔該請求的收費；或動用其他請求正在預留的額度 |
+
+### 已知限制（維持現狀）
+
+- **月度額度在多個請求同時進行時可以超支。** 月度額度將近用完時，同時到達的多個請求各自以同一個剩餘額度獲接納，實際用量可以超過上限。超出的部分計入月度額度，不會從用戶的增值額度扣除。這是增值功能出現前已有的行為（見上文 `done.period.usedMicros` 的說明），每名用戶每期最多發生一次。
+- **`POST /topup` 一律向 Stripe 傳送 `managed_payments: {enabled: false}`**，而訂閱的結帳只在自行結算的情況下傳送。這個參數在現用的 API 版本（`2025-02-24.acacia`）是否獲接受，尚未向 Stripe 實測；若被拒絕，增值會無法開始（不會有款項變動），須在測試模式的實測中確認。
+- **通知不能由用戶關閉。** `GET /me` 一直回傳最近 10 則通知，數個月前的退款通知仍會出現。是否顯示、顯示多久，由桌面程式決定（屬於另一個 PR）。
 
 ### 法律事項（待創辦人確認）
 
