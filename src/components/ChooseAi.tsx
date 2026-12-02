@@ -7,7 +7,9 @@ import { openUrl } from '../lib/commands';
 import { errorLine, type ConsentRequest } from '../lib/ai-error';
 import ConsentCard from './ConsentCard';
 import { aiModels, useAiModels, type AiModelCatalog } from '../lib/ai-models';
-import { localized, serviceFor, serviceLabel, setupOptions, type SetupOption } from '../lib/ai-catalog';
+import { localized, serviceFor, serviceLabel, setupOptions, splitSetupOptions, type SetupOption } from '../lib/ai-catalog';
+import { jarvisAiOffered } from '../lib/jarvis-ai-offered';
+import { setupDefaultModel } from '../settings/ai-choice';
 import LocalMailSetup from './LocalMailSetup';
 import Select from '../ui/Select';
 import '../styles/setup.css';
@@ -87,9 +89,11 @@ export function chosenNotice(chosen: CurrentAi, text: Text): string {
 /**
  * Setup step 1 and Settings: the user picks the one AI JARVIS uses. The
  * choice is tested with a short request before it is saved; nothing else is
- * used behind the user's back.
+ * used behind the user's back. OpenAI, Gemini and Claude are listed first;
+ * the other services are under "More options". `onChooseJarvisAi` is the
+ * hook of the JARVIS AI option, shown only when jarvisAiOffered() says so.
  */
-export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: CurrentAi) => void; onBusyChange?: (busy: boolean) => void }) {
+export default function ChooseAi({ onChosen, onBusyChange, onChooseJarvisAi }: { onChosen?: (ai: CurrentAi) => void; onBusyChange?: (busy: boolean) => void; onChooseJarvisAi?: () => void }) {
   const { text } = useUiLocale();
   const [current, setCurrent] = useState<CurrentAi | null>(null);
   const [option, setOption] = useState<Option | null>(null);
@@ -102,6 +106,8 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [jarvisAi, setJarvisAi] = useState(false);
   const { consentNeeded, setConsentNeeded, googleNote } = useAiConsent(current);
   const mounted = useRef(true);
   const catalog = useAiModels();
@@ -119,6 +125,7 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
         if (known) setRegion(known.id); else setOtherUrl(saved);
       }
     }).catch(() => {});
+    void jarvisAiOffered().then(offered => { if (mounted.current) setJarvisAi(offered); }).catch(() => {});
     return () => { mounted.current = false; };
   }, []);
   useEffect(() => { onBusyChange?.(!!busy); }, [busy]);
@@ -129,8 +136,10 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
   const service = named?.regions.find(r => r.id === region) ?? named?.regions[0] ?? null;
   const baseUrl = service ? service.base_url : option === 'other' ? otherUrl.trim() : '';
   const needsModel = chosen?.model === 'required';
-  // OpenAI, Gemini and Claude may pin a model; left blank, JARVIS follows the
-  // latest model it ships with.
+  // OpenAI, Gemini and Claude may pin a model. Left blank, OpenAI and Claude
+  // save their low-cost model, as Settings does (setupDefaultModel). Gemini,
+  // and the AI already in use on "latest", follow the latest model JARVIS
+  // ships with.
   const optionalModel = chosen?.model === 'optional';
   const latest = !catalog ? '' : option === 'openai' ? catalog.defaults.openai : option === 'claude' ? catalog.defaults.claude : option === 'gemini' ? catalog.defaults.gemini_flash : '';
   const name = option === 'ollama' ? 'Ollama' : option === 'openai' ? 'OpenAI' : option === 'gemini' ? 'Gemini' : option === 'claude' ? 'Claude'
@@ -139,6 +148,7 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
   const zhName = /^[\x00-\x7F]+$/.test(name) ? ` ${name} ` : name;
   const keyPage = service?.key_page ?? chosen?.key_page ?? undefined;
   const provider: AiProvider | null = !option ? null : option === 'kimi' || option === 'qwen' || option === 'other' ? 'compatible' : option;
+  const lowCost = catalog && provider ? setupDefaultModel(catalog, provider, current) : null;
 
   function pick(next: Option) {
     setOption(next); setModels(null); setModel(''); setApiKey(''); setConsent(false); setError(''); setNotice('');
@@ -166,7 +176,7 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
   function testAndUse() {
     if (!provider) return;
     void run(text('Testing', '測試中'), async () => {
-      const chosen = await chooseAi({ provider, apiKey: apiKey.trim() || undefined, baseUrl: provider === 'compatible' ? baseUrl : undefined, model: needsModel || optionalModel ? model || undefined : undefined });
+      const chosen = await chooseAi({ provider, apiKey: apiKey.trim() || undefined, baseUrl: provider === 'compatible' ? baseUrl : undefined, model: needsModel || optionalModel ? model || lowCost?.id : undefined });
       if (!mounted.current) return;
       setCurrent(chosen); setApiKey(''); setConsent(false);
       setNotice(chosenNotice(chosen, text));
@@ -174,7 +184,10 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
     });
   }
 
-  const options: [Option, string, string][] = offered.map(choice => [choice.option, localized(choice.name, text), localized(choice.hint, text)]);
+  const { main, more } = splitSetupOptions(offered);
+  // The service picked is never hidden behind a closed "More options".
+  const pickedInMore = more.some(o => o.option === option);
+  const radio = (choice: (typeof offered)[number]) => <label key={choice.option} className="setup-checkbox"><input type="radio" name="choose-ai" checked={option === choice.option} onChange={() => pick(choice.option)} /><span>{localized(choice.name, text)}<small>{localized(choice.hint, text)}</small></span></label>;
   const ready = !!provider && consent && (!needsModel || !!model) && (option !== 'other' || !!otherUrl.trim());
 
   function consentGiven() {
@@ -189,9 +202,14 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
       : text('Choose the AI you already use. Only this AI is used for the assistant, voice replies and mail. You can change it later in Settings.', '請選擇你已在使用的 AI。AI 助理、語音回覆及電郵都只會使用這一個 AI，之後可在設定中更換。')}</p>
     {current && consentNeeded && <ConsentCard request={consentNeeded} onAgreed={consentGiven} />}
     {current && googleNote && <p className="setup-hint" role="note">{googleNote}</p>}
+    {jarvisAi && <button type="button" className="choose-ai-jarvis" disabled={!!busy} onClick={onChooseJarvisAi}>JARVIS AI</button>}
     <fieldset className="choose-ai-options" disabled={!!busy}>
       <legend>{text('Your AI', '你的 AI')}</legend>
-      {options.map(([id, label, hint]) => <label key={id} className="setup-checkbox"><input type="radio" name="choose-ai" checked={option === id} onChange={() => pick(id)} /><span>{label}<small>{hint}</small></span></label>)}
+      {main.map(radio)}
+      {more.length > 0 && <details className="choose-ai-more" open={moreOpen || pickedInMore} onToggle={e => setMoreOpen(e.currentTarget.open)}>
+        <summary onClick={e => { if (pickedInMore) e.preventDefault(); }}>{text('More options', '更多選項')}</summary>
+        <div className="choose-ai-options">{more.map(radio)}</div>
+      </details>}
     </fieldset>
     {option && <div className="choose-ai-details">
       {named && named.regions.length > 1 && <Select label={text('Account region', '帳戶地區')} showLabel disabled={!!busy} value={service?.id ?? ''} onChange={v => { setRegion(v); setModels(null); setModel(''); }}
@@ -205,8 +223,10 @@ export default function ChooseAi({ onChosen, onBusyChange }: { onChosen?: (ai: C
       {optionalModel && provider && <>
         <button type="button" disabled={!!busy} onClick={() => void loadModels(provider)}>{text('Choose a model', '選擇模型')}</button>
         {models && models.length > 0 && <Select label={text('Model', '模型')} showLabel disabled={!!busy} value={model} onChange={setModel}
-          options={[{ value: '', label: text(`Latest (recommended)${latest ? `: ${latest}` : ''}, updates with JARVIS`, `最新模型（建議）${latest ? `：${latest}` : ''}，隨 JARVIS 更新`) }, ...models.map(m => ({ value: m, label: m }))]} />}
-        {!models?.length && <p className="setup-hint">{text('Uses the latest recommended model unless you choose one.', '未選擇模型時，會使用最新的建議模型。')}</p>}
+          options={[{ value: '', label: lowCost ? text(`Recommended: ${lowCost.label}, low cost`, `建議：${lowCost.label}（低成本）`) : text(`Latest (recommended)${latest ? `: ${latest}` : ''}, updates with JARVIS`, `最新模型（建議）${latest ? `：${latest}` : ''}，隨 JARVIS 更新`) }, ...models.map(m => ({ value: m, label: m }))]} />}
+        {!models?.length && <p className="setup-hint">{lowCost
+          ? text(`Uses ${lowCost.label}, the low-cost model of ${name}, unless you choose one.`, `未選擇模型時，會使用${zhName}的低成本模型 ${lowCost.label}。`)
+          : text('Uses the latest recommended model unless you choose one.', '未選擇模型時，會使用最新的建議模型。')}</p>}
       </>}
       {needsModel && <>
         {option !== 'ollama' && <button type="button" disabled={!!busy || (option === 'other' && !otherUrl.trim())} onClick={() => void loadModels('compatible')}>{text('Load models', '載入模型')}</button>}

@@ -110,7 +110,11 @@ pub(crate) fn bedrock_model_to_save(typed: Option<&str>, language: bedrock::UiLa
 /// onboarding or Settings.
 pub const KEY_SERVICE: &str = "com.jarvis.ai";
 
-pub const NO_AI_CHOSEN: &str = "尚未選擇 AI。請按上方「設定導引」，選擇你使用的 AI（例如 Ollama、OpenAI、Gemini、Claude、Kimi 或 Qwen）。";
+/// A request with no AI chosen, in the interface language. Settings > Your
+/// AI opens from every page; the setup guide button is on Mail only.
+pub(crate) fn no_ai_chosen(language: bedrock::UiLanguage) -> String {
+    language.pick("No AI chosen yet. Choose one in Settings → Your AI.", "尚未選擇 AI。請到「設定 → 你的 AI」選擇。")
+}
 
 /// Credential lookup order: process env first (dev workflow and
 /// `~/Library/Application Support/jarvis/.env`), then the Keychain. An empty
@@ -538,7 +542,7 @@ where
         Some(_) => return Err(language.pick("That model cannot be used for this request. Choose another one.", "這個模型不能用於這個請求，請另選模型。")),
         None => chosen,
     };
-    let Some(entry) = chosen else { return Err(NO_AI_CHOSEN.into()) };
+    let Some(entry) = chosen else { return Err(no_ai_chosen(language)) };
     let foreground = disabled::is_foreground(feature);
     let target = match capability::resolve(key, &entry, configured) {
         capability::Resolved::Ready(target) => target,
@@ -1694,7 +1698,23 @@ mod tests {
         assert!(chosen_entry(&built_in, false, &[]).is_none());
         let (result, sent, _) = run_fake(None, None, &[], cost::Feature::Chat, &SideEffectLedger::new(), vec![]).await;
         assert!(sent.is_empty());
-        assert_eq!(result.unwrap_err(), NO_AI_CHOSEN);
+        assert_eq!(result.unwrap_err(), no_ai_chosen(bedrock::UiLanguage::En));
+    }
+
+    /// With no AI chosen, chat says so in the interface language and points
+    /// at Settings > Your AI, which every page can open. Before, the line
+    /// was Chinese in either language and named a button only Mail has.
+    #[tokio::test]
+    async fn no_ai_chosen_follows_the_interface_language() {
+        assert_eq!(no_ai_chosen(bedrock::UiLanguage::En), "No AI chosen yet. Choose one in Settings → Your AI.");
+        assert_eq!(no_ai_chosen(bedrock::UiLanguage::ZhHk), "尚未選擇 AI。請到「設定 → 你的 AI」選擇。");
+        let mut said = Vec::new();
+        for language in [bedrock::UiLanguage::En, bedrock::UiLanguage::ZhHk] {
+            let none = |_: ProviderChainEntry| async { Ok::<String, String>(String::new()) };
+            said.push(run_chosen(None, None, &[], cost::Feature::Chat, Workload::Volume, &SideEffectLedger::new(), language, &resends_inside, &|_| true, |_, _| {}, none).await.unwrap_err());
+        }
+        assert_eq!(said, [no_ai_chosen(bedrock::UiLanguage::En), no_ai_chosen(bedrock::UiLanguage::ZhHk)]);
+        assert!(said.iter().all(|line| !line.contains("設定導引") && !line.contains("Setup guide")));
     }
 
     /// A chain nobody saved: the first enabled row with credentials, matched
