@@ -195,8 +195,8 @@ tokio::task_local! {
 }
 
 /// Marks `run` as one mail sorting run. Once the server refuses one of its
-/// requests for the account's own state (signed out, no credit, suspended,
-/// paused), no later request of the run is sent: each gets that refusal at
+/// requests for the account's own state (signed out, no credit, an amount
+/// owing, suspended, paused), no later request of the run is sent: each gets that refusal at
 /// once, so a run cannot send a hundred requests to be told the same thing.
 /// It changes nothing for any other AI.
 pub(crate) async fn sort_run<T>(run: impl std::future::Future<Output = T>) -> T {
@@ -210,7 +210,7 @@ fn sort_run_ended() -> Option<String> {
 
 /// Ends the sorting run on a refusal no later request could escape.
 fn note_sort_refusal(refusal: &str) {
-    if matches!(refusal_code(refusal), Some(Code::SignedOut | Code::NotEntitled | Code::CreditUsed | Code::CapReached | Code::Suspended | Code::Paused)) {
+    if matches!(refusal_code(refusal), Some(Code::SignedOut | Code::NotEntitled | Code::CreditUsed | Code::CapReached | Code::Suspended | Code::Paused | Code::SettleBalance | Code::InsufficientCredit)) {
         let _ = SORT_RUN.try_with(|run| {
             if let Ok(mut ended) = run.lock() {
                 ended.get_or_insert_with(|| refusal.to_string());
@@ -249,6 +249,8 @@ pub(crate) fn refusal_code(error: &str) -> Option<Code> {
         "cap_reached" => Code::CapReached,
         "suspended" => Code::Suspended,
         "paused" => Code::Paused,
+        "settle_balance" => Code::SettleBalance,
+        "insufficient_credit" => Code::InsufficientCredit,
         "rate_limited" => Code::RateLimited,
         "bad_request" => Code::BadRequest,
         "not_found" => Code::NotFound,
@@ -268,7 +270,7 @@ pub(crate) fn refusal_code(error: &str) -> Option<Code> {
 
 /// The codes the server refuses a request with (ai-proxy). Any other value
 /// in a reply's `error` is not trusted to be one.
-const SERVER_CODES: [&str; 12] = ["bad_request", "unauthenticated", "not_entitled", "cap_reached", "trial_credit_used", "suspended", "duplicate_request", "rate_limited", "model_unavailable", "upstream_error", "paused", "not_found"];
+const SERVER_CODES: [&str; 14] = ["bad_request", "unauthenticated", "not_entitled", "cap_reached", "trial_credit_used", "suspended", "settle_balance", "insufficient_credit", "duplicate_request", "rate_limited", "model_unavailable", "upstream_error", "paused", "not_found"];
 
 /// The error for a reply that is not a stream: the server's code, or the
 /// status when the reply names none (a gateway's own page). The body is read
@@ -978,6 +980,8 @@ pub(crate) mod tests {
         assert_eq!(code("trial_credit_used"), Code::CreditUsed);
         assert_eq!(code("suspended"), Code::Suspended);
         assert_eq!(code("paused"), Code::Paused);
+        assert_eq!(code("settle_balance"), Code::SettleBalance);
+        assert_eq!(code("insufficient_credit"), Code::InsufficientCredit);
         assert_eq!(code("rate_limited"), Code::RateLimited);
         assert_eq!(code("bad_request"), Code::BadRequest);
         assert_eq!(code("not_found"), Code::NotFound);
@@ -988,9 +992,14 @@ pub(crate) mod tests {
         assert_eq!(code("duplicate_request"), Code::Failed);
         assert_eq!(code("not_offered"), Code::Failed);
         assert_eq!(code("something_new"), Code::Failed);
-        for stops in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::CapReached, Code::Suspended, Code::Paused, Code::Unavailable] {
+        for stops in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::CapReached, Code::Suspended, Code::Paused, Code::SettleBalance, Code::InsufficientCredit, Code::Unavailable] {
             assert!(!stops.transient(), "{stops:?} is not sent again");
         }
+        // Every code the server names is one this build reads.
+        for known in SERVER_CODES {
+            assert!(refusal_code(&refused(known)).is_some(), "{known}");
+        }
+        assert!(SERVER_CODES.contains(&"settle_balance") && SERVER_CODES.contains(&"insufficient_credit"));
         assert_eq!(crate::ai::failure::code_of("Bedrock converse: ThrottlingException"), Code::RateLimited, "other providers' errors are read as before");
         assert_eq!(refusal_code("OpenAI API error 401: {}"), None);
     }
@@ -999,7 +1008,7 @@ pub(crate) mod tests {
     /// the service, and never offers another model by itself.
     #[test]
     fn each_refusal_has_its_sentence_in_both_languages() {
-        for code in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::CapReached, Code::Suspended, Code::Paused, Code::Unavailable] {
+        for code in [Code::SignedOut, Code::NotEntitled, Code::CreditUsed, Code::CapReached, Code::Suspended, Code::Paused, Code::SettleBalance, Code::InsufficientCredit, Code::Unavailable] {
             let en = crate::ai::failure::reason_text(code, NAME, "chat", None, UiLanguage::En);
             let zh = crate::ai::failure::reason_text(code, NAME, "chat", None, UiLanguage::ZhHk);
             assert!(en.contains(NAME) && zh.contains(NAME), "{code:?}");

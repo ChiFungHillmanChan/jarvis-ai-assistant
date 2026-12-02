@@ -3182,7 +3182,7 @@ pub(crate) mod jarvis_wire {
     #[tokio::test]
     async fn each_refusal_code() {
         // In the order the server checks them (infra/README.md).
-        let cases: [(u16, &str, Code, usize); 14] = [
+        let cases: [(u16, &str, Code, usize); 16] = [
             (404, "not_found", Code::NotFound, 1),
             (401, "unauthenticated", Code::SignedOut, 2),
             // The server could not check the token just now: passing
@@ -3191,10 +3191,14 @@ pub(crate) mod jarvis_wire {
             (503, "upstream_error", Code::ServerError, 2),
             (400, "bad_request", Code::BadRequest, 1),
             (403, "suspended", Code::Suspended, 1),
+            // An amount owing after a refund: the next top-up settles it.
+            (402, "settle_balance", Code::SettleBalance, 1),
             (402, "not_entitled", Code::NotEntitled, 1),
             (503, "paused", Code::Paused, 1),
             (402, "trial_credit_used", Code::CreditUsed, 1),
             (402, "cap_reached", Code::CapReached, 1),
+            // Top-up credit there, but not enough free for this request.
+            (402, "insufficient_credit", Code::InsufficientCredit, 1),
             // Waited out twice by this wire; the router adds no resend.
             (429, "rate_limited", Code::RateLimited, 3),
             (409, "duplicate_request", Code::Failed, 1),
@@ -3205,8 +3209,13 @@ pub(crate) mod jarvis_wire {
         ];
         let db = crate::db::test_database();
         for (status, code, expected, requests) in cases {
-            // `cap_reached` alone carries two more fields; nothing is read from them.
-            let reply = |_| if code == "cap_reached" { Reply::json(status, json!({"error": code, "capMicros": 5_000_000, "periodEndsAt": "2026-12-31T16:00:00.000Z"})) } else { refusal(status, code) };
+            // Three refusals carry more fields; nothing is read from them.
+            let reply = |_| match code {
+                "cap_reached" => Reply::json(status, json!({"error": code, "capMicros": 5_000_000, "periodEndsAt": "2026-12-31T16:00:00.000Z"})),
+                "settle_balance" => Reply::json(status, json!({"error": code, "debtMicros": 1_282_051})),
+                "insufficient_credit" => Reply::json(status, json!({"error": code, "balanceMicros": 1_200, "requiredMicros": 98_304})),
+                _ => refusal(status, code),
+            };
             let mut on = on((0..4).map(reply).collect()).await;
             on.router.set_gemini_key("sk-fixture-not-real");
             let (sent, reply) = on.chat(&db).await;
@@ -3242,6 +3251,34 @@ pub(crate) mod jarvis_wire {
         assert_eq!(text("cap_reached", en), "Your JARVIS AI allowance for this period is used up, so JARVIS AI has stopped until the next period starts. Until then, use your own API key: open Settings, Your AI.");
         assert_eq!(text("cap_reached", zh), "你在本期的 JARVIS AI 額度已用完，JARVIS AI 會在下一期開始時恢復服務。在此之前，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。");
         assert!(text("trial_credit_used", en).contains("trial credit is used up"));
+    }
+
+    /// The two refusals top-up credit adds, each with its own sentence in
+    /// both languages. Both send the reader to Settings, Usage, where credit
+    /// is bought; neither names an amount, and `settle_balance` reads the
+    /// same with and without the server's `debtMicros`.
+    #[tokio::test]
+    async fn the_two_top_up_refusals_each_say_their_own_thing() {
+        let text = |code: &str, language| failure::reason_text(failure::code_of(&format!("JARVIS AI refused: {code}")), "JARVIS AI", "chat", None, language);
+        let (en, zh) = (crate::ai::bedrock::UiLanguage::En, crate::ai::bedrock::UiLanguage::ZhHk);
+        assert_eq!(text("settle_balance", en), "This account has an amount owing for credit that was already used when a payment was refunded, so JARVIS AI has stopped. Your next top-up pays it off first, and JARVIS AI works again once it is cleared: open Settings, Usage.");
+        assert_eq!(text("settle_balance", zh), "這個帳戶有欠款：退款時已使用的額度未能從餘額扣回，JARVIS AI 已停止服務。下一次增值會先償還欠款，還清後即可繼續使用 JARVIS AI：請開啟「設定」的「用量」。");
+        assert_eq!(text("insufficient_credit", en), "Your JARVIS AI credit left is not enough for this request. Top up to keep going: open Settings, Usage. If other requests are still running, try again once they finish.");
+        assert_eq!(text("insufficient_credit", zh), "你的 JARVIS AI 額度餘額不足以支付這個請求。如要繼續使用，請增值：請開啟「設定」的「用量」。如有其他請求仍在進行，可待其完成後再試。");
+        for code in ["settle_balance", "insufficient_credit"] {
+            assert!(!text(code, en).contains('$') && !text(code, zh).contains('$'), "{code} names no amount");
+            assert!(!text(code, zh).chars().any(|c| "嘅咗唔冇啲喺嚟".contains(c)), "{code} is written Chinese");
+            assert!(!failure::code_of(&format!("JARVIS AI refused: {code}")).transient(), "{code} is not sent again");
+        }
+        // The card carries the same sentence whether or not the amount came.
+        let db = crate::db::test_database();
+        for body in [json!({"error": "settle_balance", "debtMicros": 1_282_051}), json!({"error": "settle_balance"})] {
+            let on = on(vec![Reply::json(402, body)]).await;
+            let (sent, reply) = on.chat(&db).await;
+            let card = card(reply);
+            assert_eq!((sent, card["code"].clone(), card["message"].clone()), (1, json!("settle_balance"), json!(text("settle_balance", en))));
+            assert!(!card.to_string().contains("1282051") && !card.to_string().contains("debtMicros"), "nothing of the body reaches the card: {card}");
+        }
     }
 
     /// The server changes model without notice (it falls back when its
@@ -3503,6 +3540,17 @@ pub(crate) mod jarvis_wire {
         let (first, second) = jarvis_proxy::sort_run(async { (sort(&on.router, &db).await, sort(&on.router, &db).await) }).await;
         assert!(first.is_err() && second.is_ok(), "{first:?} {second:?}");
         assert_eq!(on.server.seen().len(), 2);
+        drop(on);
+
+        // An amount owing, and top-up credit too low for a request: the
+        // account's own state too, so each ends the run on its first refusal.
+        for (code, expected) in [("settle_balance", Code::SettleBalance), ("insufficient_credit", Code::InsufficientCredit)] {
+            let on = self::on((0..4).map(|_| refusal(402, code)).collect()).await;
+            let (first, second, third) = jarvis_proxy::sort_run(async { (sort(&on.router, &db).await, sort(&on.router, &db).await, sort(&on.router, &db).await) }).await;
+            let sentence = failure::reason_text(expected, "JARVIS AI", "mail_sort", None, crate::ai::bedrock::UiLanguage::En);
+            assert_eq!((first, second, third), (Err(sentence.clone()), Err(sentence.clone()), Err(sentence)), "{code}");
+            assert_eq!(on.server.seen().len(), 1, "{code}: the run sent one request");
+        }
     }
 
     /// JARVIS AI is among the rows the error card can offer only as the

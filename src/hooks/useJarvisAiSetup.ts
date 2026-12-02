@@ -113,7 +113,8 @@ function refusedLine(code: FailureCode | null, text: Text): string {
   switch (code) {
     case 'signed_out':
       return text('Please sign in to your JARVIS account again.', '請重新登入 JARVIS 帳戶。');
-    case 'not_entitled': case 'credit_used': case 'cap_reached':
+    // An amount owing, or too little left for the request, reads the same here: this screen has no Settings to top up in.
+    case 'not_entitled': case 'credit_used': case 'cap_reached': case 'settle_balance': case 'insufficient_credit':
       return text('JARVIS AI cannot be used with this account right now. You can use your own API key below.', '這個帳戶目前未能使用 JARVIS AI。你可在下方使用自己的 API 密鑰。');
     case 'suspended':
       return text('This account cannot use JARVIS AI. You can use your own API key below.', '這個帳戶不能使用 JARVIS AI。你可在下方使用自己的 API 密鑰。');

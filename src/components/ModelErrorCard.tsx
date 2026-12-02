@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useUiLocale } from '../i18n';
-import { offeredModels, offersPlainResend, pickAction, pickerText, serviceSaid, type Alternative, type Failure, type Pick } from '../lib/ai-error';
+import { offeredModels, offersPlainResend, offersTopUp, pickAction, pickerText, serviceSaid, topUpLabel, type Alternative, type Failure, type Pick } from '../lib/ai-error';
+import { useSettingsDialog } from '../settings/SettingsContext';
 
 /**
  * A request that did not get an answer (P06): the model, why, and the
@@ -10,10 +11,12 @@ import { offeredModels, offersPlainResend, pickAction, pickerText, serviceSaid, 
  * the saved choice as it is. The replacement for a disabled model is saved
  * first, as the disabled-model notice does. After an action ran (a calendar
  * event, a draft) no model is offered, because the request is never sent
- * again.
+ * again. A JARVIS AI refusal that credit resolves also offers "Top up",
+ * which opens Settings, Usage; no payment starts from the card.
  */
 export default function ModelErrorCard({ failure, onRetry, onPlainResend }: { failure: Failure; onRetry: (pick: Pick | null) => Promise<void> | void; onPlainResend?: () => Promise<void> | void }) {
   const { text } = useUiLocale();
+  const { openSettings } = useSettingsDialog();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const offered = offeredModels(failure);
@@ -45,6 +48,7 @@ export default function ModelErrorCard({ failure, onRetry, onPlainResend }: { fa
     <p><strong>{failure.model.label}</strong></p>
     <p>{failure.message}</p>
     {failure.provider_reason && <p><small>{serviceSaid(failure.provider_reason, text)}</small></p>}
+    {offersTopUp(failure) && <div className="tool-approval-actions"><button type="button" className="update-toast-action" onClick={() => openSettings('usage')}>{topUpLabel(text)}</button></div>}
     {onPlainResend && offersPlainResend(failure) && <div className="tool-approval-actions"><button type="button" className="update-toast-action" disabled={busy} onClick={() => void plain()}>{text('Send again without Think harder', '不使用深入思考再次傳送')}</button></div>}
     {failure.actions_ran > 0
       ? <p>{text('Actions already carried out are kept. JARVIS does not send this request again, so nothing is done twice. Check the result before asking again.', '已完成的操作會保留。為免重複執行，JARVIS 不會再次傳送這個請求。請先檢查結果，再重新提出要求。')}</p>

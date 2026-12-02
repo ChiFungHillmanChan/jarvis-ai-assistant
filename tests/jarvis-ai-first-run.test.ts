@@ -67,6 +67,8 @@ const SENTENCES = {
   credit_used: ['Your JARVIS AI trial credit is used up, so JARVIS AI has stopped. To keep going, use your own API key: open Settings, Your AI.', '你的 JARVIS AI 試用額度已用完，JARVIS AI 已停止服務。如要繼續使用，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。'],
   cap_reached: ['Your JARVIS AI allowance for this period is used up, so JARVIS AI has stopped until the next period starts. Until then, use your own API key: open Settings, Your AI.', '你在本期的 JARVIS AI 額度已用完，JARVIS AI 會在下一期開始時恢復服務。在此之前，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。'],
   suspended: ['JARVIS AI is suspended on this account. You can use your own API key instead: open Settings, Your AI.', '這個帳戶的 JARVIS AI 已被暫停。你可改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。'],
+  settle_balance: ['This account has an amount owing for credit that was already used when a payment was refunded, so JARVIS AI has stopped. Your next top-up pays it off first, and JARVIS AI works again once it is cleared: open Settings, Usage.', '這個帳戶有欠款：退款時已使用的額度未能從餘額扣回，JARVIS AI 已停止服務。下一次增值會先償還欠款，還清後即可繼續使用 JARVIS AI：請開啟「設定」的「用量」。'],
+  insufficient_credit: ['Your JARVIS AI credit left is not enough for this request. Top up to keep going: open Settings, Usage. If other requests are still running, try again once they finish.', '你的 JARVIS AI 額度餘額不足以支付這個請求。如要繼續使用，請增值：請開啟「設定」的「用量」。如有其他請求仍在進行，可待其完成後再試。'],
   paused: ['JARVIS AI is paused for now. Try again later, or use your own API key: open Settings, Your AI.', 'JARVIS AI 目前暫停服務。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。'],
   unavailable: ['JARVIS AI is not available just now. The problem is on our side, not with your account. Try again later, or use your own API key: open Settings, Your AI.', 'JARVIS AI 目前未能提供服務。問題出於我們的系統，與你的帳戶無關。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。'],
   // Not the service's own refusals: the sentences every provider shares, which offer "another model".
@@ -430,6 +432,8 @@ test('every refusal has its line in both languages, and none sends a first-run u
   const lines: Record<Refusal, readonly string[]> = {
     signed_out: ['Please sign in to your JARVIS account again.', '請重新登入 JARVIS 帳戶。'],
     not_entitled: account, credit_used: account, cap_reached: account,
+    // An amount owing, or top-up credit too low: this screen has no Settings to top up in, so the same line.
+    settle_balance: account, insufficient_credit: account,
     suspended: ['This account cannot use JARVIS AI. You can use your own API key below.', '這個帳戶不能使用 JARVIS AI。你可在下方使用自己的 API 密鑰。'],
     paused: service, unavailable: service,
     rate_limited: other, unreachable: network,
@@ -555,7 +559,7 @@ test('the option promises no credit and names no amount, price, model or region'
   assert.ok(option.includes("<p id=\"choose-ai-jarvis-about\">{jarvis.signedIn\n        ? text('No API key needed. JARVIS tests that your account can use it.', '無須 API 密鑰。JARVIS 會測試你的帳戶能否使用。')\n        : text('No API key needed. Sign in with a JARVIS account, and JARVIS tests that the account can use it.', '無須 API 密鑰。以 JARVIS 帳戶登入後，JARVIS 會測試該帳戶能否使用。')}</p>"));
   const quick = source('../src/pages/QuickSetup.tsx');
   // The hook names the server's refusal codes; what it says of them is checked line by line above.
-  const hook = source('../src/hooks/useJarvisAiSetup.ts').replaceAll("'credit_used'", '');
+  const hook = source('../src/hooks/useJarvisAiSetup.ts').replaceAll("'credit_used'", '').replaceAll("'insufficient_credit'", '');
   for (const said of [option, quick, hook]) {
     assert.doesNotMatch(said, /US\$|HK\$|\bfree\b|免費|trial|試用|credit|額度|creditLine|Bedrock|Qwen|DeepSeek|Nova|Tokyo|東京/i);
     assert.doesNotMatch(said, /[嘅咗唔冇啲喺嚟]/);

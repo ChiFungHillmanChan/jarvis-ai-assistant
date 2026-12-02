@@ -22,10 +22,10 @@ export interface AiTarget { pick: Pick; provider: string; model: string | null; 
 export interface Alternative { pick: Pick; label: string; saves_at: number | null }
 /**
  * google_content: the request needed Gmail or Calendar content, which is not sent to this service (P06, Google Limited Use).
- * signed_out, not_entitled, credit_used, cap_reached, suspended, paused, unavailable, too_long: JARVIS AI's own refusals (ai/jarvis_proxy.rs).
+ * signed_out, not_entitled, credit_used, cap_reached, suspended, paused, settle_balance, insufficient_credit, unavailable, too_long: JARVIS AI's own refusals (ai/jarvis_proxy.rs).
  */
 export type FailureCode = 'no_key' | 'bad_key' | 'rate_limited' | 'bad_request' | 'not_found' | 'unreachable' | 'empty_reply' | 'server_error' | 'failed' | 'disabled' | 'unsupported' | 'no_model' | 'google_content'
-  | 'signed_out' | 'not_entitled' | 'credit_used' | 'cap_reached' | 'suspended' | 'paused' | 'unavailable' | 'too_long';
+  | 'signed_out' | 'not_entitled' | 'credit_used' | 'cap_reached' | 'suspended' | 'paused' | 'settle_balance' | 'insufficient_credit' | 'unavailable' | 'too_long';
 /** provider_reason: the provider's own words for a refused request (ai/failure.rs), shown as they are. */
 export interface Failure { feature: string; model: AiTarget; code: FailureCode; capability: string | null; message: string; provider_reason?: string | null; alternatives: Alternative[]; actions_ran: number }
 export type DataTerms = 'needs_billing_confirmation' | 'unknown';
@@ -102,6 +102,22 @@ export function pickerText(failure: Failure, text: (en: string, zh: string) => s
  */
 export function offersPlainResend(failure: Failure): boolean {
   return failure.feature === 'premium' && failure.actions_ran === 0;
+}
+
+/** JARVIS AI's refusals that buying credit resolves: nothing to spend, the allowance or top-up credit too low, or an amount owing. */
+const TOP_UP_RESOLVES: FailureCode[] = ['not_entitled', 'credit_used', 'cap_reached', 'insufficient_credit', 'settle_balance'];
+
+/**
+ * Whether the card offers "Top up" (Settings, Usage, where credit is
+ * bought): a JARVIS AI refusal that credit resolves. Also after an action
+ * ran: the request is not sent again, but the account still needs credit.
+ */
+export function offersTopUp(failure: Failure): boolean {
+  return failure.model.pick.provider_type === 'jarvis_ai' && TOP_UP_RESOLVES.includes(failure.code);
+}
+
+export function topUpLabel(text: (en: string, zh: string) => string): string {
+  return text('Top up', '增值');
 }
 
 /** A consent as Settings lists it (ai::consent::Given). */
