@@ -248,3 +248,36 @@ test('GET /me reports an automatic trial like any other grant', async () => {
     usedMicros: 250_000, includedMicros: 1_000_000, capMicros: 1_000_000, hardStop: true, paused: false, accessRequestedAt: null,
   });
 });
+
+test('a trial that is both used up and expired answers not_entitled, the same as any expired trial', () => {
+  const trial = autoTrialGrant('u1', DEFAULT_CONFIG, now);
+  const lastMoment = new Date(Date.parse(trial.validUntil) - 1);
+  const expired = new Date(Date.parse(trial.validUntil));
+  // Used up while still valid: the trial code.
+  assert.equal(denial(resolvePlan(undefined, [trial], DEFAULT_CONFIG, lastMoment), 1_000_000, false), 'trial_credit_used');
+  // From the expiry instant on, usage no longer matters: under, at and far over the cap all answer the same.
+  for (const used of [0, 999_999, 1_000_000, 5_000_000]) {
+    const plan = resolvePlan(undefined, [trial], DEFAULT_CONFIG, expired);
+    assert.equal(denial(plan, used, false), 'not_entitled', String(used));
+    assert.deepEqual(jarvisAiStatus(plan, used, false, undefined), { entitled: false, source: null, state: 'none', periodKey: null, periodEndsAt: null, usedMicros: 0, includedMicros: 0, capMicros: 0, hardStop: true, paused: false, accessRequestedAt: null });
+  }
+  // A revoked trial is the same, used up or not.
+  const revoked = { ...trial, revokedAt: now.toISOString() };
+  for (const used of [0, 1_000_000]) assert.equal(denial(resolvePlan(undefined, [revoked], DEFAULT_CONFIG, lastMoment), used, false), 'not_entitled');
+});
+
+test('the whole-life counter belongs to the grant id: a grant re-created under the same id keeps its usage', () => {
+  const first = autoTrialGrant('u1', DEFAULT_CONFIG, now);
+  // The same id written again later, as if the row had been removed by hand and re-created with new dates.
+  const again = autoTrialGrant('u1', DEFAULT_CONFIG, new Date(now.getTime() + 10 * day));
+  const at = new Date(now.getTime() + 11 * day);
+  const [before, after] = [resolvePlan(undefined, [first], DEFAULT_CONFIG, at), resolvePlan(undefined, [again], DEFAULT_CONFIG, at)];
+  assert.equal(after.periodKey, before.periodKey);
+  assert.equal(after.periodKey, 'gauto-trial');
+  // The usage is stored under that key, not on the grant row, so what was used before still counts.
+  assert.equal(denial(after, 1_000_000, false), 'trial_credit_used');
+  // Nothing about the row other than its id feeds the key.
+  for (const over of [{ createdAt: '2027-01-01T00:00:00.000Z' }, { creditMicros: 9_000_000 }, { createdBy: 'founder-cli' }, { validUntil: '2027-06-01T00:00:00.000Z' }]) {
+    assert.equal(resolvePlan(undefined, [{ ...first, ...over }], DEFAULT_CONFIG, at).periodKey, 'gauto-trial', JSON.stringify(over));
+  }
+});

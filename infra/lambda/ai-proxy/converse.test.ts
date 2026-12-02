@@ -600,3 +600,25 @@ test('a bad request never creates a trial', async () => {
   assert.equal(out.status, 400);
   assert.deepEqual([calls.trialReads, calls.trials.length], [0, 0]);
 });
+
+test('a used-up trial stays used up when its row is re-created under the same id, and a second write of that id is refused', async () => {
+  // The period counter lives under the grant id, so a fresh row with new dates still meets the old usage.
+  const recreated = { ...TRIAL, validFrom: '2026-11-14T00:00:00.000Z', validUntil: '2026-12-14T00:00:00.000Z', createdAt: '2026-11-14T00:00:00.000Z' };
+  const asked: string[] = [];
+  const { deps, calls } = fakeDeps({ loadUser: async () => ({ meta: undefined, grants: [recreated] }), periodUsed: async (_u: string, key: string) => { asked.push(key); return 1_000_000; } });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [402, { error: 'trial_credit_used' }]);
+  assert.deepEqual(asked, ['gauto-trial']);
+  assert.deepEqual([calls.trials.length, calls.opened.length], [0, 0]);
+});
+
+test('a trial that is used up and expired answers not_entitled without reading usage or writing a trial', async () => {
+  const expired = { ...TRIAL, validUntil: '2026-11-15T04:00:00.000Z' };
+  let usageReads = 0;
+  const { deps, calls } = fakeDeps({ loadUser: async () => ({ meta: undefined, grants: [expired] }), periodUsed: async () => { usageReads++; return 5_000_000; } });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled' }]);
+  assert.deepEqual([usageReads, calls.trialReads, calls.trials.length, calls.opened.length], [0, 0, 0, 0]);
+});

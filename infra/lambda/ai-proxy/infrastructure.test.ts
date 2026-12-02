@@ -107,6 +107,8 @@ test('the AI tables are on-demand, KMS-encrypted and keyed as the spec says', ()
   }
   const usage = table('usage');
   assert.deepEqual(usage.TimeToLiveSpecification, { AttributeName: 'expiresAt', Enabled: true });
+  // A trial's whole-life counter (period) and the once-only trial row (grants) must never expire on their own.
+  for (const name of ['period', 'grants', 'config']) assert.equal(table(name).TimeToLiveSpecification, undefined, `${name} has no TTL`);
   assert.equal(usage.GlobalSecondaryIndexes.length, 1);
   const gsi = usage.GlobalSecondaryIndexes[0];
   assert.equal(gsi.IndexName, 'periodKey-index');

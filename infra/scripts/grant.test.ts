@@ -198,3 +198,21 @@ test('a usage error prints the usage and touches nothing', async () => {
   assert.ok(text().includes('Usage'));
   assert.equal(calls.users.length + calls.query.length + writes(calls), 0);
 });
+
+test('create can never overwrite an existing grant, and revoke keeps the row, so an id is never reused', async () => {
+  // Every create is a put that succeeds only when no row has that id.
+  const { io, calls } = fake();
+  await run(args(`create ${EMAIL} --type trial --usd 1 --days 30`), io);
+  assert.equal(calls.put[0].ConditionExpression, 'attribute_not_exists(userId)');
+  // Ids differ by creation second and by the random suffix, and never collide with the server's fixed id.
+  const a = grantItem(SUB, { type: 'trial', creditMicros: 1, days: 1 }, NOW, 'ab12').grantId;
+  assert.notEqual(a, grantItem(SUB, { type: 'trial', creditMicros: 1, days: 1 }, NOW, 'cd34').grantId);
+  assert.notEqual(a, grantItem(SUB, { type: 'trial', creditMicros: 1, days: 1 }, new Date(NOW.getTime() + 1000), 'ab12').grantId);
+  assert.equal(args(`create ${EMAIL} --type trial --usd 1 --days 30 --grant-id auto-trial`).error, 'Unknown option --grant-id');
+  // Revoke is an update of the existing row: no delete, no put.
+  const row = { userId: SUB, grantId: 'g1', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-12-01T00:00:00.000Z', validUntil: '2026-12-31T00:00:00.000Z', createdAt: '2026-12-01T00:00:00.000Z' };
+  const r = fake({ rows: [row] });
+  await run(args(`revoke ${EMAIL} g1`), r.io);
+  assert.deepEqual([r.calls.update.length, r.calls.put.length], [1, 0]);
+  assert.deepEqual(Object.keys(r.io).sort(), ['confirm', 'get', 'id', 'now', 'print', 'put', 'query', 'update', 'users']);
+});
