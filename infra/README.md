@@ -8,9 +8,8 @@ Cloud control plane for JARVIS. Deploys to account `759626151650` in `ap-southea
 - `Jarvis-<env>-Data` -- S3 sync bucket + DynamoDB user meta + plugin registry
 - `Jarvis-<env>-Observability` -- CloudWatch dashboard + budget alarms + SNS
 - `Jarvis-<env>-Payment` -- control-plane HTTP API: Stripe webhook, JWT-authorised `/checkout`, `/portal` and `/me`
-- `Jarvis-<env>-Registry` -- signed model registry: private S3 bucket, GitHub OIDC publisher role, public `GET /v1/registry` on the Payment stack's HTTP API
-
-Only Auth, Data and Payment are deployed in sandbox; Observability and Audit are not.
+- `Jarvis-<env>-Registry` -- signed model registry: private S3 bucket, GitHub OIDC publisher role, public `GET /v1/registry` on the Payment stack's HTTP API (dev and prod only)
+- `Jarvis-<env>-AiProxy` -- JARVIS AI: streaming Lambda Function URL (`POST /v1/converse`) that relays to Bedrock, with the limits table, alarms, the Bedrock budget and its kill switch (sandbox only)
 
 `<env>` is one of `sandbox` / `dev` / `prod`.
 
@@ -176,6 +175,149 @@ Checkout、Webhook、Portal 及 `/me` Lambda 均為 `Active`／`Successful`，�
 
 Stripe 投遞紀錄補充：並行通知曾收到 HTTP 409 `billing_busy`；`invoice.paid` 及後續訂閱更新為 HTTP 200。手動重送同一 `checkout.session.completed` 及 `customer.subscription.created` 事件均回傳 HTTP 200。唯讀核對仍只有一筆測試訂閱，期末取消設定不變。歷史錯誤比例包含這些重試，不應把 Lambda Errors=0 說成所有通知首次都成功。正式 DMG、live 付款及其他異常流程仍需驗收。
 
+## JARVIS AI 用戶端合約（`POST /v1/converse` 及 `GET /me` 的 `jarvisAi`）
+
+本節是桌面程式所依據的合約，內容與 `lambda/ai-proxy/` 及 `lambda/me/` 的程式碼一致。金額一律是整數微美元（micros，1,000,000 = US$1），而且是**已收費金額**（AWS 成本 × 2），不是成本。
+
+### 與 `origin/feat/jarvis-ai-credits`（PR #24）相比，合約有以下改變
+
+事件名稱、欄位名稱、錯誤代碼及 HTTP 狀態碼全部沒有改變。改變的只有：
+
+1. **工具上限**：`tools.tools` 由最多 16 個改為最多 40 個。
+2. **自動試用**：已登入而從未有任何授權的用戶，第一次呼叫 `POST /v1/converse` 或 `GET /me` 時，伺服器會自動建立一筆試用授權（預設 US$1 已收費用量、30 日）。以往這類用戶會得到 402 `not_entitled`，以及 `jarvisAi.entitled: false`。
+3. **試用授權的計算期**：試用授權（`state: "grant_trial"`）的用量按整筆授權的有效期計算，不再按香港曆月計算。所以 `jarvisAi.periodKey` 及 `done.period.key` 的值是 `g<grantId>`（自動試用是 `gauto-trial`），不再是 `mYYYY-MM`；`jarvisAi.periodEndsAt` 是試用到期時間，不再是月底。請把 period key 當作不透明字串。`complimentary` 授權仍按月計算。
+4. **試用額度用完時的代碼**：試用授權用完時回應 402 `{"error":"trial_credit_used"}`（沒有其他欄位）。以往是 402 `cap_reached`（附 `capMicros`、`periodEndsAt`）。`complimentary` 授權用完時仍是 `cap_reached`。
+5. **收費倍數**：`billedMicros` 由成本 × 1.5 改為成本 × 2。欄位不變，只是數值較大。
+
+### 網址及驗證
+
+- AI 代理：`POST <AiProxyUrl>v1/converse`。`AiProxyUrl` 是 `Jarvis-<env>-AiProxy` stack 的輸出（Lambda Function URL，以 `/` 結尾，形如 `https://<id>.lambda-url.ap-southeast-1.on.aws/`）。現時只有 sandbox 有這個 stack。路徑必須是 `/v1/converse`、方法必須是 `POST`，否則回應 404 `{"error":"not_found"}`。
+- 狀態：`GET <ApiBaseUrl>/me`。`ApiBaseUrl` 是 `Jarvis-<env>-Payment` stack 的輸出。
+- 兩者都要 `Authorization: Bearer <Cognito access token>`。必須是該環境 user pool 的 app client 發出的 **access token**（不是 ID token）。
+- 可選標頭 `x-jarvis-app-version`：只接受 `1.2.3` 或 `1.2.3-beta.1` 這類版本字串，其他內容會被忽略。
+
+### 請求內容
+
+JSON 物件，整個請求內容最多 524,288 位元組（UTF-8）。
+
+| 欄位 | 必填 | 規則 |
+| --- | --- | --- |
+| `workload` | 是 | `"chat"`、`"mail_analysis"`、`"mail_sort"` 或 `"voice"` |
+| `requestId` | 是 | UUID 字串。同一用戶 24 小時內重用同一個 id 會得到 409；每次嘗試（包括重試）都要用新的 id |
+| `messages` | 是 | 1 至 200 則。每則是 `{"role": "user" 或 "assistant", "content": [區塊, ...]}`，`content` 不可為空 |
+| `system` | 否 | 字串。不需要時**省略**這個欄位；`null` 會被拒絕 |
+| `tools` | 否 | 只限 `chat` 及 `voice`。`{"tools": [{"toolSpec": {...}}, ...]}`，1 至 40 個，每個項目只可有 `toolSpec` 一個鍵。整個物件會原樣作為 Bedrock Converse 的 `toolConfig`。不需要時**省略**；`null` 會被拒絕 |
+| `maxTokens` | 否 | 正整數。預設 2048，上限 8192（超過時以 8192 計）；無效的值當作預設 |
+
+`content` 的每個區塊只可有一個鍵，而且必須是下列其中之一（格式與 Bedrock Converse 相同）：
+
+- `{"text": "..."}`
+- `{"toolUse": {"toolUseId": "...", "name": "...", "input": {...}}}`
+- `{"toolResult": {"toolUseId": "...", "content": [...]}}`：`content` 不可為空，每個項目只可是 `{"text": "字串"}` 或 `{"json": {物件}}`
+
+`messages` 內有 `toolUse` 或 `toolResult` 區塊時，同一個請求必須帶 `tools`。圖片、文件及其他區塊類型一律拒絕。
+
+### 成功的回應：SSE 事件
+
+HTTP 200，`content-type: text/event-stream`。每個事件是一行 `data: <JSON>`，後接一個空行；沒有 `event:` 或 `id:` 行。
+
+| `type` | 欄位 | 說明 |
+| --- | --- | --- |
+| `delta` | `text` | 一段回覆文字 |
+| `tool_use` | `toolUseId`、`name`、`input` | 一次完整的工具呼叫，在該工具區塊結束時送出。`input` 是已解析的 JSON（沒有參數時是 `{}`）。用戶端執行工具前必須自行檢查 `input` |
+| `done` | `stopReason`、`modelId`、`inputTokens`、`outputTokens`、`billedMicros`、`period: {key, usedMicros, capMicros}` | 正常結束，是最後一個事件。`stopReason` 來自 Bedrock（例如 `end_turn`、`tool_use`、`max_tokens`）。`billedMicros` 是這次請求的收費；`period.usedMicros` 是計入這次請求後的累計用量 |
+| `error` | `code` | 串流開始後失敗，是最後一個事件，取代 `done`。`code` 只會是 `upstream_error`。已產生的輸出仍會收費 |
+
+串流以 `done` 或 `error` 其中一個結束。連線中斷時兩者都收不到，用戶端應當作失敗處理。模型的推理內容不會送出。備用模型（DeepSeek）連同工具使用時，所有事件會在回覆完成後一次過送出。
+
+### 拒絕的回應
+
+串流開始前被拒絕時，回應是 `content-type: application/json` 的 `{"error": "<代碼>"}`。只有 `cap_reached` 另有 `capMicros` 及 `periodEndsAt` 兩個欄位。檢查次序由上至下：
+
+| HTTP | `error` | 何時出現 |
+| --- | --- | --- |
+| 404 | `not_found` | 路徑不是 `/v1/converse` 或方法不是 `POST` |
+| 401 | `unauthenticated` | 沒有 token、token 無效或過期、不是 access token、不是這個 app client |
+| 503 | `upstream_error` | 暫時取不到 Cognito 的簽署金鑰。可以重試，不應因此登出用戶 |
+| 400 | `bad_request` | 請求內容不符合上文的規則 |
+| 403 | `suspended` | 帳戶的 AI 使用權被停用 |
+| 402 | `not_entitled` | 沒有有效授權：試用已過期或被撤銷、自動試用已關閉，或新用戶在全域暫停期間到來 |
+| 503 | `paused` | 全域暫停（包括設定列無效） |
+| 402 | `trial_credit_used` | 試用授權的額度已用完 |
+| 402 | `cap_reached` | `complimentary` 授權（或日後的訂閱）在本期的用量已達上限。附 `capMicros`、`periodEndsAt` |
+| 503 | `paused` | 所有用戶合計已達全域每日上限（香港時間每日重設），或無法讀取該合計 |
+| 429 | `rate_limited` | 超過每分鐘上限、同時進行中的請求已有 8 個，或 Bedrock 節流 |
+| 409 | `duplicate_request` | `requestId` 在 24 小時內用過 |
+| 502 | `model_unavailable` | 主模型及備用模型都無法使用（包括預算 kill switch 已啟動） |
+| 502 | `upstream_error` | 串流開始前的其他失敗。極少數情況下是 500 |
+
+Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429，內容不是上述格式。
+
+### 限制
+
+| 項目 | 數值 |
+| --- | --- |
+| 請求內容 | 524,288 位元組 |
+| 訊息 | 200 則 |
+| 工具 | 40 個（只限 `chat`、`voice`） |
+| `maxTokens` | 預設 2048，上限 8192 |
+| 每名用戶每分鐘 | `chat` 30、`voice` 30、`mail_analysis` 30、`mail_sort` 150（各自計算） |
+| 每名用戶同時進行 | 8 個請求 |
+| 單次請求時限 | 300 秒（Lambda timeout） |
+| 全域每日上限 | 已收費 US$10（`globalDailyCapMicros`，可在設定列更改） |
+| Bedrock 月度預算 | US$100；實際花費達 150% 時 kill switch 自動啟動 |
+
+### `GET /me` 的 `jarvisAi`
+
+`GET /me` 的回應在原有欄位之外有 `jarvisAi`。AI 資料讀取失敗時它是 `null`（其餘欄位照常），否則是：
+
+| 欄位 | 類型 | 說明 |
+| --- | --- | --- |
+| `entitled` | boolean | 現時是否有使用權 |
+| `source` | `"grant"`、`"subscription"` 或 `null` | 使用權的來源。訂閱來源現時關閉 |
+| `state` | 字串 | `"grant_trial"`（試用授權，包括自動試用）、`"complimentary"`（按月的贈送授權）、`"suspended"`、`"none"`；訂閱開啟後另有 `"trial"`、`"pro"` |
+| `periodKey` | 字串或 `null` | 計算期的識別碼，不透明。沒有使用權時是 `null` |
+| `periodEndsAt` | ISO 時間或 `null` | 試用授權：試用到期時間。按月授權：本月結束時間（香港時間） |
+| `usedMicros` | 整數 | 本期已收費用量；沒有使用權時是 0 |
+| `includedMicros` | 整數 | 本期額度 |
+| `capMicros` | 整數 | 本期上限。`usedMicros >= capMicros` 時請求會被拒絕 |
+| `hardStop` | boolean | 現時一律是 `true`：到達上限即停止 |
+| `paused` | boolean | 設定列的全域暫停。不反映全域每日上限 |
+| `accessRequestedAt` | ISO 時間或 `null` | 用戶上次以 `POST /me/ai-access-request` 申請使用權的時間 |
+
+自動試用的例子（剛建立）：
+
+```json
+{
+  "entitled": true, "source": "grant", "state": "grant_trial",
+  "periodKey": "gauto-trial", "periodEndsAt": "2027-01-01T09:30:00.000Z",
+  "usedMicros": 0, "includedMicros": 1000000, "capMicros": 1000000,
+  "hardStop": true, "paused": false, "accessRequestedAt": null
+}
+```
+
+試用用完後，`/me` 仍顯示 `entitled: true`、`state: "grant_trial"`，而 `usedMicros >= capMicros`；請求會得到 402 `trial_credit_used`。試用過期或被撤銷後，`/me` 顯示 `entitled: false`、`state: "none"`，請求會得到 402 `not_entitled`；用戶不會再獲得第二次試用。
+
+### 自動試用的規則（伺服器端）
+
+- 條件：已登入、從未有任何授權（已撤銷及已過期的也算有）、沒有被停用、沒有全域暫停，而且自動試用沒有關閉。
+- 授權列的 `grantId` 固定是 `auto-trial`，以「列不存在才寫入」的條件寫入，所以每名用戶一生只會成功一次；同時到達的請求只會建立一筆。列內記有 `createdBy: "auto-trial"`。
+- 額度及有效期在設定列（見下文「JARVIS AI 營運」）的 `autoTrialCreditMicros`（預設 1000000）及 `autoTrialDays`（預設 30，最多 366）。`autoTrialCreditMicros` 設為 0 即關閉自動試用。設定列沒有這兩個欄位時使用預設值。
+- `/me` 的自動試用只在有 AI 代理的環境（現時只有 sandbox）開啟。
+- 任何能登入的人都會得到試用：user pool 開放自行註冊，伺服器沒有測試者名單。全域每日上限及月度預算是總額的限制。
+
+### 創辦人授權指令
+
+```bash
+cd infra && (cd lambda/me && npm ci)     # 指令從這裡載入 AWS SDK
+node scripts/grant.ts list   <電郵或用戶 id>
+node scripts/grant.ts create <電郵或用戶 id> --type trial|complimentary_pro --usd <已收費美元> --days <日數>
+node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
+# 選項：--env sandbox|dev|prod（預設 sandbox）、--profile <aws profile>（預設 jarvis-deploy）
+```
+
+指令先在該環境的 user pool 找出用戶，顯示將要寫入的內容，輸入 `yes` 後才寫入。`--usd` 是已收費金額（大於 0、最多 100）；`--days` 是 1 至 366。`trial` 是整個有效期內的一筆額度；`complimentary_pro` 是每個香港曆月的額度。用戶同時有多於一筆有效授權時，以最新建立的一筆為準。撤銷只標記 `revokedAt`，不會刪除該列。
+
 ## JARVIS AI 營運（kill switch、全域暫停、安全服務）
 
 以下指令一律加 `--profile jarvis-deploy`，region 為 `ap-southeast-1`（Bedrock 與 Budgets 以外的資源都在這裡）。`<env>` 為 `sandbox` / `dev` / `prod`。
@@ -198,7 +340,7 @@ aws budgets execute-budget-action --profile jarvis-deploy \
 
 若本月花費仍高於 150%，reset 後 action 可能立即再次觸發；先處理花費來源，或接受它再次封鎖。不要為了繞過它而移除 policy 或預算。
 
-**為所有人暫停 AI，或調整全域每日上限。** 兩者都在 DynamoDB 表 `jarvis-<env>-ai-config`，鍵為 `{"config": "current"}` 的那一列，設定以 JSON 字串存放在 `body` 欄位內：`globalPause`（`true` 即暫停，請求回 503 `paused`）及 `globalDailyCapMicros`（當日香港時間所有用戶合計的 billed 微美元上限，整數；shipped default 為 10000000，即 US$10）。proxy 最多快取 30 秒，`/me` 每次重讀，毋須部署；改動最遲約 30 秒生效。
+**為所有人暫停 AI，或調整全域每日上限。** 兩者都在 DynamoDB 表 `jarvis-<env>-ai-config`，鍵為 `{"config": "current"}` 的那一列，設定以 JSON 字串存放在 `body` 欄位內：`globalPause`（`true` 即暫停，請求回 503 `paused`）及 `globalDailyCapMicros`（當日香港時間所有用戶合計的 billed 微美元上限，整數；shipped default 為 10000000，即 US$10）。同一列亦有 `autoTrialCreditMicros` 及 `autoTrialDays`（自動試用的額度與日數，前者設為 0 即關閉自動試用）以及 `multiplierBps`（收費倍數，20000 即 2 倍）；設定列一旦存在，列內的值會蓋過 `config/jarvis-ai.json` 的預設值。proxy 最多快取 30 秒，`/me` 每次重讀，毋須部署；改動最遲約 30 秒生效。
 
 ```bash
 # 1. 在 infra/ 內把現有的列存成 ai-config-item.json；內容為 null 代表尚未建立，第 2 步會改用 defaults
