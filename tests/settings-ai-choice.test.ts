@@ -9,7 +9,7 @@ import type { ProviderChainEntry } from '../src/lib/types.ts';
 
 type Status = CloudModel['status'];
 const model = (provider: string, id: string, input: number, output = input * 4, status: Status = 'active', family = false): CloudModel => ({
-  provider, id, label: id, family, status, max_output_tokens: null,
+  provider, id, label: id, family, status, tools: true, max_output_tokens: null,
   price: { input_per_million: input, output_per_million: output, cache_read_per_million: 0, cache_write_per_million: 0 },
 });
 const cloud: CloudModel[] = [

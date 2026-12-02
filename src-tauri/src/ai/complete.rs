@@ -765,7 +765,10 @@ pub(crate) mod tests {
         let mut router = AiRouter::new("gemini_primary");
         router.set_provider_chain(Vec::new());
         let error = complete(&router, &db, Request { system: "", user: "hi", json: false, max_tokens: 10, feature: Feature::Other }).await.unwrap_err();
-        assert!(error.contains("尚未選擇 AI"), "{error}");
+        assert_eq!(error, "No AI chosen yet. Choose one in Settings → Your AI.");
+        db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
+        let error = complete(&router, &db, Request { system: "", user: "hi", json: false, max_tokens: 10, feature: Feature::Other }).await.unwrap_err();
+        assert_eq!(error, "尚未選擇 AI。請到「設定 → 你的 AI」選擇。");
     }
 
     // -----------------------------------------------------------------------

@@ -344,7 +344,7 @@ test('Advanced > Models keeps both Test buttons disabled without the tick', () =
   assert.match(code, /<TestConsent option=\{provider\} name=\{name\} consent=\{modelConsent\} disabled=\{busy\} onChange=\{setModelConsent\} \/>/);
   assert.match(code, /disabled=\{!listedModel \|\| !urlConsent\}/);
   assert.match(code, /<Button kind="secondary" busy=\{busy\} disabled=\{!modelConsent\} onClick=\{\(\) => run\('model'/);
-  assert.match(code, /onChange=\{v => \{ setProvider\(v\); setModel\(''\); setModelConsent\(false\); \}\}/, 'a new service needs the tick again');
+  assert.match(code, /onChange=\{v => \{ setProvider\(v\); setModel\(defaultModelFor\(catalog, v\)\?\.id \?\? ''\); setModelConsent\(false\); \}\}/, 'a new service needs the tick again');
   assert.doesNotMatch(code, /<p className="ui-hint">\{testDisclosure\(/);
 });
 

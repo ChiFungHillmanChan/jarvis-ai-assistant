@@ -130,7 +130,7 @@ export const ROWS: RowMeta[] = [
   row('chain-bedrock-model', 'advanced-models', ['Bedrock model', 'Bedrock 模型'], ['Pick from the list AWS returns for your region, or enter a model ID.', '從 AWS 為你的地區提供的清單中選擇，或輸入模型 ID。'], ['aws', 'model id', 'load the list', 'inference profile']),
   row('default-provider', 'advanced-models', ['Default provider', '預設供應商'], ['Used only when no provider order is saved.', '只在沒有儲存供應商次序時使用。'], ['ai_provider', 'gemini', 'fallback']),
   row('ai-base-url', 'advanced-models', ['API base URL', 'API 基本網址'], ['For "Other" services that speak the OpenAI format.', '適用於採用 OpenAI 格式的「其他」服務。'], ['endpoint', 'custom', 'compatible']),
-  row('ai-model-choose', 'advanced-models', ['Choose a model', '選擇模型'], ['Optional. Latest (recommended) if left alone.', '可選。不選擇時使用「最新（建議）」。'], ['latest', 'model list', 'expensive']),
+  row('ai-model-choose', 'advanced-models', ['Choose a model', '選擇模型'], ['Optional. A service you switch to starts on its recommended model; a saved choice stays as saved.', '可選。轉換服務時，預設為該服務的建議模型；已儲存的選擇維持不變。'], ['latest', 'model list', 'expensive']),
   row('mail-local-model', 'advanced-models', ['Mail: Ollama model name', '郵件：Ollama 模型名稱'], undefined, ['mail', 'local', 'ollama']),
   row('mail-openai-model', 'advanced-models', ['Mail: OpenAI model', '郵件：OpenAI 模型'], ['Shows the price per million tokens.', '顯示每百萬個 token 的價格。'], ['mail', 'openai', 'price']),
   row('mail-bedrock-model', 'advanced-models', ['Mail: Bedrock model', '郵件：Bedrock 模型'], undefined, ['mail', 'aws', 'bedrock']),

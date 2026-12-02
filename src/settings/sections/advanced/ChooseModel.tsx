@@ -10,7 +10,7 @@ import Button from '../../../ui/Button';
 import Select from '../../../ui/Select';
 import SettingGroup from '../../../ui/SettingGroup';
 import SettingRow from '../../../ui/SettingRow';
-import { needsChainConfirm } from '../../ai-choice';
+import { defaultModelFor, needsChainConfirm } from '../../ai-choice';
 import type { ChainEditor } from '../../hooks/useChainEditor';
 import { useRow } from './useRow';
 
@@ -28,6 +28,8 @@ export default function ChooseModel({ editor, catalog, onChosen }: { editor: Cha
   const row = useRow();
   const saved = editor.current;
   const [provider, setProvider] = useState<Cloud>(CLOUDS.some(c => c.value === saved?.provider) ? saved!.provider as Cloud : 'gemini');
+  // The saved model, or the saved "latest"; a service picked afresh starts on
+  // the model setup and Your AI save for it (defaultModelFor).
   const [model, setModel] = useState(CLOUDS.some(c => c.value === saved?.provider) ? saved?.model ?? '' : '');
   const [baseUrl, setBaseUrl] = useState(saved?.provider === 'compatible' ? saved.base_url ?? '' : '');
   const [apiKey, setApiKey] = useState('');
@@ -78,9 +80,11 @@ export default function ChooseModel({ editor, catalog, onChosen }: { editor: Cha
   const latest = provider === 'openai' ? catalog.defaults.openai : provider === 'claude' ? catalog.defaults.claude : catalog.defaults.gemini_flash;
   const latestLabel = catalog.cloud.find(m => m.id === latest)?.label ?? latest;
   const models = catalog.cloud.filter(m => m.provider === provider && m.status === 'active' && !m.family);
+  // OpenAI and Claude recommend their low-cost model; Gemini the latest.
+  const lowCost = defaultModelFor(catalog, provider);
   const modelOptions = [
-    { value: '', label: text(`Latest (recommended)${latestLabel ? `: ${latestLabel}` : ''}`, `最新（建議）${latestLabel ? `：${latestLabel}` : ''}`) },
-    ...models.map(m => ({ value: m.id, label: m.label, hint: text(`US$${formatRate(m.price.input_per_million)} / $${formatRate(m.price.output_per_million)} per 1M tokens`, `每百萬 token US$${formatRate(m.price.input_per_million)} / $${formatRate(m.price.output_per_million)}`) })),
+    { value: '', label: lowCost ? text(`Latest: ${latestLabel}`, `最新：${latestLabel}`) : text(`Latest (recommended)${latestLabel ? `: ${latestLabel}` : ''}`, `最新（建議）${latestLabel ? `：${latestLabel}` : ''}`) },
+    ...models.map(m => ({ value: m.id, label: m.id === lowCost?.id ? text(`${m.label} (recommended)`, `${m.label}（建議）`) : m.label, hint: text(`US$${formatRate(m.price.input_per_million)} / $${formatRate(m.price.output_per_million)} per 1M tokens`, `每百萬 token US$${formatRate(m.price.input_per_million)} / $${formatRate(m.price.output_per_million)}`) })),
     // A saved model the registry no longer offers stays the current choice.
     ...(model && !models.some(m => m.id === model) ? [{ value: model, label: model }] : []),
   ];
@@ -114,7 +118,7 @@ export default function ChooseModel({ editor, catalog, onChosen }: { editor: Cha
       <SettingRow {...row('ai-model-choose')} control={null}>
         <div className="settings-advanced-form">
           <span className="settings-row-actions settings-row-actions-start">
-            <Select label={text('Service', '服務')} value={provider} options={CLOUDS} disabled={busy} width={200} onChange={v => { setProvider(v); setModel(''); setModelConsent(false); }} />
+            <Select label={text('Service', '服務')} value={provider} options={CLOUDS} disabled={busy} width={200} onChange={v => { setProvider(v); setModel(defaultModelFor(catalog, v)?.id ?? ''); setModelConsent(false); }} />
             <Select label={text('Model', '模型')} value={model} options={modelOptions} disabled={busy} width={340} onChange={setModel} />
             <Button kind="secondary" busy={busy} disabled={!modelConsent} onClick={() => run('model', { provider, model: model || undefined })}>{text('Test and use', '測試並使用')}</Button>
           </span>

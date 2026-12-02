@@ -21,7 +21,7 @@ const dialog = source('../src/settings/SettingsDialog.tsx');
 const preview = source('../src/dev/workspacePreview.ts');
 
 const model = (id: string, input: number, output: number, provider = 'gemini'): CloudModel => ({
-  provider, id, label: id, family: false, status: 'active', max_output_tokens: null,
+  provider, id, label: id, family: false, status: 'active', tools: true, max_output_tokens: null,
   price: { input_per_million: input, output_per_million: output, cache_read_per_million: 0, cache_write_per_million: 0 },
 });
 const catalog = (cloud: CloudModel[], mailSort: string) => ({ defaults: { gemini_mail_sort: mailSort }, cloud }) as unknown as AiModelCatalog;
@@ -95,7 +95,7 @@ test('Your AI lists the main-path Gemini models and shows JARVIS AI only when it
 });
 
 test('Other services use the cheapest model of the chosen service and the guides from one file', () => {
-  assert.match(other, /cheapestFor\(/);
+  assert.match(other, /defaultModelFor\(/);
   assert.match(other, /guideFor\(/);
   assert.match(gemini, /guideFor\(/);
   assert.match(other, /listAiModels\(/, 'Kimi and Qwen need a model the service lists');

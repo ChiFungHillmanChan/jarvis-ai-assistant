@@ -762,7 +762,7 @@ async fn triage_one(
             }
         }
         (None, None) => {
-            outcome.error = Some(crate::ai::NO_AI_CHOSEN.into());
+            outcome.error = Some(crate::ai::no_ai_chosen(crate::ai::bedrock::UiLanguage::read(db)));
             return outcome;
         }
     };
