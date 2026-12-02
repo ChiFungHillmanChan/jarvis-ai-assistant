@@ -337,6 +337,9 @@ pub struct JarvisAiCredit {
     // of a shape this build does not know is left out, never read as zero,
     // and never costs the fields above or the plan. HK$ amounts are the
     // server's own strings ("63.20"); none is worked out on this Mac.
+    // Each field is named here as the server names it, and reaches the
+    // frontend under the same name: were the server to rename one, a
+    // `#[serde(rename(deserialize = "..."))]` on it here is the one edit.
     /// Top-up credit not yet expired, without the allowance.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub balance: Option<CreditBalance>,
@@ -349,6 +352,9 @@ pub struct JarvisAiCredit {
     /// What the account owes; 0 when nothing.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub debt_usd_micros: Option<i64>,
+    /// The same in HK$, rounded up: the least a top-up must be to clear it.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub debt_hkd: Option<String>,
     /// This period's requests and billed amount, by the server's feature name.
     #[serde(default, deserialize_with = "lenient_features", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub usage_by_feature: std::collections::BTreeMap<String, FeatureUsage>,
@@ -372,6 +378,15 @@ pub struct CreditAllowance {
     pub resets_at: Option<String>,
     /// HK$ per US$ for this period, as the server writes it ("7.8000").
     pub hkd_rate: String,
+    // The three amounts above in HK$ at that rate, as the server worked
+    // them out. A server from before them sends none; each is read alone.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub included_hkd: Option<String>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub used_hkd: Option<String>,
+    /// `included_hkd` less `used_hkd`, never below "0.00".
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub remaining_hkd: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -390,6 +405,9 @@ pub struct CreditLot {
 pub struct FeatureUsage {
     pub requests: i64,
     pub billed_usd_micros: i64,
+    /// The same in HK$; none from a server before it.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub billed_hkd: Option<String>,
 }
 
 /// One notice about the account's credit. `kind` is the server's word and
@@ -413,7 +431,7 @@ fn lenient_jarvis_ai<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resul
 }
 
 /// A member read on its own: None when it is not the shape expected.
-fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(deserializer: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(deserializer: D) -> Result<Option<T>, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).ok())
 }
@@ -1791,13 +1809,13 @@ mod tests {
             "entitled": true, "source": "grant", "state": "complimentary", "periodKey": "m2026-12", "periodEndsAt": "2026-12-31T16:00:00.000Z",
             "usedMicros": 20_000_000, "includedMicros": 20_000_000, "capMicros": 20_000_000, "hardStop": true, "paused": false, "accessRequestedAt": null,
             "balance": {"usd_micros": 8_102_564, "hkd": "63.20"},
-            "allowance": {"included_usd_micros": 20_000_000, "used_usd_micros": 20_000_000, "resets_at": "2026-12-31T16:00:00.000Z", "hkd_rate": "7.8000"},
+            "allowance": {"included_usd_micros": 20_000_000, "used_usd_micros": 20_000_000, "resets_at": "2026-12-31T16:00:00.000Z", "hkd_rate": "7.8000", "included_hkd": "156.00", "used_hkd": "156.00", "remaining_hkd": "0.00"},
             "lots": [
                 {"id": "cs_test_a", "hkd_paid": "50.00", "remaining_usd_micros": 1_692_308, "remaining_hkd": "13.20", "purchased_at": "2026-11-01T04:00:00.000Z", "expires_at": "2027-11-01T04:00:00.000Z", "status": "active"},
                 {"id": "cs_test_b", "hkd_paid": "50.00", "remaining_usd_micros": 6_410_256, "remaining_hkd": "50.00", "purchased_at": "2026-12-01T04:00:00.000Z", "expires_at": "2027-12-01T04:00:00.000Z", "status": "active"},
             ],
-            "debt_usd_micros": 0,
-            "usage_by_feature": {"chat": {"requests": 12, "billed_usd_micros": 13_080}, "mail_analysis": {"requests": 0, "billed_usd_micros": 0}, "mail_sort": {"requests": 240, "billed_usd_micros": 9_600}, "voice": {"requests": 1, "billed_usd_micros": 1_090}},
+            "debt_usd_micros": 0, "debt_hkd": "0.00",
+            "usage_by_feature": {"chat": {"requests": 12, "billed_usd_micros": 13_080, "billed_hkd": "0.10"}, "mail_analysis": {"requests": 0, "billed_usd_micros": 0, "billed_hkd": "0.00"}, "mail_sort": {"requests": 240, "billed_usd_micros": 9_600, "billed_hkd": "0.07"}, "voice": {"requests": 1, "billed_usd_micros": 1_090, "billed_hkd": "0.01"}},
             "notices": [{"kind": "refund", "at": "2026-12-02T04:00:00.000Z", "lot_id": "cs_test_a", "hkd": "20.00", "taken_hkd": "5.00", "debt_usd_micros": 0, "debt_hkd": "0.00"}],
         }});
         let server = tokio::spawn(fake_server(listener, vec![(200, "OK", body.to_string())]));
@@ -1808,14 +1826,14 @@ mod tests {
         let credit = status.jarvis_ai.clone().expect("the credit is read");
         assert_eq!((credit.entitled, credit.state.as_str(), credit.used_micros, credit.cap_micros, credit.paused), (true, "complimentary", 20_000_000, 20_000_000, false));
         assert_eq!(credit.balance, Some(CreditBalance { usd_micros: 8_102_564, hkd: "63.20".into() }));
-        assert_eq!(credit.allowance, Some(CreditAllowance { included_usd_micros: 20_000_000, used_usd_micros: 20_000_000, resets_at: Some("2026-12-31T16:00:00.000Z".into()), hkd_rate: "7.8000".into() }));
+        assert_eq!(credit.allowance, Some(CreditAllowance { included_usd_micros: 20_000_000, used_usd_micros: 20_000_000, resets_at: Some("2026-12-31T16:00:00.000Z".into()), hkd_rate: "7.8000".into(), included_hkd: Some("156.00".into()), used_hkd: Some("156.00".into()), remaining_hkd: Some("0.00".into()) }));
         assert_eq!(credit.lots.iter().map(|lot| (lot.id.as_str(), lot.remaining_hkd.as_str(), lot.status.as_str())).collect::<Vec<_>>(), [("cs_test_a", "13.20", "active"), ("cs_test_b", "50.00", "active")], "in the server's order");
-        assert_eq!(credit.debt_usd_micros, Some(0));
-        assert_eq!(credit.usage_by_feature.get("mail_sort"), Some(&FeatureUsage { requests: 240, billed_usd_micros: 9_600 }));
+        assert_eq!((credit.debt_usd_micros, credit.debt_hkd.as_deref()), (Some(0), Some("0.00")));
+        assert_eq!(credit.usage_by_feature.get("mail_sort"), Some(&FeatureUsage { requests: 240, billed_usd_micros: 9_600, billed_hkd: Some("0.07".into()) }));
         assert_eq!(credit.notices, vec![CreditNotice { kind: "refund".into(), at: Some("2026-12-02T04:00:00.000Z".into()), lot_id: Some("cs_test_a".into()), hkd: Some("20.00".into()), taken_hkd: Some("5.00".into()), debt_usd_micros: Some(0), debt_hkd: Some("0.00".into()) }]);
         // The frontend gets the new fields under the server's names, the old ones as before.
         let sent = serde_json::to_value(&status).unwrap()["jarvis_ai"].clone();
-        for field in ["balance", "allowance", "lots", "debt_usd_micros", "usage_by_feature", "notices"] {
+        for field in ["balance", "allowance", "lots", "debt_usd_micros", "debt_hkd", "usage_by_feature", "notices"] {
             assert_eq!(sent[field], body["jarvisAi"][field], "{field}");
         }
         assert_eq!((sent["used_micros"].clone(), sent["cap_micros"].clone(), sent["state"].clone()), (serde_json::json!(20_000_000), serde_json::json!(20_000_000), serde_json::json!("complimentary")));
@@ -1862,6 +1880,47 @@ mod tests {
             CreditNotice { kind: "expiry".into(), hkd: Some("13.20".into()), ..CreditNotice::default() },
         ], "only what is not an object is dropped");
         assert_eq!(JarvisAiCredit { balance: None, allowance: None, lots: Vec::new(), debt_usd_micros: None, usage_by_feature: Default::default(), notices: Vec::new(), ..credit }, read_as_before);
+        server.await.unwrap();
+    }
+
+    /// The HK$ amounts beside the micro-US$ ones are each read alone too. A
+    /// server from before them sends none, and then nothing more reaches
+    /// the frontend than before; one of the wrong type is left out, and the
+    /// figure it stood beside is still read.
+    #[tokio::test]
+    async fn an_hk_dollar_amount_that_is_missing_or_malformed_costs_only_itself() {
+        let _guard = plan_guard();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let old = r#""entitled":false,"source":"grant","state":"debt","periodKey":"m2026-12","periodEndsAt":"2026-12-31T16:00:00.000Z","usedMicros":15800000,"includedMicros":20000000,"capMicros":20000000,"hardStop":true,"paused":false,"accessRequestedAt":null"#;
+        let me = |new_fields: &str| format!(r#"{{"sub":"test","tier":"pro","trialDays":0,"jarvisAi":{{{old},{new_fields}}}}}"#);
+        let before = r#""allowance":{"included_usd_micros":20000000,"used_usd_micros":15800000,"resets_at":"2026-12-31T16:00:00.000Z","hkd_rate":"7.8000"},"debt_usd_micros":1282051,"usage_by_feature":{"chat":{"requests":3,"billed_usd_micros":3270}}"#;
+        let server = tokio::spawn(fake_server(listener, vec![
+            (200, "OK", me(before)),
+            (200, "OK", me(r#""allowance":{"included_usd_micros":20000000,"used_usd_micros":15800000,"resets_at":"2026-12-31T16:00:00.000Z","hkd_rate":"7.8000","included_hkd":156,"used_hkd":"123.24","remaining_hkd":null},"debt_usd_micros":1282051,"debt_hkd":10.01,"usage_by_feature":{"chat":{"requests":3,"billed_usd_micros":3270,"billed_hkd":["0.03"]},"voice":{"requests":1,"billed_usd_micros":1090,"billed_hkd":"0.01"}}"#)),
+        ]));
+        let session = CognitoSession::new(Some(CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: format!("http://127.0.0.1:{port}") }));
+        session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+
+        let status = session.status(true).await;
+        let credit = status.jarvis_ai.clone().expect("the credit is read");
+        let allowance = credit.allowance.clone().expect("the allowance is read");
+        assert_eq!((allowance.included_hkd, allowance.used_hkd, allowance.remaining_hkd, credit.debt_hkd.clone()), (None, None, None, None));
+        assert_eq!(credit.usage_by_feature["chat"], FeatureUsage { requests: 3, billed_usd_micros: 3_270, billed_hkd: None });
+        let sent = serde_json::to_value(&status).unwrap()["jarvis_ai"].clone();
+        assert_eq!(sent["allowance"], serde_json::json!({"included_usd_micros": 20_000_000, "used_usd_micros": 15_800_000, "resets_at": "2026-12-31T16:00:00.000Z", "hkd_rate": "7.8000"}), "no HK$ member is sent on as null");
+        assert_eq!(sent["usage_by_feature"]["chat"], serde_json::json!({"requests": 3, "billed_usd_micros": 3_270}));
+        assert!(sent.get("debt_hkd").is_none());
+
+        let status = session.status(true).await;
+        assert_eq!(status.tier.as_deref(), Some("pro"), "the plan loads");
+        let credit = status.jarvis_ai.expect("the credit is read");
+        let allowance = credit.allowance.expect("the allowance is read, whatever its HK$ members are");
+        assert_eq!((allowance.included_usd_micros, allowance.used_usd_micros), (20_000_000, 15_800_000));
+        assert_eq!((allowance.included_hkd, allowance.used_hkd.as_deref(), allowance.remaining_hkd), (None, Some("123.24"), None));
+        assert_eq!((credit.debt_usd_micros, credit.debt_hkd), (Some(1_282_051), None), "an amount that is not a string is not shown");
+        assert_eq!(credit.usage_by_feature["chat"], FeatureUsage { requests: 3, billed_usd_micros: 3_270, billed_hkd: None });
+        assert_eq!(credit.usage_by_feature["voice"], FeatureUsage { requests: 1, billed_usd_micros: 1_090, billed_hkd: Some("0.01".into()) });
         server.await.unwrap();
     }
 
