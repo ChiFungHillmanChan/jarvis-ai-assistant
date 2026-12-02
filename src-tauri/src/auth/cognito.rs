@@ -44,7 +44,7 @@ pub struct CognitoConfig {
 
 /// Runtime env var first, then the value baked in at compile time. Empty counts
 /// as missing. Same rule as `resolve_credential` in `google.rs`.
-fn resolve(runtime: Option<String>, compile_time: Option<&'static str>) -> Option<String> {
+pub(crate) fn resolve(runtime: Option<String>, compile_time: Option<&'static str>) -> Option<String> {
     runtime
         .filter(|v| !v.trim().is_empty())
         .or_else(|| compile_time.map(str::to_string).filter(|v| !v.trim().is_empty()))
@@ -73,6 +73,19 @@ pub(crate) fn runtime_env(name: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Whether this build has accounts without the paywall or checkout (the
+/// JARVIS AI tester build, `JARVIS_ACCOUNTS_ONLY=1` at build time): signing in
+/// is optional and a free account reaches the app. Anything but exactly "1"
+/// keeps the paywall, and a paid build ignores the launch-time value like
+/// every other account setting, so it cannot be used to skip paying.
+pub fn accounts_only_build() -> bool {
+    accounts_only_from(resolve(runtime_env("JARVIS_ACCOUNTS_ONLY"), option_env!("JARVIS_ACCOUNTS_ONLY")))
+}
+
+fn accounts_only_from(value: Option<String>) -> bool {
+    value.as_deref().map(str::trim) == Some("1")
 }
 
 impl CognitoConfig {
@@ -290,6 +303,38 @@ pub struct Me {
     pub cancel_at_period_end: bool,
     #[serde(rename = "trialDays", default)]
     pub trial_days: u32,
+    /// The account's JARVIS AI credit, when the server reports one. Read
+    /// leniently: a shape this build does not know is None, never a failed
+    /// `/me` (the plan above must still load).
+    #[serde(rename = "jarvisAi", default, deserialize_with = "lenient_jarvis_ai")]
+    pub jarvis_ai: Option<JarvisAiCredit>,
+}
+
+/// What `GET /me` says about the account's JARVIS AI use (`jarvisAi`). Money
+/// is whole micro-US$, as the server counts it; nothing here is worked out
+/// on this Mac.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct JarvisAiCredit {
+    /// Whether the account may use JARVIS AI now.
+    #[serde(default)]
+    pub entitled: bool,
+    /// "trial", "pro", "grant_trial", "complimentary", "suspended" or "none".
+    #[serde(default)]
+    pub state: String,
+    #[serde(alias = "usedMicros", default)]
+    pub used_micros: i64,
+    #[serde(alias = "capMicros", default)]
+    pub cap_micros: i64,
+    /// The service is paused for everyone.
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(alias = "periodEndsAt", default)]
+    pub period_ends_at: Option<String>,
+}
+
+fn lenient_jarvis_ai<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<JarvisAiCredit>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// Where `AccountStatus::tier` came from.
@@ -322,6 +367,12 @@ pub struct AccountStatus {
     /// Free trial days a checkout would offer now; 0 once the account has subscribed.
     pub trial_days: u32,
     pub plan_checked: PlanChecked,
+    /// Accounts without the paywall or checkout ([`accounts_only_build`]).
+    /// False in every other build, where the gate behaves as before.
+    pub accounts_only: bool,
+    /// JARVIS AI credit as the server last reported it; None when it was not
+    /// reported (signed out, offline, or a server without the service).
+    pub jarvis_ai: Option<JarvisAiCredit>,
 }
 
 impl AccountStatus {
@@ -337,6 +388,8 @@ impl AccountStatus {
             cancel_at_period_end: me.cancel_at_period_end,
             trial_days: me.trial_days,
             plan_checked: PlanChecked::Live,
+            accounts_only: false,
+            jarvis_ai: me.jarvis_ai.clone(),
         }
     }
 }
@@ -434,6 +487,8 @@ struct Tokens {
 
 pub struct CognitoSession {
     config: Option<CognitoConfig>,
+    /// [`accounts_only_build`], for the status every caller reads.
+    accounts_only: bool,
     /// Never held across an `.await`.
     tokens: Mutex<Tokens>,
     /// Serialises refreshes so concurrent callers produce one token request.
@@ -509,6 +564,7 @@ impl CognitoSession {
     pub fn new(config: Option<CognitoConfig>) -> Self {
         Self {
             config,
+            accounts_only: false,
             tokens: Mutex::new(Tokens::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
             status_lock: tokio::sync::Mutex::new(()),
@@ -517,6 +573,17 @@ impl CognitoSession {
 
     pub fn available(&self) -> bool {
         self.config.is_some()
+    }
+
+    /// The session of a build with accounts but no paywall or checkout.
+    pub fn accounts_only(mut self, on: bool) -> Self {
+        self.accounts_only = on;
+        self
+    }
+
+    /// Whether checkout and the paywall are left out of this build.
+    pub fn is_accounts_only(&self) -> bool {
+        self.accounts_only && self.available()
     }
 
     fn config(&self) -> Result<&CognitoConfig, AccountError> {
@@ -669,6 +736,15 @@ impl CognitoSession {
         }
     }
 
+    /// A token newer than the one a server just refused with a 401: the one in
+    /// memory is dropped and the refresh token asked for another. Unlike
+    /// [`send_authed`](Self::send_authed) a second refusal signs nobody out;
+    /// only Cognito refusing the refresh token does (`access_token`).
+    pub async fn renewed_access_token(&self) -> Result<String, AccountError> {
+        self.drop_access_token(self.generation())?;
+        self.access_token().await
+    }
+
     /// Send a request with the bearer token. A 401 gets one forced refresh and
     /// one retry; a second 401 means the session is gone.
     pub async fn send_authed<F>(&self, build: F) -> Result<reqwest::Response, AccountError>
@@ -741,6 +817,12 @@ impl CognitoSession {
     }
 
     pub async fn status(&self, force: bool) -> AccountStatus {
+        let mut status = self.plan_status(force).await;
+        status.accounts_only = self.is_accounts_only();
+        status
+    }
+
+    async fn plan_status(&self, force: bool) -> AccountStatus {
         if !self.available() {
             return AccountStatus::default();
         }
@@ -1305,6 +1387,78 @@ mod tests {
         assert_eq!(result, Err(AccountError::NotSignedIn));
         assert!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).is_err());
         server.await.unwrap();
+    }
+
+    /// JARVIS AI's server refused a token: the one in memory is dropped and
+    /// a newer one fetched with the refresh token. Nobody is signed out for
+    /// it, however many times the server refuses.
+    #[tokio::test]
+    async fn a_renewed_access_token_is_a_new_one_and_signs_nobody_out() {
+        let _guard = KEYCHAIN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(fake_server(listener, vec![(200, "OK", token_json()), (200, "OK", token_json())]));
+        let cfg = CognitoConfig { domain: format!("http://127.0.0.1:{port}"), client_id: "client123".into(), api_base: "https://api.example.com".into() };
+        KeychainStore::put(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, "refresh-token-value").unwrap();
+        let session = CognitoSession::new(Some(cfg));
+        session.store(&TokenSet { access_token: "refused-token".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+        assert_eq!(session.access_token().await.as_deref(), Ok("refused-token"), "served from memory");
+
+        assert_eq!(session.renewed_access_token().await.as_deref(), Ok("fresh-token"));
+        assert_eq!(session.renewed_access_token().await.as_deref(), Ok("fresh-token"), "asked for again each time");
+        assert!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).is_ok(), "still signed in");
+        server.await.unwrap();
+        session.forget_local();
+
+        assert_eq!(session.renewed_access_token().await, Err(AccountError::NotSignedIn), "signed out: nothing to renew");
+        assert_eq!(CognitoSession::new(None).renewed_access_token().await, Err(AccountError::NotConfigured));
+    }
+
+    /// `/me` with the account's JARVIS AI credit: read as the server sent
+    /// it. A shape this build does not know is no credit, and the plan
+    /// still loads; a server without the service sends none.
+    #[tokio::test]
+    async fn the_servers_answer_carries_the_jarvis_ai_credit() {
+        let _guard = plan_guard();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(fake_server(listener, vec![
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":{"entitled":true,"source":"trial","state":"trial","periodKey":"trial","periodEndsAt":null,"usedMicros":1500000,"includedMicros":20000000,"capMicros":20000000,"hardStop":true,"paused":false,"accessRequestedAt":null}}"#.into()),
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":{"usedMicros":"a lot"}}"#.into()),
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":null}"#.into()),
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0}"#.into()),
+        ]));
+        let session = CognitoSession::new(Some(CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: format!("http://127.0.0.1:{port}") }));
+        session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+
+        let status = session.status(true).await;
+        assert_eq!(status.jarvis_ai, Some(JarvisAiCredit { entitled: true, state: "trial".into(), used_micros: 1_500_000, cap_micros: 20_000_000, paused: false, period_ends_at: None }));
+        assert_eq!(serde_json::to_value(&status).unwrap()["jarvis_ai"], serde_json::json!({"entitled": true, "state": "trial", "used_micros": 1_500_000, "cap_micros": 20_000_000, "paused": false, "period_ends_at": null}));
+        for shape in ["one this build does not know", "null", "none sent"] {
+            let status = session.status(true).await;
+            assert_eq!((status.tier.as_deref(), status.jarvis_ai.clone()), (Some("free"), None), "{shape}");
+        }
+        server.await.unwrap();
+    }
+
+    /// Accounts without the paywall: only a build made with exactly "1",
+    /// and only where accounts exist at all. Every other build reports
+    /// false, so its gate behaves as before.
+    #[tokio::test]
+    async fn accounts_only_is_reported_only_by_a_build_made_for_it() {
+        assert!(accounts_only_from(Some("1".into())) && accounts_only_from(Some(" 1 ".into())));
+        for other in [None, Some(""), Some("0"), Some("true"), Some("yes"), Some("11")] {
+            assert!(!accounts_only_from(other.map(str::to_string)), "{other:?}");
+        }
+        assert!(!CognitoSession::new(Some(cfg())).status(false).await.accounts_only, "the billing build: paywall as before");
+        assert!(!CognitoSession::new(Some(cfg())).is_accounts_only());
+        let _guard = KEYCHAIN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let tester = CognitoSession::new(Some(cfg())).accounts_only(true);
+        tester.forget_local();
+        let status = tester.status(false).await;
+        assert!(status.available && !status.signed_in && status.accounts_only);
+        let free = CognitoSession::new(None).accounts_only(true);
+        assert!(!free.is_accounts_only() && !free.status(false).await.accounts_only, "no accounts, nothing to open");
     }
 
     #[tokio::test]

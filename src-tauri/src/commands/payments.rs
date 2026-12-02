@@ -46,6 +46,10 @@ pub async fn payments_start_checkout(
     code: Option<String>,
     session: State<'_, Arc<CognitoSession>>,
 ) -> Result<CheckoutPayload, String> {
+    // A build with accounts but no paywall sells nothing.
+    if session.is_accounts_only() {
+        return Err("checkout_unavailable".to_string());
+    }
     let parsed_tier = match tier.as_str() {
         "pro" => Tier::Pro,
         "team" => Tier::Team,
