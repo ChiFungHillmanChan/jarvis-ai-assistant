@@ -78,6 +78,11 @@ export async function signInAndUse(provider?: 'google', use: (choice: AiChoice) 
   await use({ provider: 'jarvis_ai' });
 }
 
+/** The button that runs signInAndUse, for what pressing it does: Settings and first-run setup say it alike. */
+export function actionLabel(signedIn: boolean, text: Text): string {
+  return signedIn ? text('Use JARVIS AI', '使用 JARVIS AI') : text('Sign in to use JARVIS AI', '登入以使用 JARVIS AI');
+}
+
 /** The line for one of signInAndUse's own rejections; null for any other error, which the caller words as it does elsewhere. */
 export function refusalLine(error: unknown, text: Text): string | null {
   const reason = String(error);

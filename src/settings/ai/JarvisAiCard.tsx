@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useUiLocale } from '../../i18n';
 import { SIGN_IN_CANCELLED } from '../../lib/account';
-import { creditLine, disclosure, refusalLine, signInAndUse, type JarvisAiStatus } from '../../lib/jarvis-ai-service';
+import { actionLabel, creditLine, disclosure, refusalLine, signInAndUse, type JarvisAiStatus } from '../../lib/jarvis-ai-service';
 import Button from '../../ui/Button';
 import { saveErrorLine, type TestAndUse } from './save';
 
@@ -29,8 +29,7 @@ export default function JarvisAiCard({ status, busy, onTestAndUse, onChanged }: 
     try { await signInAndUse(undefined, onTestAndUse); }
     finally { onChanged(); }
   };
-  const label = busy ? text('Testing…', '測試中…')
-    : status.signed_in ? text('Use JARVIS AI', '使用 JARVIS AI') : text('Sign in to use JARVIS AI', '登入以使用 JARVIS AI');
+  const label = busy ? text('Testing…', '測試中…') : actionLabel(status.signed_in, text);
 
   return <div className="settings-ai-detail">
     <h3>{text('JARVIS AI needs no API key', 'JARVIS AI 無須 API 密鑰')}</h3>

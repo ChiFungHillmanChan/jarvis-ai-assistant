@@ -2,7 +2,7 @@ import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
-import { NOT_AVAILABLE, NOT_OFFERED, creditLine, disclosure, offered, refusalLine, signInAndUse, status, type JarvisAiCredit, type JarvisAiStatus } from '../src/lib/jarvis-ai-service.ts';
+import { NOT_AVAILABLE, NOT_OFFERED, actionLabel, creditLine, disclosure, offered, refusalLine, signInAndUse, status, type JarvisAiCredit, type JarvisAiStatus } from '../src/lib/jarvis-ai-service.ts';
 import { jarvisAiAvailable } from '../src/settings/ai-choice.ts';
 import { gateScreen } from '../src/lib/paywall.ts';
 import { providerLabel } from '../src/lib/usage.ts';
@@ -170,8 +170,9 @@ test('an accounts build names no plan and manages none', () => {
 
 test('the Settings card: sign in when signed out, use it when signed in, the disclosure and the credit', () => {
   const card = read('../src/settings/ai/JarvisAiCard.tsx');
-  assert.match(card, /text\('Sign in to use JARVIS AI', '登入以使用 JARVIS AI'\)/);
-  assert.match(card, /text\('Use JARVIS AI', '使用 JARVIS AI'\)/);
+  assert.match(card, /: actionLabel\(status\.signed_in, text\);/);
+  assert.deepEqual([actionLabel(false, en), actionLabel(false, zh)], ['Sign in to use JARVIS AI', '登入以使用 JARVIS AI']);
+  assert.deepEqual([actionLabel(true, en), actionLabel(true, zh)], ['Use JARVIS AI', '使用 JARVIS AI']);
   assert.match(card, /signInAndUse\(undefined, onTestAndUse\)/, 'saved through the same path as every other choice');
   assert.match(card, /disclosure\(text\)/);
   assert.match(card, /creditLine\(status\.credit, text\)/);
