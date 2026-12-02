@@ -14,6 +14,9 @@
     "globalPause": false,
     "subscriptionAccess": false,
     "globalDailyCapMicros": 10000000,
+    "hkdPerUsdE4": 78000,
+    "topUpPacksHkd": [50, 100, 200],
+    "creditExpiryMonths": 12,
     "models": {
       "chat": { "primary": "qwen.qwen3-32b-v1:0", "fallback": "deepseek.v3.2" },
       "mail_analysis": { "primary": "qwen.qwen3-32b-v1:0", "fallback": "deepseek.v3.2" },
