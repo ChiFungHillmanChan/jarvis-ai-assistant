@@ -509,6 +509,12 @@ fn client() -> Result<reqwest::Client, String> {
 /// history still starts with the user, as Converse requires. A history at
 /// the start of a turn is text only, so no tool call is parted from its
 /// result.
+///
+/// A turn that failed saved no reply, so its text and the next message are
+/// one user message here. When that last message is still too large on its
+/// own, its older texts are left out as well and never its last, the text
+/// being answered: a paste that was too long once does not make every
+/// later turn too long.
 fn trim_history(messages: &mut Vec<Value>, fixed: usize) {
     let size = |message: &Value| message.to_string().len() + 1;
     let mut total = fixed + messages.iter().map(size).sum::<usize>();
@@ -521,6 +527,14 @@ fn trim_history(messages: &mut Vec<Value>, fixed: usize) {
         dropped += 1;
     }
     messages.drain(..dropped);
+    if let Some(texts) = messages.last_mut().and_then(|last| last["content"].as_array_mut()) {
+        let mut older = 0;
+        while total > HISTORY_BYTES && older + 1 < texts.len() {
+            total -= texts[older].to_string().len() + 1;
+            older += 1;
+        }
+        texts.drain(..older);
+    }
 }
 
 /// One chat turn's requests to the server.
@@ -854,6 +868,21 @@ pub(crate) mod tests {
         trim_history(&mut huge, 0);
         assert_eq!(huge.len(), 1);
         assert_eq!(huge[0]["content"][0]["text"].as_str().unwrap().len(), 600_000);
+
+        // A last message of several texts (a turn that failed left no reply
+        // between them) loses its older ones only when it is too large, and
+        // never the last.
+        let texts = |sizes: &[usize]| json!({ "role": "user", "content": sizes.iter().map(|bytes| json!({ "text": "x".repeat(*bytes) })).collect::<Vec<_>>() });
+        let kept = |messages: &[Value]| messages.last().unwrap()["content"].as_array().unwrap().iter().map(|block| block["text"].as_str().unwrap().len()).collect::<Vec<_>>();
+        let mut merged = vec![message("user", 10), message("assistant", 10), texts(&[600_000, 300_000, 7])];
+        trim_history(&mut merged, 0);
+        assert_eq!((merged.len(), kept(&merged)), (1, vec![300_000, 7]));
+        let mut fits = vec![texts(&[100_000, 7])];
+        trim_history(&mut fits, 0);
+        assert_eq!(kept(&fits), [100_000, 7]);
+        let mut last_alone = vec![texts(&[7, 600_000])];
+        trim_history(&mut last_alone, 0);
+        assert_eq!(kept(&last_alone), [600_000]);
     }
 
     /// Mail sorting sends at most four requests at once on this wire; a
