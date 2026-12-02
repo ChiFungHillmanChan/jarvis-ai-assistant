@@ -92,15 +92,17 @@ function dollars(micros: number): string {
 }
 
 /**
- * The one line about the account's credit, from the server's figures only;
- * empty when it reported none. The server stops the service once what was
- * used reaches the limit, so what is left is the difference.
+ * The one line about the account's credit, from the figures GET /me gave
+ * and nothing else; empty when it reported none. The server stops the
+ * service once what was used reaches the limit, so what is left is the
+ * difference; what was used can pass the limit, and then nothing is left.
  */
 export function creditLine(credit: JarvisAiCredit | null, text: Text): string {
   if (!credit) return '';
-  if (credit.paused) return text('JARVIS AI is paused for now.', 'JARVIS AI 目前暫停服務。');
+  if (credit.paused) return text('JARVIS AI is temporarily paused. Please try again later.', 'JARVIS AI 暫時停止服務，請稍後再試。');
   if (credit.state === 'suspended') return text('JARVIS AI is suspended on this account.', '這個帳戶的 JARVIS AI 已被暫停。');
-  if (!credit.entitled) return text('This account has no JARVIS AI credit to use.', '這個帳戶沒有可用的 JARVIS AI 額度。');
+  // One answer from the server for a trial that ended and for an account never given one.
+  if (!credit.entitled) return text('No JARVIS AI credit is available for this account right now.', '這個帳戶目前沒有可用的 JARVIS AI 額度。');
   if (!(credit.cap_micros > 0)) return '';
   const left = credit.cap_micros - credit.used_micros;
   if (left <= 0) return text('Your JARVIS AI credit is used up.', '你的 JARVIS AI 額度已用完。');

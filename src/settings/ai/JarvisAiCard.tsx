@@ -22,6 +22,8 @@ export default function JarvisAiCard({ status, busy, onTestAndUse, onChanged }: 
   const { text } = useUiLocale();
   const [error, setError] = useState('');
   const credit = status.signed_in ? creditLine(status.credit, text) : '';
+  // Paused for everyone: the credit line says so, and the card is not shown as ready.
+  const paused = status.signed_in && status.credit?.paused === true;
   const use = async () => {
     setError('');
     try { await signInAndUse(undefined, onTestAndUse); }
@@ -35,9 +37,9 @@ export default function JarvisAiCard({ status, busy, onTestAndUse, onChanged }: 
     <p className="ui-hint">{text('Sign in to your JARVIS account and JARVIS answers with its own AI service. It stops when your credit is used up; you can change to your own key at any time.', '登入 JARVIS 帳戶後，JARVIS 會以自家的 AI 服務回覆你。額度用完後服務會停止；你可隨時改用自己的密鑰。')}</p>
     <p id="ai-jarvis-disclosure" className="ui-hint" role="note">{disclosure(text)}</p>
     {status.in_use && status.signed_in
-      ? <p id="ai-jarvis-in-use" className="ui-hint" role="status">{text('JARVIS AI is in use.', '正在使用 JARVIS AI。')}</p>
+      ? !paused && <p id="ai-jarvis-in-use" className="ui-hint" role="status">{text('JARVIS AI is in use.', '正在使用 JARVIS AI。')}</p>
       : <div id="ai-jarvis-use">
-          <Button kind="primary" busy={busy} onClick={use} onError={e => { if (String(e) !== SIGN_IN_CANCELLED) setError(refusalLine(e, text) ?? saveErrorLine(e, text)); }}>{label}</Button>
+          <Button kind="primary" busy={busy} disabled={paused} onClick={use} onError={e => { if (String(e) !== SIGN_IN_CANCELLED) setError(refusalLine(e, text) ?? saveErrorLine(e, text)); }}>{label}</Button>
         </div>}
     {credit && <p id="ai-jarvis-credit" className="ui-hint" role="status">{credit}</p>}
     {error && <p className="ui-secret-error" role="alert">{error}</p>}

@@ -111,7 +111,7 @@ test('a cancelled or failed sign-in chooses nothing', async () => {
 });
 
 test('a test request the server refuses rejects with its reason, and nothing more is tried', async () => {
-  const refused = JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code: 'not_entitled', message: 'This account has no JARVIS AI credit to use.' } } });
+  const refused = JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code: 'not_entitled', message: 'No JARVIS AI credit is available for this account right now.' } } });
   const calls = backend({ offered: true, signed_in: true, in_use: false, credit: null }, { choose_ai: () => { throw refused; } });
   await assert.rejects(signInAndUse(), error => String(error) === refused);
   assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status', 'choose_ai']);
@@ -122,7 +122,9 @@ test('the credit line is the server\'s figures, to the cent, in both languages',
   assert.equal(creditLine(trial, zh), 'JARVIS AI 額度尚餘 US$0.75（共 US$1.00）。');
   assert.equal(creditLine({ ...trial, used_micros: 999_999 }, en), 'US$0.00 of US$1.00 JARVIS AI credit left.');
   // Used up, the server still reports the trial as entitled: the figures say so.
+  // What was used can pass the limit (requests in flight together): never a negative amount.
   for (const used of [1_000_000, 1_000_001, 99_000_000]) {
+    assert.doesNotMatch(creditLine({ ...trial, used_micros: used }, en), /-|US\$/);
     assert.equal(creditLine({ ...trial, used_micros: used }, en), 'Your JARVIS AI credit is used up.');
     assert.equal(creditLine({ ...trial, used_micros: used }, zh), '你的 JARVIS AI 額度已用完。');
   }
@@ -131,14 +133,16 @@ test('the credit line is the server\'s figures, to the cent, in both languages',
 });
 
 test('the credit line says why an account cannot use the service', () => {
-  assert.equal(creditLine({ ...trial, paused: true }, en), 'JARVIS AI is paused for now.');
-  assert.equal(creditLine({ ...trial, paused: true }, zh), 'JARVIS AI 目前暫停服務。');
+  assert.equal(creditLine({ ...trial, paused: true }, en), 'JARVIS AI is temporarily paused. Please try again later.');
+  assert.equal(creditLine({ ...trial, paused: true }, zh), 'JARVIS AI 暫時停止服務，請稍後再試。');
   assert.equal(creditLine({ ...trial, entitled: false, state: 'suspended' }, en), 'JARVIS AI is suspended on this account.');
   assert.equal(creditLine({ ...trial, entitled: false, state: 'suspended' }, zh), '這個帳戶的 JARVIS AI 已被暫停。');
-  // A trial that ended: entitled false, state "none", no figures to rely on.
-  const ended: JarvisAiCredit = { entitled: false, state: 'none', used_micros: 0, cap_micros: 0, paused: false, period_ends_at: null };
-  assert.equal(creditLine(ended, en), 'This account has no JARVIS AI credit to use.');
-  assert.equal(creditLine(ended, zh), '這個帳戶沒有可用的 JARVIS AI 額度。');
+  // entitled false, state "none": a trial that ended and an account never
+  // given one look the same, so the line is true of both and names no trial.
+  const none: JarvisAiCredit = { entitled: false, state: 'none', used_micros: 0, cap_micros: 0, paused: false, period_ends_at: null };
+  assert.equal(creditLine(none, en), 'No JARVIS AI credit is available for this account right now.');
+  assert.equal(creditLine(none, zh), '這個帳戶目前沒有可用的 JARVIS AI 額度。');
+  assert.doesNotMatch(creditLine(none, en) + creditLine(none, zh), /trial|試用/i);
 });
 
 test('the disclosure is one plain sentence: through JARVIS\'s server to AWS Bedrock, content not stored, usage figures kept', () => {
@@ -162,6 +166,10 @@ test('the Settings card: sign in when signed out, use it when signed in, the dis
   assert.match(card, /disclosure\(text\)/);
   assert.match(card, /creditLine\(status\.credit, text\)/);
   assert.match(card, /SIGN_IN_CANCELLED/, 'a cancelled sign-in is no error');
+  // Paused for everyone: not shown as ready, in use or not.
+  assert.match(card, /const paused = status\.signed_in && status\.credit\?\.paused === true/);
+  assert.match(card, /!paused && <p id="ai-jarvis-in-use"/);
+  assert.match(card, /disabled=\{paused\}/);
   assert.match(card, /refusalLine\(e, text\) \?\? saveErrorLine\(e, text\)/, 'its own refusals are worded in both languages');
   assert.doesNotMatch(card, /<select|access_token|Bearer/);
   // Written Chinese, never colloquial Cantonese.
