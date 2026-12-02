@@ -3,7 +3,7 @@ import {
   planReserve, planSettle, planSweep,
 } from './credits';
 import type {
-  CreditState, Deduction, DisputeEvent, DisputeRecord, DisputeStatus, Flag, HistoryEntry, Lot, Mutation, Notice, Purchase,
+  CreditState, Deduction, DisputeEvent, DisputeRecord, DisputeStatus, Flag, HistoryEntry, KnownCost, Lot, Mutation, Notice, Purchase,
   RefundRecord, Reservation, ReserveRequest, Split,
 } from './credits';
 
@@ -141,8 +141,19 @@ function reservationFromRow(row: Row): Reservation {
     requestId: row.requestId, createdAt: row.createdAt, periodKey: row.periodKey, allowanceMicros: row.allowanceMicros,
     holds: (row.holds as Row[]).map(hold => ({ lotId: hold.lotId, micros: hold.micros })), totalMicros: row.totalMicros,
     workload: row.workload, modelId: row.modelId, requestBytes: row.requestBytes, maxTokens: row.maxTokens, appVersion: row.appVersion ?? null,
+    ...(row.knownCost ? { knownCost: knownCostFromRow(row.knownCost) } : {}),
   };
 }
+
+function knownCostFromRow(row: Row): KnownCost {
+  return {
+    modelId: row.modelId, region: row.region, inputTokens: row.inputTokens, outputTokens: row.outputTokens,
+    costMicros: row.costMicros, billedMicros: row.billedMicros, status: row.status, latencyMs: row.latencyMs,
+  };
+}
+
+/** A hold's row. `due` and `dueAt` put it in the index the sweep reads. */
+const reservationRow = (userId: string, reservation: Reservation): Row => ({ pk: userPk(userId), sk: reservationSk(reservation.requestId), userId, ...reservation, due: 'res', dueAt: reservation.createdAt });
 
 export function stateFromRows(rows: Row[]): CreditState {
   const state: CreditState = { version: 0, debtMicros: 0, disputes: [], lots: [], reservations: [] };
@@ -202,8 +213,7 @@ export function mutationItems(table: string, userId: string, version: number, mu
     if (created && lot.paymentIntentId) items.push({ Put: { TableName: table, Item: { pk: paymentPk(lot.paymentIntentId), sk: 'lot', userId, lotId: lot.lotId }, ...fresh } });
   }
   if (mutation.reserve) {
-    const reservation = mutation.reserve;
-    items.push({ Put: { TableName: table, Item: { pk, sk: reservationSk(reservation.requestId), userId, ...reservation, due: 'res', dueAt: reservation.createdAt }, ...fresh } });
+    items.push({ Put: { TableName: table, Item: reservationRow(userId, mutation.reserve), ...fresh } });
   }
   for (const requestId of mutation.release) items.push({ Delete: { TableName: table, Key: { pk, sk: reservationSk(requestId) }, ConditionExpression: 'attribute_exists(pk)' } });
   for (const entry of mutation.history) items.push({ Put: { TableName: table, Item: { pk, sk: `h#${entry.at}#${entry.kind}#${entry.ref}`, userId, ...entry } } });
@@ -303,6 +313,24 @@ export function settleCredit(store: CreditStore, userId: string, requestId: stri
   });
 }
 
+/**
+ * Keeps the real cost of a finished request with its hold, for when the settlement could not be written. The sweep
+ * then settles the hold at this cost and not at an estimate. False when the hold is gone (it was settled after all).
+ *
+ * One conditional write of the hold's own row, with no account version: a hold's row is created once and then only
+ * deleted, so there is nothing for this to overwrite, and a settlement that failed because the account row was busy
+ * does not make this fail too.
+ */
+export async function keepKnownCost(store: CreditStore, userId: string, reservation: Reservation, knownCost: KnownCost): Promise<boolean> {
+  try {
+    await store.db.put({ TableName: store.table, Item: reservationRow(userId, { ...reservation, knownCost }), ConditionExpression: 'attribute_exists(pk)' });
+    return true;
+  } catch (error) {
+    if (!isConditionFailed(error)) throw error;
+    return false;
+  }
+}
+
 /** Gives back a hold for a request that was never billed. */
 export function releaseCredit(store: CreditStore, userId: string, requestId: string, now: Date): Promise<void> {
   return mutate<void>(store, userId, state => ({ mutation: planRelease(state, requestId, now), result: undefined }));
@@ -310,7 +338,8 @@ export function releaseCredit(store: CreditStore, userId: string, requestId: str
 
 /**
  * Resolves a stale hold. `estimate` gives the amount to charge and the writes that record it, from the hold's
- * own metadata. Null when the hold is gone or not stale.
+ * own metadata: an estimate, or the real cost when the hold carries it (`knownCost`; the ledger then charges
+ * that cost whatever `billedMicros` says). Null when the hold is gone or not stale.
  *
  * When those writes are refused by their own condition, the request's usage row exists already. The request is
  * then not charged again: the hold is released without them, the founder is flagged, and the answer is

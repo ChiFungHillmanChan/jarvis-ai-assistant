@@ -15,7 +15,8 @@ const ROUTES: Record<string, string> = { GetCommand: 'get', QueryCommand: 'query
 DynamoDBDocumentClient.from = () => ({ send: (command: any) => (db as any)[ROUTES[command.constructor.name]](command.input) });
 Object.assign(process.env, { AI_CREDITS_TABLE: 'credits', AI_USAGE_TABLE: 'usage', AI_PERIOD_TABLE: 'period', AI_CONFIG_TABLE: 'config', ENV: 'test' });
 
-const { MAX_PAGES, PAGE, expireDue, handler, staleAbsorbedMax, staleCharge, sweepStale } = loadTs('lambda/ai-proxy/maintenance.ts');
+const { MAX_PAGES, PAGE, expireDue, handler, knownCharge, staleAbsorbedMax, staleCharge, sweepStale } = loadTs('lambda/ai-proxy/maintenance.ts');
+const { fundedWrites, knownCost } = loadTs('lambda/ai-proxy/store.ts');
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
 const { STALE_RESERVATION_MS } = loadTs('lambda/ai-proxy/credits.ts');
 const store = loadTs('lambda/ai-proxy/credit-store.ts');
@@ -73,6 +74,73 @@ test('the estimate of a stale hold goes to the allowance first, as a settlement 
   const [row] = db.all('usage');
   assert.deepEqual([row.billedMicros, row.allowanceMicros, row.topupMicros], [360, 100, 260]);
   assert.equal(db.item('period', { userId: 'u1', periodKey: 'm2026-12' }).billedMicros, 100);
+});
+
+// ---- A request that finished but could not be settled: its real cost is with the hold (review M-n) ----
+
+/** What the proxy records for a finished request. `ts` is the hold's time, as in the proxy. */
+const finished = (userId: string, requestId: string, over: Record<string, unknown> = {}) => ({
+  userId, requestId, ts: start.toISOString(), periodKey: 'm2026-12', workload: 'chat', modelId: 'deepseek.v3.2', region: 'ap-northeast-1',
+  inputTokens: 1_234, outputTokens: 567, costMicros: 20_500, billedMicros: 41_000, status: 'ok', latencyMs: 812, appVersion: '0.6.0', ...over,
+});
+
+test('a stale hold that carries its real cost is charged exactly that, not an estimate: the same rows a settlement would have written, and no flag', async () => {
+  db = tables();
+  for (const userId of ['u1', 'u2']) { await buy(userId, `cs_${userId}`); await hold(userId, 'r1', start); }
+  // u1: the proxy could not settle and kept the real cost on the hold. The model that answered was the fallback, not the one held for.
+  const [reservation] = (await store.loadState(ledger(), 'u1')).reservations;
+  assert.equal(await store.keepKnownCost(ledger(), 'u1', reservation, knownCost(finished('u1', 'r1'))), true);
+  // u2: the same request, settled by the proxy as usual.
+  const record = finished('u2', 'r1');
+  await store.settleCredit(ledger(), 'u2', 'r1', record.billedMicros, later(2_000), (split: any, e8: number) => fundedWrites(TABLES, record, split, e8, DEFAULT_CONFIG.hkdPerUsdE4, null));
+
+  // Not before the hold is stale.
+  assert.deepEqual(await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, later(STALE_RESERVATION_MS - 1)), { swept: 0, failed: 0 });
+  assert.equal((await store.loadState(ledger(), 'u1')).lots[0].remainingMicros, 6_410_256);
+  assert.deepEqual(await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, later(STALE_RESERVATION_MS)), { swept: 1, failed: 0 });
+
+  const [swept, settled] = [await store.loadState(ledger(), 'u1'), await store.loadState(ledger(), 'u2')];
+  assert.deepEqual([swept.reservations, swept.lots[0].remainingMicros, swept.debtMicros], [[], 6_410_256 - 41_000, 0]);
+  assert.equal(swept.lots[0].remainingMicros, settled.lots[0].remainingMicros);
+  const same = (row: any) => { const { userId, expiresAt, ...rest } = row; return rest; };
+  const usageOf = (userId: string) => db.all('usage').filter((row: any) => row.userId === userId);
+  assert.deepEqual(usageOf('u1').map(same), usageOf('u2').map(same));
+  const [row] = usageOf('u1');
+  assert.deepEqual([row.modelId, row.inputTokens, row.outputTokens, row.costMicros, row.billedMicros, row.topupMicros, row.status, row.latencyMs, row.creditCentsE8], ['deepseek.v3.2', 1_234, 567, 20_500, 41_000, 41_000, 'ok', 812, 41_000 * 78_000]);
+  assert.equal(row.estimated, false);
+  assert.ok(!('absorbedMaxMicros' in row));
+  assert.deepEqual(same(db.item('period', { userId: 'u1', periodKey: 'm2026-12' })), same(db.item('period', { userId: 'u2', periodKey: 'm2026-12' })));
+  // Nothing was estimated, so there is nothing for the founder to look at.
+  assert.deepEqual(flagsOf(), []);
+  // A second run finds nothing.
+  assert.deepEqual(await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, later(STALE_RESERVATION_MS + 60_000)), { swept: 0, failed: 0 });
+  assert.equal(db.all('usage').length, 2);
+});
+
+test('the kept real cost is charged as a settlement would charge it: allowance first, then the lot, and never more from the lot than was held', async () => {
+  db = tables();
+  await buy('u1', 'cs_a');
+  await hold('u1', 'r1', start, { allowanceMicros: 30_000, lotMicros: 5_000 });
+  const [reservation] = (await store.loadState(ledger(), 'u1')).reservations;
+  await store.keepKnownCost(ledger(), 'u1', reservation, knownCost(finished('u1', 'r1')));
+  await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, later(STALE_RESERVATION_MS));
+  // 41,000 billed: 30,000 from the allowance and 5,000 from the hold. The 6,000 beyond the hold goes where a
+  // settlement puts it for a request admitted with allowance left: on the allowance, never on the lot.
+  const [row] = db.all('usage');
+  assert.deepEqual([row.billedMicros, row.allowanceMicros, row.topupMicros, row.unfundedMicros, row.debtMicros, row.estimated], [41_000, 36_000, 5_000, 0, 0, false]);
+  assert.equal(db.item('period', { userId: 'u1', periodKey: 'm2026-12' }).billedMicros, 36_000);
+  assert.equal((await store.loadState(ledger(), 'u1')).lots[0].remainingMicros, 6_410_256 - 5_000);
+  assert.deepEqual(flagsOf(), []);
+});
+
+test('the usage record of a kept real cost takes its usage from what was kept and the rest from the hold', () => {
+  const reservation = { requestId: 'r1', createdAt: start.toISOString(), periodKey: 'm2026-12', allowanceMicros: 0, holds: [], totalMicros: 9, workload: 'summarize', modelId: 'qwen.qwen3-32b-v1:0', requestBytes: 1, maxTokens: 1, appVersion: null };
+  const kept = knownCost(finished('u9', 'r1', { status: 'error' }));
+  assert.deepEqual(kept, { modelId: 'deepseek.v3.2', region: 'ap-northeast-1', inputTokens: 1_234, outputTokens: 567, costMicros: 20_500, billedMicros: 41_000, status: 'error', latencyMs: 812 });
+  assert.deepEqual(knownCharge('u9', reservation, kept), {
+    userId: 'u9', requestId: 'r1', ts: start.toISOString(), periodKey: 'm2026-12', workload: 'summarize', modelId: 'deepseek.v3.2', region: 'ap-northeast-1',
+    inputTokens: 1_234, outputTokens: 567, costMicros: 20_500, billedMicros: 41_000, status: 'error', latencyMs: 812, appVersion: null,
+  });
 });
 
 test('a hold for a model that is no longer priced is estimated at the dearest input price', () => {

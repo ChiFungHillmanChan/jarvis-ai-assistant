@@ -7,7 +7,7 @@ import { creditStore } from './credit-db';
 import { expireLots, expiredLots, reservationsBefore, sweepReservation } from './credit-store';
 import type { CreditStore, DuePage } from './credit-store';
 import { STALE_RESERVATION_MS } from './credits';
-import type { Reservation } from './credits';
+import type { KnownCost, Reservation } from './credits';
 import { billedMicros, costMicros, maxBilledMicros, staleHoldUsage } from './pricing';
 import { fundedWrites } from './store';
 
@@ -19,6 +19,8 @@ import { fundedWrites } from './store';
  *           this job only makes the ledger say so.
  *   sweep   every 15 minutes: resolves holds left by requests that crashed or timed out. The request may
  *           have been billed by AWS, so it is charged an estimate and flagged; the rest of the hold is released.
+ *           A hold that carries its request's real cost (the request finished, the settlement could not be
+ *           written) is settled at that cost instead: no estimate and no flag.
  *
  * Logs carry counts only.
  */
@@ -46,6 +48,19 @@ export function staleCharge(userId: string, reservation: Reservation, config: Ai
 }
 
 /**
+ * The usage record of a request that finished but whose settlement could not be written: its real usage, as the
+ * proxy kept it with the hold. Charged exactly, and not marked as an estimate.
+ */
+export function knownCharge(userId: string, reservation: Reservation, known: KnownCost): UsageRecord {
+  return {
+    userId, requestId: reservation.requestId, ts: reservation.createdAt, periodKey: reservation.periodKey,
+    workload: reservation.workload as Workload, modelId: known.modelId, region: known.region,
+    inputTokens: known.inputTokens, outputTokens: known.outputTokens, costMicros: known.costMicros, billedMicros: known.billedMicros,
+    status: known.status, latencyMs: known.latencyMs, appVersion: reservation.appVersion,
+  };
+}
+
+/**
  * The most JARVIS may have absorbed by charging a stale hold only its estimate: the most the request could have
  * been billed, at today's prices, less what was charged. An upper bound: what the model really produced is unknown.
  */
@@ -68,6 +83,10 @@ export async function sweepStale(store: CreditStore, tables: Tables, config: AiC
     for (const { userId, id } of due.items) {
       try {
         const resolved = await sweepReservation(store, userId, id, now, reservation => {
+          if (reservation.knownCost) {
+            const record = knownCharge(userId, reservation, reservation.knownCost);
+            return { billedMicros: record.billedMicros, absorbedMaxMicros: 0, extra: (charged, creditCentsE8) => fundedWrites(tables, record, charged, creditCentsE8, config.hkdPerUsdE4, null) };
+          }
           const record = staleCharge(userId, reservation, config);
           const absorbedMaxMicros = staleAbsorbedMax(reservation, config, record.billedMicros);
           return { billedMicros: record.billedMicros, absorbedMaxMicros, extra: (charged, creditCentsE8) => fundedWrites(tables, record, charged, creditCentsE8, config.hkdPerUsdE4, { absorbedMaxMicros }) };

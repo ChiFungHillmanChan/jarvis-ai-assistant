@@ -6,9 +6,9 @@ import type { AiConfig, CatalogEntry, Workload } from './config';
 import { MAX_IN_FLIGHT } from './converse';
 import type { BedrockInput, Deps, UsageRecord } from './converse';
 import { creditStore } from './credit-db';
-import { loadState, releaseCredit, reserveCredit, settleCredit } from './credit-store';
+import { keepKnownCost, loadState, releaseCredit, reserveCredit, settleCredit } from './credit-store';
 import type { TransactItem } from './credit-store';
-import type { Split } from './credits';
+import type { KnownCost, Split } from './credits';
 import { autoTrialPut, autoTrialSlotUpdate } from './entitlement';
 import type { Grant, GrantItem } from './entitlement';
 import { writeDailyAlarmMetric, writeGlobalCeilingMetric, writeLog } from './log';
@@ -126,6 +126,14 @@ export function usageItem(record: UsageRecord): Record<string, unknown> {
     latencyMs: record.latencyMs,
     appVersion: record.appVersion,
     expiresAt: Math.floor(Date.parse(record.ts) / 1000) + USAGE_TTL_DAYS * 86_400,
+  };
+}
+
+/** What is kept of a usage record when its settlement could not be written: the fields its hold does not have already. */
+export function knownCost(record: UsageRecord): KnownCost {
+  return {
+    modelId: record.modelId, region: record.region, inputTokens: record.inputTokens, outputTokens: record.outputTokens,
+    costMicros: record.costMicros, billedMicros: record.billedMicros, status: record.status, latencyMs: record.latencyMs,
   };
 }
 
@@ -332,6 +340,7 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
       settle: (record, hkdPerUsdE4, now) => settleCredit(credits, record.userId, record.requestId, record.billedMicros, now,
         (split, creditCentsE8) => fundedWrites(usageTables, record, split, creditCentsE8, hkdPerUsdE4, null)),
       release: (userId, requestId, now) => releaseCredit(credits, userId, requestId, now),
+      keepCost: async (reservation, record) => { await keepKnownCost(credits, record.userId, reservation, knownCost(record)); },
     },
     log: writeLog,
     dailyAlarm: userHash => writeDailyAlarmMetric(userHash, alarmEnv),

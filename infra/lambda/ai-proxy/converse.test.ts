@@ -895,7 +895,7 @@ test('nothing follows done or error, even when the work after the last event is 
 
 // ---- top-up credit ----
 
-const { fundedWrites } = loadTs('lambda/ai-proxy/store.ts');
+const { fundedWrites, knownCost } = loadTs('lambda/ai-proxy/store.ts');
 const creditStore = loadTs('lambda/ai-proxy/credit-store.ts');
 const { maxBilledMicros } = loadTs('lambda/ai-proxy/pricing.ts');
 const require = createRequire(import.meta.url);
@@ -919,6 +919,7 @@ function creditFixture(lots: [string, number, string][] = [], account: Record<st
     settle: (record: any, rate: number, at: Date) => creditStore.settleCredit(store, record.userId, record.requestId, record.billedMicros, at,
       (split: any, creditCentsE8: number) => fundedWrites({ usage: 'usage', period: 'period' }, record, split, creditCentsE8, rate, null)),
     release: (userId: string, requestId: string, at: Date) => creditStore.releaseCredit(store, userId, requestId, at),
+    keepCost: async (reservation: any, record: any) => { await creditStore.keepKnownCost(store, record.userId, reservation, knownCost(record)); },
   };
   const lot = (lotId: string) => db.item('credits', { pk: 'user#u1', sk: `a#lot#${lotId}` });
   const holds = () => db.all('credits').filter((row: any) => row.sk.startsWith('a#res#'));
@@ -1064,7 +1065,7 @@ test('a reply cut off mid-stream is billed for what was streamed, from the hold'
   assert.deepEqual(fixture.holds(), []);
 });
 
-test('a settlement that cannot be written leaves the hold for the sweep and reports the failure', async () => {
+test('a settlement that cannot be written leaves the hold for the sweep, with the real cost kept on it, and reports the failure', async () => {
   const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
   let attempts = 0;
   const { deps, calls } = fakeDeps({ ...TOPUP_ONLY, credits: { ...fixture.credits, settle: async () => { attempts++; throw new Error('SECRET-SETTLE'); } } });
@@ -1074,9 +1075,48 @@ test('a settlement that cannot be written leaves the hold for the sweep and repo
   assert.equal(out.events.at(-1).type, 'done', 'the reply was already served');
   assert.equal(calls.logs[0].meterFailed, true);
   assert.ok(!JSON.stringify(calls.logs).includes('SECRET'));
-  // Not released: releasing would make the request free. The sweep charges an estimate and flags it.
-  assert.deepEqual(fixture.holds().map((row: any) => row.totalMicros), [MAX_COST]);
+  // Not released: releasing would make the request free. Nothing is charged yet.
+  const [hold] = fixture.holds();
+  assert.equal(fixture.holds().length, 1);
+  assert.equal(hold.totalMicros, MAX_COST);
   assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256);
+  assert.deepEqual(fixture.db.all('usage'), []);
+  // The hold now carries what the request really used, so the sweep charges exactly that and not an estimate.
+  assert.deepEqual({ ...hold.knownCost, latencyMs: 0 }, { modelId: 'qwen.qwen3-32b-v1:0', region: 'ap-northeast-1', inputTokens: 1000, outputTokens: 500, costMicros: 545, billedMicros: BILLED, status: 'ok', latencyMs: 0 });
+  // Still the same hold, in the index the sweep reads, and the account row was not touched.
+  const { knownCost: kept, ...rest } = hold;
+  assert.deepEqual(Object.keys(rest).sort(), ['allowanceMicros', 'appVersion', 'createdAt', 'due', 'dueAt', 'holds', 'maxTokens', 'modelId', 'periodKey', 'pk', 'requestBytes', 'requestId', 'sk', 'totalMicros', 'userId', 'workload']);
+  assert.deepEqual([rest.due, rest.dueAt], ['res', rest.createdAt]);
+  assert.equal(fixture.db.item('credits', { pk: 'user#u1', sk: 'a#acct' }).version, 2, 'one write for the hold, none for keeping the cost');
+  // Counts, amounts and ids only: nothing of the request or the reply.
+  assert.ok(!JSON.stringify(hold).includes('"hi"') && !JSON.stringify(hold).includes('答案') && !JSON.stringify(hold).includes('SECRET'));
+});
+
+test('the real cost is kept only when the settlement failed twice, is tried twice itself, and a request is never failed for it', async () => {
+  // Settled at the first or the second attempt: nothing is kept.
+  for (const failures of [0, 1]) {
+    const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+    let attempts = 0;
+    let kept = 0;
+    const settle = async (...args: any[]) => { if (attempts++ < failures) throw new Error('down'); return (fixture.credits.settle as any)(...args); };
+    const { deps } = fakeDeps({ ...TOPUP_ONLY, credits: { ...fixture.credits, settle, keepCost: async () => { kept++; } } });
+    await converse(deps, caller, body(), fakeSink().sink);
+    assert.deepEqual([kept, fixture.holds().length, fixture.lot('cs_a').remainingMicros], [0, 0, 6_410_256 - BILLED], `failures ${failures}`);
+  }
+  // Keeping the cost fails once: tried again. Fails twice: the hold stays as it was, and the sweep will charge an estimate.
+  for (const failures of [1, 2]) {
+    const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+    let tries = 0;
+    const keepCost = async (...args: any[]) => { if (tries++ < failures) throw new Error('SECRET-KEEP'); return (fixture.credits.keepCost as any)(...args); };
+    const { deps, calls } = fakeDeps({ ...TOPUP_ONLY, credits: { ...fixture.credits, settle: async () => { throw new Error('down'); }, keepCost } });
+    const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.events.at(-1).type, 'done', `failures ${failures}`);
+    assert.equal(tries, 2, `failures ${failures}`);
+    assert.equal(calls.logs[0].meterFailed, true);
+    assert.ok(!JSON.stringify(calls.logs).includes('SECRET'));
+    assert.deepEqual(fixture.holds().map((row: any) => [row.totalMicros, row.knownCost?.billedMicros]), [[MAX_COST, failures === 1 ? BILLED : undefined]], `failures ${failures}`);
+  }
 });
 
 test('a settlement whose first attempt was written but not acknowledged is not written twice', async () => {

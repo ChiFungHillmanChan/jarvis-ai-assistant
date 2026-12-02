@@ -5,7 +5,7 @@ import { createFakeDynamo } from '../../test-support/fake-dynamo.cjs';
 
 const {
   CreditBusyError, CreditTooLargeError, CreditWriteRejectedError, DUE_INDEX, MAX_TRANSACTION_ITEMS, PENDING_TTL_DAYS, applyRefund, clearPending, closeDispute,
-  expireLots, expiredLots, failRefund, findLot, holdPending, loadState, markRefundFailed, mutate, mutationItems, openDispute, pendingFor, putFlag, readHistory,
+  expireLots, expiredLots, failRefund, findLot, holdPending, keepKnownCost, loadState, markRefundFailed, mutate, mutationItems, openDispute, pendingFor, putFlag, readHistory,
   readNotices, readRefund, recordPurchase, releaseCredit, reservationsBefore, reserveCredit, settleCredit, sweepReservation,
 } = loadTs('lambda/ai-proxy/credit-store.ts');
 const { EMPTY_STATE, STALE_RESERVATION_MS, spendableMicros } = loadTs('lambda/ai-proxy/credits.ts');
@@ -314,6 +314,8 @@ test('every row the ledger writes holds ids, amounts and times only', async () =
   await openDispute(store, 'u1', { disputeId: 'dp_1', lotId: 'cs_b', hkdCents: 5_000 }, later(4_000));
   await putFlag(store, null, { kind: 'payment_mismatch', ref: 'cs_odd', at: now.toISOString(), details: { sessionId: 'cs_odd' } });
   await failRefund(store, 'u1', 're_1', 'failed', later(5_000));
+  const [held] = (await loadState(store, 'u1')).reservations;
+  await keepKnownCost(store, 'u1', held, { modelId: 'deepseek.v3.2', region: 'ap-northeast-1', inputTokens: 10, outputTokens: 20, costMicros: 30, billedMicros: 60, status: 'ok', latencyMs: 5 });
   const allowed = new Set([
     'pk', 'sk', 'userId', 'version', 'debtMicros', 'disputes', 'due', 'dueAt',
     'lotId', 'paymentIntentId', 'hkdPaidCents', 'rateE4', 'usdMicros', 'remainingMicros', 'refundedCents', 'refundedMicros', 'unrefundedCents', 'expiredMicros',
@@ -321,10 +323,13 @@ test('every row the ledger writes holds ids, amounts and times only', async () =
     'requestId', 'createdAt', 'periodKey', 'allowanceMicros', 'holds', 'totalMicros', 'workload', 'modelId', 'requestBytes', 'maxTokens', 'appVersion',
     'kind', 'at', 'ref', 'hkdCents', 'sourceId', 'takenHkdCents', 'debtHkdCents', 'details',
     'refundId', 'countedCents', 'reusedCents', 'fromLotMicros', 'fromExpiredMicros', 'fromOtherLotsMicros', 'appliedAt', 'failedAt',
-    'disputeId', 'status', 'openedAt', 'closedAt', 'id', 'heldAt', 'purgeAt',
+    'disputeId', 'status', 'openedAt', 'closedAt', 'id', 'heldAt', 'purgeAt', 'knownCost',
   ]);
   const seen = new Set(db.all(TABLE).flatMap((row: any) => Object.keys(row)));
   assert.deepEqual([...seen].filter(name => !allowed.has(name as string)), []);
+  // What is kept of a request that could not be settled: the model, the region, counts, amounts and a status.
+  const kept = db.all(TABLE).filter((row: any) => row.knownCost).map((row: any) => Object.keys(row.knownCost).sort());
+  assert.deepEqual(kept, [['billedMicros', 'costMicros', 'inputTokens', 'latencyMs', 'modelId', 'outputTokens', 'region', 'status']]);
   // Only rows waiting for a lot ever expire by themselves: no money row carries the table's TTL attribute.
   assert.deepEqual(db.all(TABLE).filter((row: any) => row.purgeAt !== undefined).map((row: any) => row.sk), ['pending#dispute_opened#dp_0']);
 });
@@ -390,6 +395,46 @@ test('rows written before the removed-but-not-refunded amount was kept read as n
   assert.deepEqual([(await readRefund(store, 'u1', 're_1')).countedCents, (await readRefund(store, 'u1', 're_1')).reusedCents], [2_000, 0]);
   await failRefund(store, 'u1', 're_1', 'failed', later(2_000));
   assert.equal((await loadState(store, 'u1')).lots[0].unrefundedCents, 2_000);
+});
+
+// ---- The real cost of a request that could not be settled is kept with its hold (review M-n) ----
+
+test('the real cost is written onto the hold that exists, without touching the account row, and is read back with the hold', async () => {
+  const { db, store } = setup();
+  const KNOWN = { modelId: 'deepseek.v3.2', region: 'ap-northeast-1', inputTokens: 1_234, outputTokens: 567, costMicros: 20_500, billedMicros: 41_000, status: 'ok', latencyMs: 812 };
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  const reserved = await reserveCredit(store, 'u1', request(), later(1_000));
+  const before = db.item(TABLE, { pk: 'user#u1', sk: 'a#res#r1' });
+  const version = (await loadState(store, 'u1')).version;
+  assert.equal(await keepKnownCost(store, 'u1', reserved.reservation, KNOWN), true);
+  assert.deepEqual(db.item(TABLE, { pk: 'user#u1', sk: 'a#res#r1' }), { ...before, knownCost: KNOWN });
+  const state = await loadState(store, 'u1');
+  assert.deepEqual(state.reservations, [{ ...reserved.reservation, knownCost: KNOWN }]);
+  assert.equal(state.version, version);
+  // One plain write that requires the hold to exist; no transaction.
+  const last = db.log.at(-1 - db.log.slice().reverse().findIndex((entry: any) => entry.kind === 'Put'));
+  assert.deepEqual([last.kind, last.input.ConditionExpression], ['Put', 'attribute_exists(pk)']);
+  // The hold is still found by the sweep's index, and still holds its credit.
+  assert.deepEqual((await reservationsBefore(store, later(2_000), 10, null)).items, [{ userId: 'u1', id: 'r1' }]);
+  assert.equal(spendableMicros(state, later(2_000)), 6_410_256 - 100_000);
+  // A hold without a kept cost reads without the field.
+  await reserveCredit(store, 'u1', request({ requestId: 'r2' }), later(3_000));
+  assert.ok(!('knownCost' in (await loadState(store, 'u1')).reservations.find((r: any) => r.requestId === 'r2')));
+});
+
+test('keeping the real cost never brings back a hold that is gone, and a database fault is reported to the caller', async () => {
+  const { db, store } = setup();
+  const KNOWN = { modelId: 'm', region: 'r', inputTokens: 1, outputTokens: 2, costMicros: 3, billedMicros: 6, status: 'ok', latencyMs: 4 };
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  const reserved = await reserveCredit(store, 'u1', request(), later(1_000));
+  db.hooks.failNext = new Error('Synthetic database failure');
+  await assert.rejects(keepKnownCost(store, 'u1', reserved.reservation, KNOWN), /Synthetic/);
+  assert.ok(!('knownCost' in db.item(TABLE, { pk: 'user#u1', sk: 'a#res#r1' })));
+  // The settlement landed after all: the hold is gone and stays gone.
+  await settleCredit(store, 'u1', 'r1', 6, later(2_000), noExtra);
+  assert.equal(await keepKnownCost(store, 'u1', reserved.reservation, KNOWN), false);
+  assert.deepEqual(rowsOf(db, 'a#res#'), []);
+  assert.deepEqual((await loadState(store, 'u1')).reservations, []);
 });
 
 // ---- Which cancelled writes are tried again (review M-a) ----

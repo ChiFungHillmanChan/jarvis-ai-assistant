@@ -819,6 +819,30 @@ test('a stale reservation is resolved by the sweep with an estimate and flagged;
   assert.equal(planSweep(after, 'r1', 1_000, 15_000, at), null);
 });
 
+test('a stale hold that carries its real cost is settled at that cost whatever estimate is offered, with no flag; a fresh one is left alone', () => {
+  const KNOWN = { modelId: 'deepseek.v3.2', region: 'ap-northeast-1', inputTokens: 1_234, outputTokens: 567, costMicros: 20_500, billedMicros: 41_000, status: 'ok', latencyMs: 812 };
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = apply(state, planReserve(state, request({ lotMicros: 500_000, allowanceMicros: 0 }), now).mutation);
+  const known = { ...state, reservations: [{ ...state.reservations[0], knownCost: KNOWN }] };
+  assert.equal(planSweep(known, 'r1', 1_000, 15_000, later(STALE_RESERVATION_MS - 1)), null);
+  const at = later(STALE_RESERVATION_MS);
+  const swept = planSweep(known, 'r1', 1_000, 15_000, at);
+  // Exactly what a settlement at 41,000 writes: the same split, the same HK$ value, the same mutation.
+  const settled = planSettle(known, 'r1', 41_000, at);
+  assert.deepEqual(swept.split, { allowanceMicros: 0, topupMicros: 41_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 41_000 }] });
+  assert.deepEqual([swept.split, swept.creditCentsE8, swept.mutation], [settled.split, settled.creditCentsE8, settled.mutation]);
+  assert.deepEqual(swept.mutation.flags, []);
+  assert.equal(swept.reservation.knownCost.billedMicros, 41_000);
+  const after = apply(known, swept.mutation);
+  assert.deepEqual([after.reservations, after.lots[0].remainingMicros], [[], 6_410_256 - 41_000]);
+  // The same hold without the kept cost is charged the estimate and flagged.
+  assert.deepEqual([planSweep(state, 'r1', 1_000, 15_000, at).split.topupMicros, planSweep(state, 'r1', 1_000, 15_000, at).mutation.flags.map((f: any) => f.kind)], [1_000, ['stale_reservation']]);
+  // A real cost above the hold is capped by the hold, as at settlement; the rest is absorbed and flagged as such.
+  const dear = { ...state, reservations: [{ ...state.reservations[0], knownCost: { ...KNOWN, billedMicros: 600_000 } }] };
+  const capped = planSweep(dear, 'r1', 1_000, 15_000, at);
+  assert.deepEqual([capped.split.topupMicros, capped.split.unfundedMicros, capped.mutation.flags.map((f: any) => f.kind)], [500_000, 100_000, ['unfunded_spend']]);
+});
+
 test('a stale hold whose request is already recorded is released whole, uncharged and flagged; a fresh or unknown one is left alone', () => {
   let state = buy(EMPTY_STATE, 'cs_a', 50);
   state = apply(state, planReserve(state, request({ lotMicros: 500_000 }), now).mutation);

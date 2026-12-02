@@ -115,6 +115,21 @@ export interface Lot {
 export interface Hold { lotId: string; micros: number }
 
 /** Credit held for one request in flight. It holds request metadata only: never a prompt or a reply. */
+/**
+ * What a request really used, kept with its hold when the settlement could not be written, so that the sweep
+ * charges this and not an estimate. Counts, amounts and ids only.
+ */
+export interface KnownCost {
+  modelId: string;
+  region: string;
+  inputTokens: number;
+  outputTokens: number;
+  costMicros: number;
+  billedMicros: number;
+  status: 'ok' | 'error';
+  latencyMs: number;
+}
+
 export interface Reservation {
   requestId: string;
   createdAt: string;
@@ -129,6 +144,8 @@ export interface Reservation {
   requestBytes: number;
   maxTokens: number;
   appVersion: string | null;
+  /** Set only when the request finished and its settlement could not be written. */
+  knownCost?: KnownCost;
 }
 
 export interface CreditState {
@@ -625,6 +642,8 @@ export function planSweep(state: CreditState, requestId: string, estimatedMicros
   const reservation = state.reservations.find(r => r.requestId === requestId);
   if (!reservation || !isStale(reservation, now)) return null;
   whole(absorbedMaxMicros, 'absorbedMaxMicros');
+  // The request finished and its real cost was kept: it is settled at that cost, exactly as the proxy would have.
+  if (reservation.knownCost) return { ...planSettle(state, requestId, reservation.knownCost.billedMicros, now)!, reservation };
   const settled = planSettle(state, requestId, estimatedMicros, now)!;
   settled.mutation.flags.push({ kind: 'stale_reservation', ref: requestId, at: now.toISOString(), details: { requestId, heldMicros: reservation.totalMicros, estimatedMicros, absorbedMaxMicros, createdAt: reservation.createdAt } });
   return { ...settled, reservation };

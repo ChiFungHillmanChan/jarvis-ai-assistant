@@ -93,6 +93,11 @@ export interface CreditDeps {
   settle(record: UsageRecord, hkdPerUsdE4: number, now: Date): Promise<Split | null>;
   /** Gives back the hold of a request that was not billed. */
   release(userId: string, requestId: string, now: Date): Promise<void>;
+  /**
+   * Keeps the request's real usage with its hold when the settlement could not be written, so that the sweep
+   * charges exactly this later. Counts, amounts and ids only.
+   */
+  keepCost(reservation: Reservation, record: UsageRecord): Promise<void>;
 }
 
 export interface Deps {
@@ -267,7 +272,8 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
         fromAllowance = billed;
         if (held) {
           // One transaction debits the lots, frees the rest of the hold and writes the usage row and the counters.
-          // If it cannot be written the hold stays, and the sweep charges an estimate for it later.
+          // If it cannot be written the hold stays, with the real cost kept on it, and the sweep settles it at that
+          // cost later. Only when the cost cannot be kept either does the sweep charge an estimate.
           const reservation = held;
           const settle = async () => {
             const split = await deps.credits.settle(record, config.hkdPerUsdE4, deps.now());
@@ -277,7 +283,13 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
           try {
             await settle();
           } catch {
-            try { await settle(); } catch { entry.meterFailed = true; }
+            try {
+              await settle();
+            } catch {
+              entry.meterFailed = true;
+              const keep = () => deps.credits.keepCost(reservation, record);
+              try { await keep(); } catch { try { await keep(); } catch { /* the sweep charges an estimate */ } }
+            }
           }
           held = null;
         } else {
