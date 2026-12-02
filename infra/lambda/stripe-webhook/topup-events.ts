@@ -1,6 +1,6 @@
 import type Stripe from 'stripe';
 import {
-  CreditTooLargeError, applyRefund, clearPending, closeDispute, failRefund, findLot, holdPending, openDispute, pendingFor, putFlag,
+  CreditTooLargeError, applyRefund, clearPending, closeDispute, failRefund, findLot, holdPending, markRefundFailed, openDispute, pendingFor, putFlag,
   recordPurchase,
 } from '../ai-proxy/credit-store';
 import type { CreditStore, Pending } from '../ai-proxy/credit-store';
@@ -124,9 +124,11 @@ async function refundEvent(refund: Stripe.Refund, now: Date): Promise<void> {
     return;
   }
   if (step !== 'failed') return;
-  // A refund that did not go through. If it was waiting for its lot it is dropped. If its credit was already taken
-  // back, the money stayed with JARVIS but the credit has not returned to the user: the user gets a notice, the
-  // founder a flag, and the founder decides. Nothing is given back here.
+  // A refund that did not go through. First it is remembered as failed, so that a succeeded report of it that
+  // arrives late (or is still waiting for its lot) is never applied. If it was waiting for its lot it is dropped.
+  // If its credit was already taken back, the money stayed with JARVIS but the credit has not returned to the
+  // user: the user gets a notice, the founder a flag, and the founder decides. Nothing is given back here.
+  await markRefundFailed(store, paymentIntentId, refund.id, String(refund.status), now);
   const target = await findLot(store, paymentIntentId);
   if (!target) {
     await clearPending(store, paymentIntentId, { kind: 'refund', id: refund.id, hkdCents: refund.amount });

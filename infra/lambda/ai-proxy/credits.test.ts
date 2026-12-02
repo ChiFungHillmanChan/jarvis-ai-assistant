@@ -4,7 +4,7 @@ import { loadTs } from '../../test-support/load-ts.cjs';
 
 const {
   EMPTY_STATE, STALE_RESERVATION_MS, addMonths, admit, balanceMicros, formatHkd, formatRate, hkdCentsToMicros, isExpired, lotStatus,
-  microsToHkdCents, planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRelease,
+  microsToHkdCents, planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRefundSkipped, planRelease,
   planReleaseRecorded, planReserve, planSettle, planSweep, spendOrder, spendableMicros,
   beyondHold, holdBesideAllowance, lotRateE4, refundStep, refundTakeable, shortOfHold,
 } = loadTs('lambda/ai-proxy/credits.ts');
@@ -808,6 +808,15 @@ test('a stale hold whose request is already recorded is released whole, uncharge
   assert.equal(planReleaseRecorded(after, 'r1', at), null);
 });
 
+test('a succeeded report of a refund already known to have failed deducts nothing and flags the founder once', () => {
+  const state = buy(EMPTY_STATE, 'cs_a', 50);
+  const deduction = { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 };
+  const mutation = planRefundSkipped(state, deduction, 'failed', false, later(1_000));
+  assert.deepEqual([mutation.lots, mutation.history, mutation.notices, mutation.refund, mutation.debtMicros], [[], [], [], null, 0]);
+  assert.deepEqual(mutation.flags, [{ kind: 'refund_not_applied', ref: 're_1', at: later(1_000).toISOString(), details: { refundId: 're_1', lotId: 'cs_a', status: 'failed', hkdCents: 5_000 } }]);
+  assert.equal(planRefundSkipped(state, deduction, 'failed', true, later(2_000)), null);
+});
+
 test('no planner changes the state it was given', () => {
   const state = buy(buy(EMPTY_STATE, 'cs_a', 50), 'cs_b', 50, later(1_000));
   const held = apply(state, planReserve(state, request({ lotMicros: 7_000_000 }), later(2_000)).mutation);
@@ -820,6 +829,7 @@ test('no planner changes the state it was given', () => {
   planExpiry(held, new Date('2029-01-01T00:00:00.000Z'));
   planReleaseRecorded(held, 'r1', new Date('2029-01-01T00:00:00.000Z'));
   planSweep(held, 'r1', 1_000, 15_000, new Date('2029-01-01T00:00:00.000Z'));
+  planRefundSkipped(held, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 }, 'failed', false, later(3_000));
   planPurchase(held, { lotId: 'cs_c', paymentIntentId: null, hkdPaidCents: 5_000, rateE4: RATE, purchasedAt: now.toISOString(), expiryMonths: 12 }, now);
   assert.equal(JSON.stringify(held), frozen);
 });

@@ -5,7 +5,7 @@ import { createFakeDynamo } from '../../test-support/fake-dynamo.cjs';
 
 const {
   CreditBusyError, CreditTooLargeError, CreditWriteRejectedError, DUE_INDEX, MAX_TRANSACTION_ITEMS, PENDING_TTL_DAYS, applyRefund, clearPending, closeDispute,
-  expireLots, expiredLots, failRefund, findLot, holdPending, loadState, mutate, openDispute, pendingFor, putFlag, readHistory,
+  expireLots, expiredLots, failRefund, findLot, holdPending, loadState, markRefundFailed, mutate, openDispute, pendingFor, putFlag, readHistory,
   readNotices, readRefund, recordPurchase, releaseCredit, reservationsBefore, reserveCredit, settleCredit, sweepReservation,
 } = loadTs('lambda/ai-proxy/credit-store.ts');
 const { EMPTY_STATE, STALE_RESERVATION_MS, spendableMicros } = loadTs('lambda/ai-proxy/credits.ts');
@@ -422,6 +422,43 @@ test('an event is held for its lot only when the lot is really absent; any other
   assert.equal(await holdPending(store, 'pi_cs_a', pending, now), true);
 });
 
+// ---- A failed refund that was never applied (review I4) ----
+
+test('a refund recorded as failed is not applied by a later succeeded report; the founder is flagged once, and the first failure record is kept', async () => {
+  const { db, store, flagged } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  await markRefundFailed(store, 'pi_cs_a', 're_1', 'failed', later(1_000));
+  await markRefundFailed(store, 'pi_cs_a', 're_1', 'canceled', later(2_000));
+  assert.deepEqual(db.item(TABLE, { pk: 'pi#pi_cs_a', sk: 'failed#re_1' }), { pk: 'pi#pi_cs_a', sk: 'failed#re_1', refundId: 're_1', status: 'failed', failedAt: later(1_000).toISOString() });
+  const refund = { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 };
+  assert.equal(await applyRefund(store, 'u1', refund, later(3_000)), false);
+  assert.equal(await applyRefund(store, 'u1', refund, later(4_000)), false);
+  // Recording the failure again does not wipe the note that the founder was told.
+  await markRefundFailed(store, 'pi_cs_a', 're_1', 'failed', later(5_000));
+  assert.equal(await applyRefund(store, 'u1', refund, later(6_000)), false);
+  const state = await loadState(store, 'u1');
+  assert.deepEqual([state.lots[0].remainingMicros, state.lots[0].refundedCents, state.debtMicros], [6_410_256, 0, 0]);
+  assert.deepEqual([rowsOf(db, 'r#'), rowsOf(db, 'n#')], [[], []]);
+  assert.deepEqual(flagged, [{ kind: 'refund_not_applied', ref: 're_1', at: later(3_000).toISOString(), details: { refundId: 're_1', lotId: 'cs_a', status: 'failed', hkdCents: 5_000 } }]);
+  assert.equal(db.item(TABLE, { pk: 'pi#pi_cs_a', sk: 'failed#re_1' }).skippedAt, later(3_000).toISOString());
+  // A lost dispute is not a refund: a failed refund with the same id does not stop its deduction.
+  await markRefundFailed(store, 'pi_cs_a', 'dp_1', 'failed', later(7_000));
+  assert.equal(await applyRefund(store, 'u1', { refundId: 'dp_1', kind: 'dispute_lost', lotId: 'cs_a', hkdCents: 1_000 }, later(8_000)), true);
+});
+
+test('a deduction is written only if no failure is recorded for the refund at that moment: the check is part of the same transaction', async () => {
+  const { db, store } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  behindThePlan(db, () => db.seed(TABLE, { pk: 'pi#pi_cs_a', sk: 'failed#re_1', refundId: 're_1', status: 'failed', failedAt: later(500).toISOString() }));
+  const refund = { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 };
+  await assert.rejects(applyRefund(store, 'u1', refund, later(1_000)), (error: any) => error instanceof CreditWriteRejectedError && error.extraOnly && error.items[0].op === 'ConditionCheck');
+  assert.equal((await loadState(store, 'u1')).lots[0].remainingMicros, 6_410_256);
+  const check = db.log.filter((entry: any) => entry.kind === 'Transact').at(-1).input.TransactItems.at(-1);
+  assert.deepEqual(check, { ConditionCheck: { TableName: TABLE, Key: { pk: 'pi#pi_cs_a', sk: 'failed#re_1' }, ConditionExpression: 'attribute_not_exists(pk)' } });
+  assert.equal(await applyRefund(store, 'u1', refund, later(2_000)), false);
+  assert.equal((await loadState(store, 'u1')).lots[0].remainingMicros, 6_410_256);
+});
+
 // ---- The size of one transaction (review M-i) ----
 
 test('expiry writes one lot per transaction, so any number of expired lots fits', async () => {
@@ -458,8 +495,8 @@ test('a refund that would take credit from more lots than one transaction can wr
   // The refunded lot is spent, and every other lot has US$0.10 left: the refund would need 60 of them.
   for (const row of rowsOf(db, 'a#lot#')) db.seed(TABLE, { ...row, remainingMicros: row.lotId === 'cs_spent' ? 0 : 100_000 });
   const before = [transacts(db), JSON.stringify(db.all(TABLE))];
-  // 1 account + 61 lots + 62 ledger lines + 1 notice + 1 flag + 1 record = 127.
-  await assert.rejects(applyRefund(store, 'u1', { refundId: 're_big', kind: 'refund', lotId: 'cs_spent', hkdCents: 5_000 }, later(100_000)), (error: any) => error instanceof CreditTooLargeError && error.writes === 127);
+  // 1 account + 61 lots + 62 ledger lines + 1 notice + 1 flag + 1 record + 1 check = 128.
+  await assert.rejects(applyRefund(store, 'u1', { refundId: 're_big', kind: 'refund', lotId: 'cs_spent', hkdCents: 5_000 }, later(100_000)), (error: any) => error instanceof CreditTooLargeError && error.writes === 128);
   assert.deepEqual([transacts(db), JSON.stringify(db.all(TABLE))], before, 'nothing was sent and nothing changed');
 });
 

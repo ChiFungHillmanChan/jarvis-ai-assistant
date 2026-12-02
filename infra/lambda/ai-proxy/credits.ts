@@ -150,7 +150,7 @@ export interface Notice {
 export type FlagKind =
   | 'dispute_opened' | 'dispute_lost' | 'dispute_status_unknown' | 'debt_recorded' | 'refund_exceeds_purchase'
   | 'unfunded_spend' | 'stale_reservation' | 'payment_mismatch' | 'currency_mismatch' | 'refund_reversed'
-  | 'hold_already_recorded' | 'change_too_large';
+  | 'refund_not_applied' | 'hold_already_recorded' | 'change_too_large';
 
 /** Something the founder must look at. Details are ids and amounts only. */
 export interface Flag { kind: FlagKind; ref: string; at: string; details: Record<string, string | number | null> }
@@ -721,6 +721,18 @@ export function planRefundFailed(state: CreditState, record: RefundRecord | null
   draft.refundFailed = { ...record, failedAt: at };
   draft.notices.push({ kind: 'refund_failed', at, ref: record.refundId, lotId: record.lotId, hkdCents: record.hkdCents, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
   draft.flags.push({ kind: 'refund_reversed', ref: record.refundId, at, details: { refundId: record.refundId, lotId: record.lotId, status, hkdCents: record.hkdCents, usdMicros: record.usdMicros } });
+  return draft.finish();
+}
+
+/**
+ * A succeeded report of a refund that Stripe has since reported as failed or cancelled (events can arrive in
+ * any order): nothing is deducted, because the money never left. The founder is flagged, once: `flagged` says
+ * whether that was done already, and then there is nothing to write.
+ */
+export function planRefundSkipped(state: CreditState, deduction: Deduction, status: string, flagged: boolean, now: Date): Mutation | null {
+  if (flagged) return null;
+  const draft = new Draft(state);
+  draft.flags.push({ kind: 'refund_not_applied', ref: deduction.refundId, at: now.toISOString(), details: { refundId: deduction.refundId, lotId: deduction.lotId, status, hkdCents: deduction.hkdCents } });
   return draft.finish();
 }
 

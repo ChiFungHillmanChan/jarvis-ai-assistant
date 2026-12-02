@@ -261,9 +261,101 @@ test('a refund that fails while it is still waiting for its lot is dropped, so t
   session(h, 'cs_a', 50);
   await send(h, 'refund.created', refund('re_early', 'cs_a', 5_000));
   await send(h, 'refund.failed', refund('re_early', 'cs_a', 5_000, { status: 'failed' }));
-  assert.deepEqual(h.ledger.all(TABLE), []);
+  // The waiting refund is gone; what stays is the note that this refund failed.
+  assert.deepEqual(h.ledger.all(TABLE).map((row: any) => [row.pk, row.sk, row.status]), [['pi#pi_cs_a', 'failed#re_early', 'failed']]);
   await paid(h, 'cs_a');
   assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256);
+  assert.deepEqual(flags(h), []);
+});
+
+// ---- A refund reported as failed before its succeeded report was applied (Stripe does not promise event order) ----
+
+const untouched = async (h: any) => {
+  const current = await lot(h, 'cs_a');
+  assert.deepEqual([current.remainingMicros, current.refundedCents, current.refundedMicros], [6_410_256, 0, 0]);
+  assert.deepEqual([(await state(h)).debtMicros, rows(h, 'r#'), rows(h, 'n#')], [0, [], []]);
+};
+const skipped = (h: any) => flags(h).map((row: any) => [row.kind, row.ref, row.userId, row.details]);
+
+test('refund.failed before a late succeeded report: the refund that failed is never deducted, and the founder is flagged once', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  // The succeeded report's first delivery was lost; Stripe will send it again. Meanwhile the refund fails.
+  assert.equal((await send(h, 'refund.failed', refund('re_1', 'cs_a', 5_000, { status: 'failed' }))).statusCode, 200);
+  assert.deepEqual(flags(h), []);
+  assert.equal((await send(h, 'refund.created', refund('re_1', 'cs_a', 5_000))).statusCode, 200);
+  await untouched(h);
+  assert.deepEqual(skipped(h), [['refund_not_applied', 're_1', 'user_fixture', { refundId: 're_1', lotId: 'cs_a', status: 'failed', hkdCents: 5_000 }]]);
+  // The same late report again, under either event type: still nothing deducted, still one flag.
+  assert.equal((await send(h, 'refund.updated', refund('re_1', 'cs_a', 5_000))).statusCode, 200);
+  assert.equal((await send(h, 'refund.created', refund('re_1', 'cs_a', 5_000))).statusCode, 200);
+  await send(h, 'refund.failed', refund('re_1', 'cs_a', 5_000, { status: 'failed' }));
+  await untouched(h);
+  assert.equal(flags(h).length, 1);
+  // Another refund of the same payment, which did succeed, is applied as usual.
+  await send(h, 'refund.created', refund('re_2', 'cs_a', 2_000));
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256 - 2_564_102);
+});
+
+test('a cancelled refund is remembered the same way', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await send(h, 'refund.updated', refund('re_1', 'cs_a', 5_000, { status: 'canceled' }));
+  await send(h, 'refund.updated', refund('re_1', 'cs_a', 5_000));
+  await untouched(h);
+  assert.deepEqual(skipped(h).map((entry: any) => [entry[0], entry[3].status]), [['refund_not_applied', 'canceled']]);
+});
+
+test('the other order: succeeded, then failed, then the succeeded report again deducts once and tells the user and the founder once', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000));
+  await send(h, 'refund.failed', refund('re_1', 'cs_a', 2_000, { status: 'failed' }));
+  await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000));
+  await send(h, 'refund.updated', refund('re_1', 'cs_a', 2_000));
+  const current = await lot(h, 'cs_a');
+  assert.deepEqual([current.remainingMicros, current.refundedCents], [6_410_256 - 2_564_102, 2_000]);
+  assert.deepEqual(flags(h).map((row: any) => row.kind), ['refund_reversed']);
+  assert.deepEqual(rows(h, 'n#').map((row: any) => row.kind), ['refund', 'refund_failed']);
+});
+
+test('refund.failed before the lot exists: a late succeeded report waits for the lot, and the lot is then created whole with one flag', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50);
+  assert.equal((await send(h, 'refund.failed', refund('re_1', 'cs_a', 5_000, { status: 'failed' }))).statusCode, 200);
+  assert.deepEqual(h.ledger.all(TABLE).map((row: any) => [row.pk, row.sk]), [['pi#pi_cs_a', 'failed#re_1']]);
+  assert.equal((await send(h, 'refund.created', refund('re_1', 'cs_a', 5_000))).statusCode, 200);
+  assert.equal((await paid(h, 'cs_a')).statusCode, 200);
+  assert.equal((await paid(h, 'cs_a')).statusCode, 200);
+  await untouched(h);
+  assert.deepEqual(skipped(h).map((entry: any) => [entry[0], entry[1], entry[2]]), [['refund_not_applied', 're_1', 'user_fixture']]);
+  assert.deepEqual(rows(h, 'pending#', 'pi#pi_cs_a'), []);
+  // And with the succeeded report waiting first: failed drops it, the retried report waits again, the lot is whole.
+  const other = setup();
+  session(other, 'cs_a', 50);
+  await send(other, 'refund.created', refund('re_1', 'cs_a', 5_000));
+  await send(other, 'refund.failed', refund('re_1', 'cs_a', 5_000, { status: 'failed' }));
+  await send(other, 'refund.updated', refund('re_1', 'cs_a', 5_000));
+  await paid(other, 'cs_a');
+  await untouched(other);
+  assert.equal(flags(other).length, 1);
+});
+
+test('refund.failed lands while the succeeded report is being applied: the deduction is not written, Stripe retries, and the retry skips it', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  // The failure is recorded after the succeeded report's handler has read the ledger and before its write.
+  h.ledger.hooks.beforeWrite = (kind: string) => {
+    if (kind !== 'Transact') return;
+    h.ledger.hooks.beforeWrite = null;
+    h.ledger.seed(TABLE, { pk: 'pi#pi_cs_a', sk: 'failed#re_1', refundId: 're_1', status: 'failed', failedAt: new Date().toISOString() });
+  };
+  const first = await send(h, 'refund.created', refund('re_1', 'cs_a', 5_000));
+  assert.ok(first.statusCode >= 500, String(first.statusCode));
+  await untouched(h);
+  assert.equal((await send(h, 'refund.created', refund('re_1', 'cs_a', 5_000))).statusCode, 200);
+  await untouched(h);
+  assert.deepEqual(skipped(h).map((entry: any) => entry[0]), ['refund_not_applied']);
 });
 
 test('refunds that cannot be a top-up are ignored: no payment intent, or another currency on an unknown payment', async () => {
@@ -367,7 +459,7 @@ test('a refund that would have to take credit from more lots than one transactio
   const before = JSON.stringify(h.ledger.all(TABLE));
   assert.equal((await send(h, 'refund.created', refund('re_big', 'cs_a', 5_000))).statusCode, 200);
   const after = h.ledger.all(TABLE);
-  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref, row.userId, row.details]), [['change_too_large', 're_big', 'user_fixture', { kind: 'refund', id: 're_big', lotId: 'cs_a', hkdCents: 5_000, writes: 127 }]]);
+  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref, row.userId, row.details]), [['change_too_large', 're_big', 'user_fixture', { kind: 'refund', id: 're_big', lotId: 'cs_a', hkdCents: 5_000, writes: 128 }]]);
   assert.equal(JSON.stringify(after.filter((row: any) => row.pk !== '#flag')), before, 'no lot, debt, record or notice changed');
   // A lost dispute of that size is refused the same way: the user stays suspended until the founder has dealt with it.
   await send(h, 'charge.dispute.created', dispute('dp_big', 'cs_a', 5_000, 'needs_response'));

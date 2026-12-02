@@ -1,5 +1,5 @@
 import {
-  planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRelease, planReleaseRecorded,
+  planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRefundSkipped, planRelease, planReleaseRecorded,
   planReserve, planSettle, planSweep,
 } from './credits';
 import type {
@@ -21,6 +21,7 @@ import type {
  *   user#<userId>  d#<disputeId>       a dispute
  *   pi#<paymentIntentId>  lot          which user and lot a payment belongs to
  *   pi#<paymentIntentId>  pending#<kind>#<id>   a refund or dispute that arrived before its lot
+ *   pi#<paymentIntentId>  failed#<refundId>     a refund Stripe reported as failed or cancelled
  *   #flag  <time>#<kind>#<ref>         something the founder must look at
  *
  * Every write for a user checks and raises the account version, so two writers never both apply a plan made
@@ -342,12 +343,50 @@ export function recordPurchase(store: CreditStore, userId: string, purchase: Pur
   });
 }
 
-/** Applies a refund, or the deduction of a lost dispute, at most once. False when it was applied before. */
+const failedRefundSk = (refundId: string): string => `failed#${refundId}`;
+
+/**
+ * Remembers that Stripe reported a refund as failed or cancelled, under the refund's payment, whether or not
+ * JARVIS has a lot for that payment yet. A succeeded report of the same refund that arrives later (Stripe does
+ * not promise the order of events) is then not applied. Kept for good: a failed refund never succeeds later.
+ */
+export async function markRefundFailed(store: CreditStore, paymentIntentId: string, refundId: string, status: string, now: Date): Promise<void> {
+  try {
+    await store.db.put({
+      TableName: store.table,
+      Item: { pk: paymentPk(paymentIntentId), sk: failedRefundSk(refundId), refundId, status, failedAt: now.toISOString() },
+      // The first report stays, with whatever was recorded on it since.
+      ConditionExpression: 'attribute_not_exists(pk)',
+    });
+  } catch (error) {
+    if (!isConditionFailed(error)) throw error;
+  }
+}
+
+/**
+ * Applies a refund, or the deduction of a lost dispute, at most once. False when nothing was deducted: it was
+ * applied before, or Stripe has reported the refund as failed or cancelled (then the founder is flagged, once).
+ *
+ * The deduction is written only if no failure has been recorded for the refund at that moment: the check is
+ * part of the same transaction, so a failure recorded while this runs refuses the write and the caller's retry
+ * finds it.
+ */
 export function applyRefund(store: CreditStore, userId: string, deduction: Deduction, now: Date): Promise<boolean> {
   return mutate<boolean>(store, userId, async state => {
-    const applied = (await readRow(store, userPk(userId), `r#${deduction.refundId}`)) !== undefined;
-    const mutation = planRefund(state, deduction, applied, now);
-    return { mutation, result: mutation !== null };
+    const paymentIntentId = deduction.kind === 'refund' ? state.lots.find(lot => lot.lotId === deduction.lotId)?.paymentIntentId ?? null : null;
+    const failedKey = paymentIntentId ? { pk: paymentPk(paymentIntentId), sk: failedRefundSk(deduction.refundId) } : null;
+    const [record, failed] = await Promise.all([
+      readRow(store, userPk(userId), `r#${deduction.refundId}`),
+      failedKey ? readRow(store, failedKey.pk, failedKey.sk) : undefined,
+    ]);
+    if (record === undefined && failed) {
+      const mutation = planRefundSkipped(state, deduction, String(failed.status), failed.skippedAt !== undefined, now);
+      const noted = { Put: { TableName: store.table, Item: { ...failed, skippedAt: now.toISOString() }, ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(skippedAt)' } };
+      return { mutation, result: false, extra: mutation ? [noted] : [] };
+    }
+    const mutation = planRefund(state, deduction, record !== undefined, now);
+    const unfailed = failedKey ? [{ ConditionCheck: { TableName: store.table, Key: failedKey, ConditionExpression: 'attribute_not_exists(pk)' } }] : [];
+    return { mutation, result: mutation !== null, extra: mutation ? unfailed : [] };
   });
 }
 
