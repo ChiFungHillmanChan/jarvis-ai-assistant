@@ -10,12 +10,16 @@ import * as ddb from 'aws-cdk-lib/aws-dynamodb';
 import { HttpJwtAuthorizer } from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
 import { Construct } from 'constructs';
 import * as path from 'path';
+import type { AiTables } from './data-stack';
 
 export interface PaymentStackProps extends cdk.StackProps {
   envName: string;
   userMetaTable: ddb.ITable;
   userPool: cognito.IUserPool;
   userPoolClient: cognito.IUserPoolClient;
+  aiTables: AiTables;
+  /** True only where the AI proxy runs: /me then gives a signed-in user with no grant their one automatic trial. */
+  aiAutoTrial?: boolean;
 }
 
 export class PaymentStack extends cdk.Stack {
@@ -38,12 +42,39 @@ export class PaymentStack extends cdk.Stack {
 
     // Supply the independent Stripe account's real price IDs at synth time.
     // Only ENV=sandbox permits the legacy test-price fallback in the handlers.
-    const priceEnvironment = {
-      STRIPE_PRO_PRICE_ID: this.node.tryGetContext('stripeProPriceId') || process.env.STRIPE_PRO_PRICE_ID || '',
-      STRIPE_TEAM_PRICE_ID: this.node.tryGetContext('stripeTeamPriceId') || process.env.STRIPE_TEAM_PRICE_ID || '',
-    };
+    // Every synth builds this stack, and a deploy writes exactly what was given here: a missing id would replace
+    // the live value with an empty one (checkout and the portal then refuse outside sandbox). So a missing id
+    // stops the synth, unless the caller states that this environment has no Stripe ids yet.
+    const stripeIds = ([
+      ['stripeProPriceId', 'STRIPE_PRO_PRICE_ID', 'price_'],
+      ['stripeTeamPriceId', 'STRIPE_TEAM_PRICE_ID', 'price_'],
+      ['stripePortalConfigurationId', 'STRIPE_PORTAL_CONFIGURATION_ID', 'bpc_'],
+    ] as const).map(([context, variable, prefix]) => ({
+      context, variable, prefix, value: String(this.node.tryGetContext(context) || process.env[variable] || '').trim(),
+    }));
+    // A value copied from a failed lookup ("None", "null", an error line) must not be deployed as an id either.
+    const malformed = stripeIds.filter(id => id.value !== '' && !new RegExp(`^${id.prefix}[A-Za-z0-9_]+$`).test(id.value));
+    if (malformed.length > 0) {
+      throw new Error(
+        `Jarvis-${props.envName}-Payment: not a Stripe id: `
+        + `${malformed.map(id => `${id.context} (or ${id.variable}) must start with ${id.prefix}, got "${id.value}"`).join('; ')}.`,
+      );
+    }
+    const missing = stripeIds.filter(id => id.value === '');
+    const allowMissing = String(this.node.tryGetContext('allowMissingStripeIds')) === 'true';
+    if (missing.length > 0 && !allowMissing) {
+      throw new Error(
+        `Jarvis-${props.envName}-Payment cannot be synthesised without its Stripe ids. `
+        + `Missing: ${missing.map(id => `${id.context} (or ${id.variable})`).join(', ')}. `
+        + 'Deploying without them would blank the ids on the live checkout, webhook and portal functions. '
+        + `Pass each as --context <name>=<value> or export the environment variable, using the values this env already runs with. `
+        + 'Only for a new environment that has no Stripe ids yet: --context allowMissingStripeIds=true.',
+      );
+    }
+    const [proPrice, teamPrice, portal] = stripeIds.map(id => id.value);
+    const priceEnvironment = { STRIPE_PRO_PRICE_ID: proPrice, STRIPE_TEAM_PRICE_ID: teamPrice };
 
-    const portalConfiguration = this.node.tryGetContext('stripePortalConfigurationId') || process.env.STRIPE_PORTAL_CONFIGURATION_ID || '';
+    const portalConfiguration = portal;
 
     // Free trial length in days for first-time subscribers (Stripe allows 1-730).
     // Changing it is a redeploy of this stack; no app release is needed.
@@ -135,10 +166,43 @@ export class PaymentStack extends cdk.Stack {
         USER_META_TABLE: props.userMetaTable.tableName,
         USER_POOL_ID: props.userPool.userPoolId,
         TRIAL_DAYS: trialDays,
+        AI_GRANTS_TABLE: props.aiTables.grants.tableName,
+        AI_PERIOD_TABLE: props.aiTables.period.tableName,
+        AI_CONFIG_TABLE: props.aiTables.config.tableName,
       },
       bundling: { minify: true, sourceMap: true },
     });
-    props.userMetaTable.grantReadData(meFn);
+    // Write as well as read: every /me call records lastSeenAt on the user's row.
+    props.userMetaTable.grantReadWriteData(meFn);
+    props.aiTables.grants.grantReadData(meFn);
+    if (props.aiAutoTrial) {
+      meFn.addEnvironment('AI_AUTO_TRIAL', 'on');
+      // The one write is the conditional put of the trial row; the read grant above carries no encrypt permission.
+      props.aiTables.grants.grant(meFn, 'dynamodb:PutItem');
+      // The day's counter of automatic trials: UpdateItem on its reserved partition only, never on a user's grant.
+      meFn.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['dynamodb:UpdateItem'],
+        resources: [props.aiTables.grants.tableArn],
+        conditions: { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['#auto-trial-day'] } },
+      }));
+      props.aiTables.grants.encryptionKey?.grant(meFn, 'kms:Encrypt', 'kms:GenerateDataKey*');
+    }
+    props.aiTables.period.grantReadData(meFn);
+    props.aiTables.config.grantReadData(meFn);
+
+    const accessRequestFn = new nodejs.NodejsFunction(this, 'AiAccessRequestFn', {
+      functionName: `jarvis-${props.envName}-ai-access-request`,
+      runtime: lambda.Runtime.NODEJS_24_X,
+      entry: path.join(__dirname, '../lambda/me/access-request.ts'),
+      handler: 'handler',
+      timeout: cdk.Duration.seconds(5),
+      memorySize: 256,
+      environment: {
+        USER_META_TABLE: props.userMetaTable.tableName,
+      },
+      bundling: { minify: true, sourceMap: true },
+    });
+    props.userMetaTable.grantReadWriteData(accessRequestFn);
 
     // Both look up the signed-in user's email; the access token does not carry it.
     const adminGetUser = new iam.PolicyStatement({
@@ -188,8 +252,14 @@ export class PaymentStack extends cdk.Stack {
       integration: new apigwv2Integ.HttpLambdaIntegration('MeIntegration', meFn),
       ...authorised,
     });
+    const accessRequestRoutes = httpApi.addRoutes({
+      path: '/me/ai-access-request',
+      methods: [apigwv2.HttpMethod.POST],
+      integration: new apigwv2Integ.HttpLambdaIntegration('AiAccessRequestIntegration', accessRequestFn),
+      ...authorised,
+    });
 
-    // POST /checkout, POST /portal and GET /me require a Cognito access token (JWT authorizer
+    // POST /checkout, POST /portal, GET /me and POST /me/ai-access-request require a Cognito access token (JWT authorizer
     // above); the Lambdas take the user id from the verified `sub` claim.
     // Throttling stays as a second line: API Gateway throttles per stage and
     // route, so it caps cost, not any one caller.
@@ -197,7 +267,7 @@ export class PaymentStack extends cdk.Stack {
     // RouteSettings uses plain route-key strings, so CloudFormation cannot infer
     // these dependencies. API Gateway rejects stage updates until every named
     // route exists; ordering also keeps routes present during stage rollback.
-    for (const route of [...checkoutRoutes, ...portalRoutes]) {
+    for (const route of [...checkoutRoutes, ...portalRoutes, ...accessRequestRoutes]) {
       defaultStage.addDependency(route.node.defaultChild as apigwv2.CfnRoute);
     }
     defaultStage.defaultRouteSettings = {
@@ -212,6 +282,10 @@ export class PaymentStack extends cdk.Stack {
         ThrottlingBurstLimit: 5,
       },
       'POST /checkout': {
+        ThrottlingRateLimit: 2,
+        ThrottlingBurstLimit: 5,
+      },
+      'POST /me/ai-access-request': {
         ThrottlingRateLimit: 2,
         ThrottlingBurstLimit: 5,
       },

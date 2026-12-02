@@ -127,7 +127,7 @@ export default function AutomationOverview({ activity, onVoice, listening, voice
   const total = focusTotal(inputs, today);
   const taskMap = useMemo(() => new Map(data.tasks.filter(t => t.id !== null).map(t => [t.id!, t])), [data.tasks]);
   const mailMap = useMemo(() => new Map(data.items.map(i => [i.id, i])), [data.items]);
-  const setup = ready ? null : <HomeSetupCard state={state} aiReady={data.aiReady ?? true} />;
+  const setup = ready ? null : <HomeSetupCard state={state} aiReady={data.aiReady ?? true} reconnect={data.google?.main.state === 'reconnect'} onReconnected={() => void load()} />;
   const askBar = <AskBar onAsk={startTask} onVoice={onVoice} listening={listening} voiceState={voiceState} activity={activity}
     placeholder={view === 'focus' ? text('Anything else? Ask JARVIS…', '還有其他事情嗎？向 JARVIS 提問…') : text('Ask JARVIS to reply, schedule or find something…', '請 JARVIS 回覆、安排或尋找資料…')} />;
 

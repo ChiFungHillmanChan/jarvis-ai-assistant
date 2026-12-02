@@ -1,0 +1,885 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { loadTs } from '../../test-support/load-ts.cjs';
+
+const { DEFAULT_CONFIG, CATALOG } = loadTs('lambda/ai-proxy/config.ts');
+const { converse, ERROR_STATUS, RATE_PER_MINUTE, MAX_IN_FLIGHT, DAILY_ALERT_MICROS, KEEP_ALIVE_MS } = loadTs('lambda/ai-proxy/converse.ts');
+const { userHash, writeLog, writeTrialLog, writeDailyAlarmMetric, writeGlobalCeilingMetric } = loadTs('lambda/ai-proxy/log.ts');
+
+const now = new Date('2026-11-15T04:00:00Z');
+// A monthly grant by default; trial grants are counted over their whole life and are covered separately below.
+const grant = (over = {}) => ({ grantId: 'g1', type: 'complimentary_pro', creditMicros: 20_000_000, validFrom: '2026-11-01T00:00:00Z', validUntil: '2026-12-31T00:00:00Z', createdAt: '2026-11-01T00:00:00Z', ...over });
+const ID = '1b4e28ba-2fa1-4d2b-a5e7-2c0d6f8b9a01';
+const body = (over = {}) => JSON.stringify({ workload: 'chat', messages: [{ role: 'user', content: [{ text: 'hi' }] }], requestId: ID, ...over });
+
+const text = (t: string) => ({ contentBlockDelta: { contentBlockIndex: 0, delta: { text: t } } });
+const stop = (stopReason: string) => ({ messageStop: { stopReason } });
+const usage = (inputTokens: number, outputTokens: number) => ({ metadata: { usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens } } });
+async function* from(list: any[]) { for (const e of list) yield e; }
+async function* thenFail(list: any[]) { for (const e of list) yield e; yield { modelStreamErrorException: {} }; }
+const named = (name: string, message = 'x') => Object.assign(new Error(message), { name });
+
+// 545 micros of provider cost at the shipped 2x multiplier.
+const BILLED = 1090;
+
+function fakeDeps(over: Record<string, any> = {}, limitsOver: Record<string, any> = {}) {
+  const calls: any = { trialReads: 0, reserved: [], trials: [], opened: [], meter: [], released: 0, logs: [], alarms: [], hit: [], acquire: 0, claim: 0, daily: [], globalReads: [], global: [], ceilingAlarms: [] };
+  const deps: any = {
+    now: () => now,
+    loadUser: async () => ({ meta: undefined, grants: [grant()] }),
+    loadConfig: async () => DEFAULT_CONFIG,
+    loadGrants: async () => { calls.trialReads++; return []; },
+    reserveTrial: async (...args: any[]) => { calls.reserved.push(args); return true; },
+    createTrial: async (item: any) => { calls.trials.push(item); return true; },
+    periodUsed: async () => 1_000_000,
+    limits: {
+      hit: async (...args: any[]) => { calls.hit.push(args); return true; },
+      acquire: async () => { calls.acquire++; return true; },
+      release: async () => { calls.released++; },
+      claim: async () => { calls.claim++; return true; },
+      addDaily: async (_u: string, billed: number) => { calls.daily.push(billed); return billed; },
+      globalDaily: async (at: Date) => { calls.globalReads.push(at); return 0; },
+      addGlobalDaily: async (billed: number) => { calls.global.push(billed); return billed; },
+      ...limitsOver,
+    },
+    openStream: async (entry: any, input: any) => {
+      calls.opened.push({ entry, input });
+      return from([text('答案'), stop('end_turn'), usage(1000, 500)]);
+    },
+    meter: async (record: any) => { calls.meter.push(record); },
+    log: (entry: any) => { calls.logs.push(entry); },
+    dailyAlarm: (hash: string) => { calls.alarms.push(hash); },
+    globalCeilingAlarm: (...args: any[]) => { calls.ceilingAlarms.push(args); },
+    ...over,
+  };
+  return { deps, calls };
+}
+
+function fakeSink(over: Record<string, any> = {}) {
+  // `timeline` is everything written to the response, in order: 'start', each event's type, 'keep-alive', 'end'.
+  const out: any = { status: 200, body: null, events: [], started: false, ended: false, timeline: [] };
+  const sink: any = {
+    fail: (status: number, b: any) => { out.status = status; out.body = b; },
+    start: () => { out.started = true; out.timeline.push('start'); },
+    send: (e: any) => { out.events.push(e); out.timeline.push(e.type); },
+    keepAlive: () => { out.timeline.push('keep-alive'); return true; },
+    end: () => { out.ended = true; out.timeline.push('end'); },
+    ...over,
+  };
+  return { out, sink };
+}
+
+const caller = { userId: 'u1', appVersion: '0.6.0' };
+const NO_TRIALS = { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 };
+/** The automatic trial as the server writes it, created on 1 November. */
+const TRIAL = { userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-11-01T00:00:00.000Z', validUntil: '2026-12-01T00:00:00.000Z', createdAt: '2026-11-01T00:00:00.000Z', createdBy: 'auto-trial' };
+const NEW_USER = { loadUser: async () => ({ meta: undefined, grants: [] }), periodUsed: async () => 0 };
+
+test('constants match the spec', () => {
+  assert.deepEqual(ERROR_STATUS, { unauthenticated: 401, bad_request: 400, not_entitled: 402, cap_reached: 402, trial_credit_used: 402, suspended: 403, duplicate_request: 409, rate_limited: 429, paused: 503, model_unavailable: 502, upstream_error: 502 });
+  assert.deepEqual(RATE_PER_MINUTE, { chat: 30, mail_analysis: 30, mail_sort: 150, voice: 30 });
+  assert.equal(MAX_IN_FLIGHT, 8);
+  assert.equal(DAILY_ALERT_MICROS, 20_000_000);
+});
+
+test('a granted user streams and is metered from Bedrock usage', async () => {
+  const { deps, calls } = fakeDeps(); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  assert.equal(out.started, true);
+  assert.equal(out.ended, true);
+  assert.deepEqual(out.events[0], { type: 'delta', text: '答案' });
+  assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'm2026-11', usedMicros: 1_001_090, capMicros: 20_000_000 } });
+  const { ts, latencyMs, ...rec } = calls.meter[0];
+  assert.deepEqual(rec, { userId: 'u1', requestId: ID, periodKey: 'm2026-11', workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', region: 'ap-northeast-1', inputTokens: 1000, outputTokens: 500, costMicros: 545, billedMicros: BILLED, status: 'ok', appVersion: '0.6.0' });
+  assert.equal(ts, now.toISOString());
+  assert.equal(calls.released, 1);
+  assert.equal(calls.logs.length, 1);
+  assert.deepEqual({ ...calls.logs[0], latencyMs: 0 }, { userHash: userHash('u1'), workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', status: 'ok', code: null, inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, latencyMs: 0, meterFailed: false });
+});
+
+test('denials return their status and never call Bedrock', async () => {
+  const cases: [Record<string, any>, number, Record<string, unknown>][] = [
+    [{ loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => NO_TRIALS }, 402, { error: 'not_entitled' }],
+    [{ loadUser: async () => ({ meta: { aiSuspended: true }, grants: [grant()] }) }, 403, { error: 'suspended' }],
+    [{ loadConfig: async () => ({ ...DEFAULT_CONFIG, globalPause: true }) }, 503, { error: 'paused' }],
+    [{ periodUsed: async () => 20_000_000 }, 402, { error: 'cap_reached', capMicros: 20_000_000, periodEndsAt: '2026-11-30T16:00:00.000Z' }],
+    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'trialing' }, grants: [] }), loadConfig: async () => ({ ...DEFAULT_CONFIG, subscriptionAccess: true }), periodUsed: async () => 20_000_000 }, 402, { error: 'trial_credit_used' }],
+    // A paid or trialing subscription alone is not access while subscriptionAccess is off.
+    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'active' }, grants: [] }), loadConfig: async () => NO_TRIALS }, 402, { error: 'not_entitled' }],
+    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'trialing' }, grants: [] }), loadConfig: async () => NO_TRIALS }, 402, { error: 'not_entitled' }],
+    // A trial that is used up or has expired is refused, and no second trial is written.
+    [{ loadUser: async () => ({ meta: undefined, grants: [TRIAL] }), periodUsed: async () => 1_000_000 }, 402, { error: 'trial_credit_used' }],
+    [{ loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, validUntil: '2026-11-15T04:00:00.000Z' }] }) }, 402, { error: 'not_entitled' }],
+    [{ loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, revokedAt: '2026-11-10T00:00:00.000Z' }] }) }, 402, { error: 'not_entitled' }],
+    // A suspended or paused new user is refused without a trial being written.
+    [{ loadUser: async () => ({ meta: { aiSuspended: true }, grants: [] }) }, 403, { error: 'suspended' }],
+    [{ loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => ({ ...DEFAULT_CONFIG, globalPause: true }) }, 402, { error: 'not_entitled' }],
+  ];
+  for (const [over, status, expected] of cases) {
+    const { deps, calls } = fakeDeps(over); const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.status, status);
+    assert.deepEqual(out.body, expected);
+    assert.equal(out.started, false);
+    assert.equal(calls.opened.length, 0);
+    assert.equal(calls.meter.length, 0);
+    assert.equal(calls.hit.length, 0);
+    assert.equal(calls.globalReads.length, 0, 'denials come before the global ceiling');
+    assert.equal(calls.trials.length, 0, 'no trial is written');
+    assert.equal(calls.logs.length, 1);
+    assert.equal(calls.logs[0].status, 'denied');
+    assert.equal(calls.logs[0].code, expected.error);
+  }
+});
+
+test('bad body is 400 before any limit is touched', async () => {
+  const { deps, calls } = fakeDeps(); const { out, sink } = fakeSink();
+  await converse(deps, caller, '{not json', sink);
+  assert.equal(out.status, 400);
+  assert.deepEqual(out.body, { error: 'bad_request' });
+  assert.equal(calls.hit.length, 0);
+  assert.equal(calls.acquire, 0);
+  assert.equal(calls.logs.length, 1);
+  assert.equal(calls.logs[0].code, 'bad_request');
+});
+
+test('rate limit, concurrency and duplicate requests', async () => {
+  {
+    const { deps, calls } = fakeDeps({}, { hit: async () => false }); const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.status, 429);
+    assert.deepEqual(out.body, { error: 'rate_limited' });
+    assert.equal(calls.acquire, 0);
+    assert.equal(calls.released, 0);
+    assert.equal(calls.opened.length, 0);
+  }
+  {
+    const { deps, calls } = fakeDeps({}, { acquire: async () => false }); const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.status, 429);
+    assert.deepEqual(out.body, { error: 'rate_limited' });
+    assert.equal(calls.released, 0, 'a slot that was never acquired is not released');
+    assert.equal(calls.opened.length, 0);
+  }
+  {
+    const { deps, calls } = fakeDeps({}, { claim: async () => false }); const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.status, 409);
+    assert.deepEqual(out.body, { error: 'duplicate_request' });
+    assert.equal(calls.released, 1);
+    assert.equal(calls.opened.length, 0);
+    assert.equal(calls.meter.length, 0);
+  }
+});
+
+test('mail_sort uses its own rate limit', async () => {
+  const { deps, calls } = fakeDeps(); const { sink } = fakeSink();
+  await converse(deps, caller, body({ workload: 'mail_sort' }), sink);
+  assert.deepEqual(calls.hit, [['u1', 'mail_sort', 150, now]]);
+  const chat = fakeDeps(); await converse(chat.deps, caller, body(), fakeSink().sink);
+  assert.deepEqual(chat.calls.hit, [['u1', 'chat', 30, now]]);
+});
+
+test('primary failure before streaming falls back once', async () => {
+  const { deps, calls } = fakeDeps(); const { out, sink } = fakeSink();
+  let n = 0;
+  deps.openStream = async (entry: any, input: any) => {
+    calls.opened.push({ entry, input });
+    if (++n === 1) throw named('ThrottlingException');
+    return from([text('ok'), stop('end_turn'), usage(1000, 500)]);
+  };
+  await converse(deps, caller, body(), sink);
+  assert.equal(calls.opened.length, 2);
+  assert.equal(calls.opened[0].input.modelId, 'qwen.qwen3-32b-v1:0');
+  assert.equal(calls.opened[1].input.modelId, 'deepseek.v3.2');
+  assert.deepEqual(calls.opened[1].entry, CATALOG['deepseek.v3.2']);
+  assert.equal(out.events.at(-1).modelId, 'deepseek.v3.2');
+  assert.equal(calls.meter[0].modelId, 'deepseek.v3.2');
+  assert.equal(calls.meter[0].costMicros, 1850); // 740 input + 1110 output micros
+  assert.equal(calls.logs[0].modelId, 'deepseek.v3.2');
+  assert.equal(calls.released, 1);
+});
+
+test('both models failing map to the right code', async () => {
+  const cases: [string, number, string][] = [
+    ['ThrottlingException', 429, 'rate_limited'],
+    ['ServiceQuotaExceededException', 429, 'rate_limited'],
+    ['AccessDeniedException', 502, 'model_unavailable'],
+    ['ResourceNotFoundException', 502, 'model_unavailable'],
+    ['ModelNotReadyException', 502, 'model_unavailable'],
+    ['ServiceUnavailableException', 502, 'model_unavailable'],
+    ['ValidationException', 502, 'upstream_error'],
+  ];
+  for (const [name, status, code] of cases) {
+    const { deps, calls } = fakeDeps({ openStream: async () => { throw named(name); } }); const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.status, status, name);
+    assert.deepEqual(out.body, { error: code }, name);
+    assert.equal(out.started, false);
+    assert.equal(calls.released, 1);
+    assert.equal(calls.meter.length, 0);
+    assert.equal(calls.logs.length, 1);
+    assert.equal(calls.logs[0].code, code);
+    assert.equal(calls.logs[0].status, 'error');
+  }
+});
+
+test('without a fallback a failing primary is not retried', async () => {
+  const config = { ...DEFAULT_CONFIG, models: { ...DEFAULT_CONFIG.models, chat: { primary: 'qwen.qwen3-32b-v1:0', fallback: null } } };
+  const { deps, calls } = fakeDeps({ loadConfig: async () => config, openStream: async () => { throw named('AccessDeniedException'); } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 502);
+  assert.equal(calls.logs.length, 1);
+});
+
+test('Bedrock input carries system, tools and maxTokens', async () => {
+  const tools = { tools: [{ toolSpec: { name: 'search_mail', inputSchema: { json: { type: 'object' } } } }] };
+  const plain = fakeDeps(); await converse(plain.deps, caller, body(), fakeSink().sink);
+  assert.equal(plain.calls.opened[0].input.system, undefined);
+  assert.equal(plain.calls.opened[0].input.toolConfig, undefined);
+  assert.deepEqual(plain.calls.opened[0].input.inferenceConfig, { maxTokens: 2048 });
+  assert.deepEqual(plain.calls.opened[0].input.messages, [{ role: 'user', content: [{ text: 'hi' }] }]);
+
+  const full = fakeDeps(); await converse(full.deps, caller, body({ system: 'Be brief', tools, maxTokens: 300 }), fakeSink().sink);
+  assert.deepEqual(full.calls.opened[0].input.system, [{ text: 'Be brief' }]);
+  assert.deepEqual(full.calls.opened[0].input.toolConfig, tools);
+  assert.deepEqual(full.calls.opened[0].input.inferenceConfig, { maxTokens: 300 });
+});
+
+test('tool use is relayed and DSML is dropped only for the DSML model with tools', async () => {
+  const tools = { tools: [{ toolSpec: { name: 'search_mail', inputSchema: { json: {} } } }] };
+  const events = [
+    { contentBlockDelta: { contentBlockIndex: 0, delta: { text: 'DSML junk' } } },
+    { contentBlockStart: { contentBlockIndex: 1, start: { toolUse: { toolUseId: 't1', name: 'search_mail' } } } },
+    { contentBlockDelta: { contentBlockIndex: 1, delta: { toolUse: { input: '{"q":"x"}' } } } },
+    { contentBlockStop: { contentBlockIndex: 1 } },
+    stop('tool_use'), usage(10, 5),
+  ];
+  const config = { ...DEFAULT_CONFIG, models: { ...DEFAULT_CONFIG.models, chat: { primary: 'deepseek.v3.2', fallback: null } } };
+  const { deps } = fakeDeps({ loadConfig: async () => config, openStream: async () => from(events) }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body({ tools }), sink);
+  assert.deepEqual(out.events.slice(0, -1), [{ type: 'tool_use', toolUseId: 't1', name: 'search_mail', input: { q: 'x' } }]);
+  assert.equal(out.events.at(-1).stopReason, 'tool_use');
+});
+
+test('a mid-stream failure meters an estimate and sends an error event', async () => {
+  const { deps, calls } = fakeDeps({ openStream: async () => thenFail([text('partial')]) }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual(out.events.at(-1), { type: 'error', code: 'upstream_error' });
+  assert.equal(out.events.some((e: any) => e.type === 'done'), false);
+  assert.equal(out.ended, true);
+  assert.equal(calls.meter.length, 1);
+  assert.equal(calls.meter[0].status, 'error');
+  assert.equal(calls.meter[0].outputTokens, 3);
+  assert.equal(calls.meter[0].inputTokens, Math.ceil(Buffer.byteLength(body()) / 3));
+  assert.equal(calls.released, 1);
+  assert.equal(calls.logs.length, 1);
+  assert.deepEqual([calls.logs[0].status, calls.logs[0].code], ['error', 'upstream_error']);
+});
+
+test('a stream that fails before any output is not metered', async () => {
+  const { deps, calls } = fakeDeps(); const { out, sink } = fakeSink();
+  deps.openStream = async () => thenFail([]);
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual(out.events, [{ type: 'error', code: 'upstream_error' }]);
+  assert.equal(calls.meter.length, 0);
+});
+
+test('client disconnect still meters reported usage and releases', async () => {
+  const { deps, calls } = fakeDeps(); const { out, sink } = fakeSink({ send: () => { throw new Error('socket closed'); }, end: () => { throw new Error('socket closed'); } });
+  await converse(deps, caller, body(), sink);
+  assert.equal(calls.meter.length, 1);
+  assert.equal(calls.meter[0].inputTokens, 1000);
+  assert.equal(calls.meter[0].outputTokens, 500);
+  assert.equal(calls.meter[0].status, 'ok');
+  assert.equal(calls.released, 1);
+  assert.equal(calls.logs.length, 1);
+  assert.equal(calls.logs[0].status, 'ok');
+  assert.equal(out.status, 200);
+});
+
+test('a failing start is a disconnect: Bedrock is still relayed, metered and released', async () => {
+  const { deps, calls } = fakeDeps(); const { out, sink } = fakeSink({ start: () => { throw new Error('socket closed'); } });
+  await converse(deps, caller, body(), sink);
+  assert.equal(calls.meter.length, 1);
+  assert.deepEqual([calls.meter[0].inputTokens, calls.meter[0].outputTokens, calls.meter[0].billedMicros, calls.meter[0].status], [1000, 500, BILLED, 'ok']);
+  assert.equal(calls.released, 1);
+  assert.equal(calls.logs.length, 1);
+  assert.deepEqual([calls.logs[0].status, calls.logs[0].code, calls.logs[0].billedMicros, calls.logs[0].meterFailed], ['ok', null, BILLED, false]);
+  assert.equal(out.events.at(-1).type, 'done');
+  assert.deepEqual([out.status, out.body], [200, null], 'no error response is attempted on a started stream');
+});
+
+test('output without reported usage is metered from an estimate', async () => {
+  const { deps, calls } = fakeDeps({ openStream: async () => from([text('abcdefg'), stop('end_turn')]) }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(calls.meter[0].outputTokens, 3);
+  assert.equal(calls.meter[0].inputTokens, Math.ceil(Buffer.byteLength(body()) / 3));
+  assert.equal(out.events.at(-1).type, 'done');
+});
+
+test('a Chinese reply without reported usage is estimated from its bytes, not its characters', async () => {
+  const reply = '你好嗎，今日天氣好唔好？';
+  const { deps, calls } = fakeDeps({ openStream: async () => from([text(reply), stop('end_turn')]) }); const { sink } = fakeSink();
+  const chinese = body({ messages: [{ role: 'user', content: [{ text: '你好' }] }] });
+  await converse(deps, caller, chinese, sink);
+  assert.equal(calls.meter[0].outputTokens, 12);
+  assert.equal(calls.meter[0].inputTokens, Math.ceil(Buffer.byteLength(chinese) / 3));
+});
+
+test('the daily alarm fires only when this request crosses US$20', async () => {
+  const crossing = fakeDeps({}, { addDaily: async () => 20_000_500 });
+  await converse(crossing.deps, caller, body(), fakeSink().sink);
+  assert.deepEqual(crossing.calls.alarms, [userHash('u1')]);
+  const already = fakeDeps({}, { addDaily: async () => 30_000_000 });
+  await converse(already.deps, caller, body(), fakeSink().sink);
+  assert.deepEqual(already.calls.alarms, []);
+  const below = fakeDeps({}, { addDaily: async () => 5_000_000 });
+  await converse(below.deps, caller, body(), fakeSink().sink);
+  assert.deepEqual(below.calls.alarms, []);
+});
+
+test('a meter failure is retried once and flagged, never thrown', async () => {
+  let attempts = 0;
+  const { deps, calls } = fakeDeps({ meter: async () => { attempts++; throw new Error('ddb down'); } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(attempts, 2);
+  assert.equal(out.events.at(-1).type, 'done');
+  assert.equal(calls.logs[0].meterFailed, true);
+  assert.equal(calls.logs[0].status, 'ok');
+  assert.deepEqual(calls.daily, [BILLED]);
+
+  let once = 0; const retry = fakeDeps({ meter: async () => { if (++once === 1) throw new Error('blip'); } });
+  await converse(retry.deps, caller, body(), fakeSink().sink);
+  assert.equal(once, 2);
+  assert.equal(retry.calls.logs[0].meterFailed, false);
+});
+
+test('a failing daily counter does not break the response', async () => {
+  const { deps, calls } = fakeDeps({}, { addDaily: async () => { throw new Error('ddb down'); } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.events.at(-1).type, 'done');
+  assert.equal(calls.logs.length, 1);
+  assert.equal(calls.logs[0].status, 'ok');
+});
+
+const CAP = DEFAULT_CONFIG.globalDailyCapMicros;
+
+test('at or above the global daily ceiling every request is paused before any limit or Bedrock call', async () => {
+  const cases: [Record<string, any>, number][] = [
+    [{}, CAP],
+    [{}, CAP + 1],
+    [{ loadConfig: async () => ({ ...DEFAULT_CONFIG, globalDailyCapMicros: 5_000 }) }, 5_000],
+  ];
+  for (const [over, total] of cases) {
+    const { deps, calls } = fakeDeps(over, { globalDaily: async (at: Date) => { calls.globalReads.push(at); return total; } }); const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.status, 503, String(total));
+    assert.deepEqual(out.body, { error: 'paused' });
+    assert.equal(out.started, false);
+    assert.deepEqual(calls.globalReads, [now]);
+    assert.equal(calls.opened.length, 0);
+    assert.equal(calls.meter.length, 0);
+    assert.deepEqual(calls.global, []);
+    assert.equal(calls.hit.length, 0);
+    assert.equal(calls.acquire, 0);
+    assert.equal(calls.released, 0);
+    assert.equal(calls.logs.length, 1);
+    assert.deepEqual([calls.logs[0].status, calls.logs[0].code, calls.logs[0].billedMicros], ['denied', 'paused', 0]);
+  }
+});
+
+test('below the global daily ceiling the request streams and adds its billed amount to the global total', async () => {
+  const { deps, calls } = fakeDeps({}, { globalDaily: async (at: Date) => { calls.globalReads.push(at); return CAP - 1; } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  assert.equal(out.events.at(-1).type, 'done');
+  assert.deepEqual(calls.globalReads, [now]);
+  assert.equal(calls.opened.length, 1);
+  assert.equal(calls.meter.length, 1);
+  assert.deepEqual(calls.global, [BILLED]);
+  assert.deepEqual(calls.ceilingAlarms, []);
+});
+
+test('the global ceiling alarm fires once, only when this request crosses the ceiling', async () => {
+  const cases: [number, any[][]][] = [
+    [CAP + 100, [[]]], // crossed by this request
+    [CAP, [[]]], // reached exactly by this request
+    [CAP - 1, []], // still below
+    [CAP + BILLED, []], // was already at the ceiling before this request
+    [CAP + 5_000_000, []], // already above
+  ];
+  for (const [total, fired] of cases) {
+    const { deps, calls } = fakeDeps({}, { addGlobalDaily: async (billed: number) => { calls.global.push(billed); return total; } });
+    await converse(deps, caller, body(), fakeSink().sink);
+    assert.deepEqual(calls.global, [BILLED], String(total));
+    assert.deepEqual(calls.ceilingAlarms, fired, String(total));
+    assert.deepEqual(calls.alarms, [], 'the per-user alarm is separate');
+  }
+});
+
+test('a failing global total read fails closed: 503 paused and no Bedrock call', async () => {
+  const { deps, calls } = fakeDeps({}, { globalDaily: async () => { throw new Error('ddb down'); } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 503);
+  assert.deepEqual(out.body, { error: 'paused' });
+  assert.equal(out.started, false);
+  assert.equal(calls.opened.length, 0);
+  assert.equal(calls.meter.length, 0);
+  assert.equal(calls.hit.length, 0);
+  assert.equal(calls.logs.length, 1);
+  assert.equal(calls.logs[0].code, 'paused');
+});
+
+test('a failing global counter write does not break the response, and a failing per-user counter still adds to the global total', async () => {
+  {
+    const { deps, calls } = fakeDeps({}, { addGlobalDaily: async () => { throw new Error('ddb down'); } }); const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.events.at(-1).type, 'done');
+    assert.equal(out.ended, true);
+    assert.equal(calls.meter.length, 1);
+    assert.deepEqual(calls.daily, [BILLED]);
+    assert.deepEqual(calls.ceilingAlarms, []);
+    assert.equal(calls.released, 1);
+    assert.equal(calls.logs.length, 1);
+    assert.deepEqual([calls.logs[0].status, calls.logs[0].code], ['ok', null]);
+  }
+  {
+    const { deps, calls } = fakeDeps({}, { addDaily: async () => { throw new Error('ddb down'); } }); const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.events.at(-1).type, 'done');
+    assert.deepEqual(calls.global, [BILLED]);
+  }
+});
+
+test('an unexpected throw becomes upstream_error before or after the stream starts', async () => {
+  const early = fakeDeps({ loadUser: async () => { throw new Error('boom'); } }); const e = fakeSink();
+  await converse(early.deps, caller, body(), e.sink);
+  assert.equal(e.out.status, 502);
+  assert.deepEqual(e.out.body, { error: 'upstream_error' });
+  assert.equal(early.calls.released, 0);
+  assert.equal(early.calls.logs.length, 1);
+
+  const late = fakeDeps(); const l = fakeSink();
+  late.deps.openStream = async () => (async function* () { yield text('a'); throw new Error('boom'); })();
+  await converse(late.deps, caller, body(), l.sink);
+  assert.deepEqual(l.out.events.at(-1), { type: 'error', code: 'upstream_error' });
+  assert.equal(late.calls.released, 1);
+});
+
+test('logs never contain content, even from thrown errors', async (t) => {
+  const spies = (['log', 'warn', 'error', 'info', 'debug'] as const).map(m => t.mock.method(console, m, () => {}));
+  const consoleText = () => JSON.stringify(spies.flatMap(s => s.mock.calls.map(c => c.arguments)));
+
+  const content = body({ system: 'SECRET-SYSTEM', messages: [{ role: 'user', content: [{ text: 'SECRET-PROMPT' }] }] });
+  const runs: [string, Record<string, any>][] = [
+    ['stream', { openStream: async () => from([text('SECRET-REPLY'), stop('end_turn'), usage(10, 5)]) }],
+    ['loadUser', { loadUser: async () => { throw new Error('SECRET-ERROR'); } }],
+    ['openStream', { openStream: async () => { throw named('ValidationException', 'SECRET-ECHO'); } }],
+    ['midstream', { openStream: async () => thenFail([text('SECRET-REPLY')]) }],
+    ['meter', { meter: async () => { throw new Error('SECRET-METER'); } }],
+    // The automatic-trial paths: created, lost to a parallel request, and failing.
+    ['trial', { ...NEW_USER, openStream: async () => from([text('SECRET-REPLY'), stop('end_turn'), usage(10, 5)]) }],
+    ['trial-lost', { ...NEW_USER, createTrial: async () => false, loadGrants: async () => [] }],
+    ['trial-error', { ...NEW_USER, createTrial: async () => { throw new Error('SECRET-TRIAL'); } }],
+    ['trial-read-error', { ...NEW_USER, loadGrants: async () => { throw new Error('SECRET-GRANTS'); } }],
+    // The daily limit on automatic trials: refused, and failing.
+    ['trial-limit', { ...NEW_USER, reserveTrial: async () => false }],
+    ['trial-limit-error', { ...NEW_USER, reserveTrial: async () => { throw new Error('SECRET-LIMIT'); } }],
+  ];
+  for (const [label, over] of runs) {
+    const { deps, calls } = fakeDeps(over); const { sink } = fakeSink();
+    await converse(deps, caller, content, sink);
+    assert.equal(calls.logs.length, 1, label);
+    assert.ok(!JSON.stringify(calls.logs).includes('SECRET'), label);
+  }
+  assert.ok(!consoleText().includes('SECRET'));
+  // The only lines written straight to the console are the two trial events, each a user hash and a day.
+  const lines = spies.flatMap(s => s.mock.calls.map(c => JSON.parse(c.arguments[0])));
+  const created = { event: 'auto_trial_created', userHash: userHash('u1'), hkDay: '2026-11-15' };
+  assert.deepEqual(lines, [created, { event: 'auto_trial_refused', reason: 'daily_limit', userHash: userHash('u1'), hkDay: '2026-11-15' }]);
+});
+
+test('the log module emits only closed shapes', (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  assert.match(userHash('u1'), /^[0-9a-f]{16}$/);
+  assert.notEqual(userHash('u1'), userHash('u2'));
+
+  const entry = { userHash: userHash('u1'), workload: 'chat', modelId: 'm', status: 'ok', code: null, inputTokens: 1, outputTokens: 2, billedMicros: 3, latencyMs: 4, meterFailed: false };
+  writeLog(entry);
+  assert.deepEqual(JSON.parse(log.mock.calls[0].arguments[0]), { event: 'converse', ...entry });
+
+  writeDailyAlarmMetric('abc123', 'prod');
+  const emf = JSON.parse(log.mock.calls[1].arguments[0]);
+  assert.deepEqual(emf._aws.CloudWatchMetrics, [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name: 'UserDailyBilledOver20', Unit: 'Count' }] }]);
+  assert.equal(typeof emf._aws.Timestamp, 'number');
+  assert.equal(emf.Env, 'prod');
+  assert.equal(emf.UserDailyBilledOver20, 1);
+  assert.equal(emf.userHash, 'abc123');
+
+  writeTrialLog({ event: 'auto_trial_created', userHash: 'abc123', hkDay: '2026-11-15' });
+  writeTrialLog({ event: 'auto_trial_refused', reason: 'daily_limit', userHash: 'abc123', hkDay: '2026-11-15' });
+  assert.deepEqual(log.mock.calls.slice(2).map(c => JSON.parse(c.arguments[0])), [
+    { event: 'auto_trial_created', userHash: 'abc123', hkDay: '2026-11-15' },
+    { event: 'auto_trial_refused', reason: 'daily_limit', userHash: 'abc123', hkDay: '2026-11-15' },
+  ]);
+
+  writeGlobalCeilingMetric('sandbox');
+  const ceiling = JSON.parse(log.mock.calls[4].arguments[0]);
+  assert.deepEqual(ceiling._aws.CloudWatchMetrics, [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name: 'GlobalDailyCeilingReached', Unit: 'Count' }] }]);
+  assert.equal(typeof ceiling._aws.Timestamp, 'number');
+  // No user data: only the EMF envelope, the env dimension and the metric value.
+  assert.deepEqual(Object.keys(ceiling).sort(), ['Env', 'GlobalDailyCeilingReached', '_aws']);
+  assert.equal(ceiling.Env, 'sandbox');
+  assert.equal(ceiling.GlobalDailyCeilingReached, 1);
+});
+
+// ---- automatic trial ----
+
+test('a signed-in user with no grant gets the automatic trial on their first request and is served', async () => {
+  const { deps, calls } = fakeDeps(NEW_USER); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(calls.trialReads, 1, 'one strongly consistent re-read before writing');
+  assert.deepEqual(calls.reserved, [['u1', '2026-11-15', 5]], 'one of the Hong Kong day\'s trials is taken before the write');
+  assert.deepEqual(calls.trials, [{ userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-11-15T03:59:00.000Z', validUntil: '2026-12-15T04:00:00.000Z', createdAt: now.toISOString(), createdBy: 'auto-trial' }]);
+  assert.equal(out.status, 200);
+  assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 } });
+  assert.equal(calls.meter[0].periodKey, 'gauto-trial');
+});
+
+test('a user who already has the trial is served from it without another write', async () => {
+  const { deps, calls } = fakeDeps({ loadUser: async () => ({ meta: undefined, grants: [TRIAL] }), periodUsed: async () => 999_999 }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  assert.deepEqual([calls.trialReads, calls.reserved.length, calls.trials.length], [0, 0, 0]);
+  assert.deepEqual(out.events.at(-1).period, { key: 'gauto-trial', usedMicros: 999_999 + BILLED, capMicros: 1_000_000 });
+});
+
+test('two first requests at the same moment write one trial and both are served from it', async () => {
+  const rows: any[] = [];
+  const shared = {
+    ...NEW_USER,
+    loadGrants: async () => rows.map(r => ({ ...r })),
+    // DynamoDB refuses the second conditional put of the same key.
+    createTrial: async (item: any) => { await null; if (rows.length > 0) return false; rows.push(item); return true; },
+  };
+  const a = fakeDeps(shared); const b = fakeDeps(shared);
+  const sa = fakeSink(); const sb = fakeSink();
+  await Promise.all([converse(a.deps, caller, body(), sa.sink), converse(b.deps, caller, body({ requestId: '2b4e28ba-2fa1-4d2b-a5e7-2c0d6f8b9a02' }), sb.sink)]);
+  assert.equal(rows.length, 1);
+  for (const { out } of [sa, sb]) {
+    assert.equal(out.status, 200);
+    assert.deepEqual(out.events.at(-1).period, { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 });
+  }
+});
+
+test('the first request that loses the trial write to a request with a later clock is still served', async () => {
+  const rows: any[] = [];
+  const shared = {
+    ...NEW_USER,
+    loadGrants: async () => rows.map(r => ({ ...r })),
+    createTrial: async (item: any) => { await null; if (rows.length > 0) return false; rows.push(item); return true; },
+  };
+  // The winner's clock is 250 ms ahead of the loser's.
+  const winner = fakeDeps({ ...shared, now: () => new Date(now.getTime() + 250) }); const w = fakeSink();
+  await converse(winner.deps, caller, body(), w.sink);
+  const loser = fakeDeps(shared); const l = fakeSink();
+  await converse(loser.deps, caller, body({ requestId: '2b4e28ba-2fa1-4d2b-a5e7-2c0d6f8b9a02' }), l.sink);
+  assert.equal(rows.length, 1);
+  assert.equal(w.out.status, 200);
+  assert.equal(l.out.status, 200, JSON.stringify(l.out.body));
+  assert.deepEqual(l.out.events.at(-1).period, { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 });
+});
+
+test('a trial user is still stopped by the global daily ceiling and by the kill switch', async () => {
+  const ceiling = fakeDeps(NEW_USER, { globalDaily: async () => DEFAULT_CONFIG.globalDailyCapMicros }); const c = fakeSink();
+  await converse(ceiling.deps, caller, body(), c.sink);
+  assert.deepEqual([c.out.status, c.out.body], [503, { error: 'paused' }]);
+  assert.equal(ceiling.calls.opened.length, 0);
+
+  // The budget kill switch attaches a Deny on bedrock:InvokeModel*, which Bedrock reports as AccessDeniedException.
+  const killed = fakeDeps({ ...NEW_USER, openStream: async () => { throw named('AccessDeniedException'); } }); const k = fakeSink();
+  await converse(killed.deps, caller, body(), k.sink);
+  assert.deepEqual([k.out.status, k.out.body], [502, { error: 'model_unavailable' }]);
+  assert.equal(killed.calls.meter.length, 0);
+});
+
+test('when the day\'s automatic trials are all given, a new user is answered 402 not_entitled: no trial row, no model call', async () => {
+  const { deps, calls } = fakeDeps({ ...NEW_USER, reserveTrial: async (...args: any[]) => { calls.reserved.push(args); return false; } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled' }]);
+  assert.deepEqual(calls.reserved, [['u1', '2026-11-15', 5]]);
+  assert.deepEqual([calls.trials.length, calls.opened.length, calls.meter.length], [0, 0, 0]);
+  assert.deepEqual(calls.logs.map((l: any) => [l.status, l.code]), [['denied', 'not_entitled']]);
+});
+
+test('the day\'s limit comes from the config row, and a user with a grant never takes one of the day\'s trials', async () => {
+  const two = fakeDeps({ ...NEW_USER, loadConfig: async () => ({ ...DEFAULT_CONFIG, autoTrialMaxPerDay: 2 }) }); const t = fakeSink();
+  await converse(two.deps, caller, body(), t.sink);
+  assert.deepEqual(two.calls.reserved, [['u1', '2026-11-15', 2]]);
+
+  // The strongly consistent re-read finds a grant the first read missed: the counter is left alone.
+  const founder = grant({ grantId: 'g-founder' });
+  const missed = fakeDeps({ ...NEW_USER, loadGrants: async () => [founder] }); const m = fakeSink();
+  await converse(missed.deps, caller, body(), m.sink);
+  assert.equal(m.out.status, 200);
+  assert.deepEqual([missed.calls.reserved.length, missed.calls.trials.length], [0, 0]);
+});
+
+test('a failing counter update refuses the request and writes no trial', async () => {
+  const { deps, calls } = fakeDeps({ ...NEW_USER, reserveTrial: async () => { throw new Error('ddb unavailable'); } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [502, { error: 'upstream_error' }]);
+  assert.deepEqual([calls.trials.length, calls.opened.length], [0, 0]);
+});
+
+test('a failing trial write refuses the request and never reaches Bedrock', async () => {
+  const { deps, calls } = fakeDeps({ ...NEW_USER, createTrial: async () => { throw new Error('ddb unavailable'); } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [502, { error: 'upstream_error' }]);
+  assert.equal(calls.opened.length, 0);
+});
+
+test('a bad request never creates a trial', async () => {
+  const { deps, calls } = fakeDeps(NEW_USER); const { out, sink } = fakeSink();
+  await converse(deps, caller, '{', sink);
+  assert.equal(out.status, 400);
+  assert.deepEqual([calls.trialReads, calls.reserved.length, calls.trials.length], [0, 0, 0]);
+});
+
+test('a used-up trial stays used up when its row is re-created under the same id, and a second write of that id is refused', async () => {
+  // The period counter lives under the grant id, so a fresh row with new dates still meets the old usage.
+  const recreated = { ...TRIAL, validFrom: '2026-11-14T00:00:00.000Z', validUntil: '2026-12-14T00:00:00.000Z', createdAt: '2026-11-14T00:00:00.000Z' };
+  const asked: string[] = [];
+  const { deps, calls } = fakeDeps({ loadUser: async () => ({ meta: undefined, grants: [recreated] }), periodUsed: async (_u: string, key: string) => { asked.push(key); return 1_000_000; } });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [402, { error: 'trial_credit_used' }]);
+  assert.deepEqual(asked, ['gauto-trial']);
+  assert.deepEqual([calls.trials.length, calls.opened.length], [0, 0]);
+});
+
+test('a trial that is used up and expired answers not_entitled without reading usage or writing a trial', async () => {
+  const expired = { ...TRIAL, validUntil: '2026-11-15T04:00:00.000Z' };
+  let usageReads = 0;
+  const { deps, calls } = fakeDeps({ loadUser: async () => ({ meta: undefined, grants: [expired] }), periodUsed: async () => { usageReads++; return 5_000_000; } });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled' }]);
+  assert.deepEqual([usageReads, calls.trialReads, calls.trials.length, calls.opened.length], [0, 0, 0, 0]);
+});
+
+// ---- SSE keep-alive ----
+
+/** Lets everything that is ready to run, run. Timers are mocked in these tests, so time moves only on tick(). */
+const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+/** Moves the mocked clock one keep-alive interval at a time: one tick() runs a timer set inside a callback only on the next tick. */
+const intervals = (t: any, count: number) => { for (let i = 0; i < count; i++) t.mock.timers.tick(KEEP_ALIVE_MS); };
+function gate() {
+  let open!: () => void;
+  const closed = new Promise<void>(resolve => { open = resolve; });
+  return { closed, open };
+}
+const TOOLS = { tools: [{ toolSpec: { name: 'search_mail', inputSchema: { json: { type: 'object' } } } }] };
+// DeepSeek with tools is the mode that holds every event until the reply is complete.
+const HELD = { loadConfig: async () => ({ ...DEFAULT_CONFIG, models: { ...DEFAULT_CONFIG.models, chat: { primary: 'deepseek.v3.2', fallback: null } } }) };
+
+test('the keep-alive interval is 15 seconds', () => assert.equal(KEEP_ALIVE_MS, 15_000));
+
+test('a held reply that takes longer than the interval sends keep-alive comments before its first data event, and none after done', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const model = gate();
+  const { deps } = fakeDeps({ ...HELD, openStream: async () => (async function* () { yield text('held'); await model.closed; yield stop('end_turn'); yield usage(10, 5); })() });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body({ tools: TOOLS }), sink);
+  await settle();
+  assert.deepEqual(out.timeline, ['start'], 'the stream is open and nothing has been sent');
+
+  t.mock.timers.tick(KEEP_ALIVE_MS - 1);
+  assert.deepEqual(out.timeline, ['start']);
+  t.mock.timers.tick(1);
+  assert.deepEqual(out.timeline, ['start', 'keep-alive']);
+  intervals(t, 2);
+  assert.deepEqual(out.timeline, ['start', 'keep-alive', 'keep-alive', 'keep-alive'], 'one per quiet interval');
+
+  model.open();
+  await run;
+  assert.deepEqual(out.timeline, ['start', 'keep-alive', 'keep-alive', 'keep-alive', 'delta', 'done', 'end']);
+  // A keep-alive is not an event: the client sees the same events as without it.
+  assert.deepEqual(out.events.map((e: any) => e.type), ['delta', 'done']);
+  intervals(t, 10);
+  assert.deepEqual(out.timeline.at(-1), 'end', 'nothing is written after the stream ends');
+  assert.equal(out.timeline.filter((x: string) => x === 'keep-alive').length, 3);
+});
+
+test('in pass-through mode a keep-alive is sent only after 15 quiet seconds: every event sent starts the wait again', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const first = gate(); const second = gate();
+  const { deps } = fakeDeps({ openStream: async () => (async function* () { yield text('a'); await first.closed; yield text('b'); await second.closed; yield stop('end_turn'); yield usage(10, 5); })() });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body(), sink);
+  await settle();
+  assert.deepEqual(out.timeline, ['start', 'delta']);
+
+  t.mock.timers.tick(10_000);
+  first.open();
+  await settle();
+  assert.deepEqual(out.timeline, ['start', 'delta', 'delta']);
+  t.mock.timers.tick(10_000);
+  assert.deepEqual(out.timeline, ['start', 'delta', 'delta'], '20 s since the stream opened, but only 10 s since the last event');
+  t.mock.timers.tick(5_000);
+  assert.deepEqual(out.timeline, ['start', 'delta', 'delta', 'keep-alive']);
+
+  second.open();
+  await run;
+  assert.deepEqual(out.timeline, ['start', 'delta', 'delta', 'keep-alive', 'done', 'end']);
+  intervals(t, 10);
+  assert.equal(out.timeline.at(-1), 'end');
+});
+
+test('the keep-alive timer is cleared when the upstream fails, in every way a stream can fail', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const failures: [string, (wait: Promise<void>) => AsyncIterable<any>, any][] = [
+    ['an exception event', wait => (async function* () { yield text('a'); await wait; yield { modelStreamErrorException: {} }; })(), {}],
+    ['a thrown error', wait => (async function* () { yield text('a'); await wait; throw new Error('boom'); })(), {}],
+    ['a held reply that fails', wait => (async function* () { yield text('a'); await wait; throw new Error('boom'); })(), { ...HELD, tools: true }],
+  ];
+  for (const [label, stream, { tools, ...over }] of failures) {
+    const model = gate();
+    const { deps } = fakeDeps({ ...over, openStream: async () => stream(model.closed) });
+    const { out, sink } = fakeSink();
+    const run = converse(deps, caller, body(tools ? { tools: TOOLS } : {}), sink);
+    await settle();
+    t.mock.timers.tick(KEEP_ALIVE_MS);
+    assert.equal(out.timeline.at(-1), 'keep-alive', label);
+    model.open();
+    await run;
+    assert.deepEqual(out.timeline.slice(-2), ['error', 'end'], label);
+    const length = out.timeline.length;
+    intervals(t, 10);
+    assert.equal(out.timeline.length, length, `${label}: nothing after the error`);
+  }
+
+  // A failure outside the model stream, after the stream opened, ends the same way.
+  const model = gate();
+  const { deps } = fakeDeps({ openStream: async () => (async function* () { yield text('a'); await model.closed; yield stop('end_turn'); yield usage(10, 5); })() });
+  let clock = 0;
+  deps.now = () => { if (clock++ > 2) throw new Error('clock failed'); return now; };
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body(), sink);
+  await settle();
+  model.open();
+  await run.catch(() => {});
+  const length = out.timeline.length;
+  intervals(t, 10);
+  assert.equal(out.timeline.length, length, 'no keep-alive after an unexpected failure');
+  assert.ok(!out.timeline.slice(out.timeline.indexOf('end')).includes('keep-alive'));
+});
+
+test('a request refused before the stream opens never starts the keep-alive', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const runs: [string, Record<string, any>][] = [
+    ['not entitled', { loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => NO_TRIALS }],
+    ['both models unavailable', { openStream: async () => { throw named('AccessDeniedException'); } }],
+    ['bad request', {}],
+  ];
+  for (const [label, over] of runs) {
+    const { deps } = fakeDeps(over); const { out, sink } = fakeSink();
+    await converse(deps, caller, label === 'bad request' ? '{' : body(), sink);
+    intervals(t, 10);
+    assert.deepEqual(out.timeline, [], label);
+    assert.notEqual(out.status, 200, label);
+  }
+});
+
+test('once the client is gone the keep-alive stops, while the request is still metered', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // The sink reports a closed stream by returning false, or by throwing.
+  for (const gone of [() => false, () => { throw new Error('write after end'); }]) {
+    const model = gate();
+    let pings = 0;
+    const { deps, calls } = fakeDeps({ openStream: async () => (async function* () { yield text('a'); await model.closed; yield stop('end_turn'); yield usage(10, 5); })() });
+    const { sink } = fakeSink({ keepAlive: () => { pings++; return gone(); } });
+    const run = converse(deps, caller, body(), sink);
+    await settle();
+    t.mock.timers.tick(KEEP_ALIVE_MS);
+    assert.equal(pings, 1);
+    intervals(t, 10);
+    assert.equal(pings, 1, 'no second attempt on a closed stream');
+    model.open();
+    await run;
+    assert.equal(calls.meter.length, 1);
+  }
+});
+
+test('the keep-alive carries nothing and logs nothing: it is asked for with no arguments, and no line is written for it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const model = gate();
+  const seen: any[][] = [];
+  const printed: string[] = [];
+  for (const method of ['log', 'info', 'warn', 'error'] as const) t.mock.method(console, method, (...args: any[]) => { printed.push(args.join(' ')); });
+  const { deps, calls } = fakeDeps({ openStream: async () => (async function* () { yield text('SECRET-REPLY'); await model.closed; yield stop('end_turn'); yield usage(10, 5); })() });
+  const { sink } = fakeSink({ keepAlive: (...args: any[]) => { seen.push(args); return true; } });
+  const run = converse(deps, caller, body({ messages: [{ role: 'user', content: [{ text: 'SECRET-PROMPT' }] }] }), sink);
+  await settle();
+  intervals(t, 2);
+  assert.deepEqual(printed, [], 'a keep-alive prints nothing');
+  assert.deepEqual(calls.logs, [], 'and writes no request log line');
+  model.open();
+  await run;
+  assert.deepEqual(seen, [[], []]);
+  assert.deepEqual(printed, []);
+  // One request, one log line, as without keep-alives; neither the prompt nor the reply is in it.
+  assert.equal(calls.logs.length, 1);
+  assert.ok(!JSON.stringify(calls.logs).includes('SECRET'));
+});
+
+test('every keep-alive timer is unreferenced and cleared, so it can neither keep the Lambda alive nor fire after the request', async (t) => {
+  // Real timers here: the handles themselves are inspected.
+  const created: any[] = []; const cleared = new Set<any>();
+  const realSet = globalThis.setTimeout; const realClear = globalThis.clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn: any, ms: number, ...args: any[]) => {
+    const handle = realSet(fn, ms, ...args);
+    if (ms === KEEP_ALIVE_MS) created.push(handle);
+    return handle;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (handle: any) => { cleared.add(handle); realClear(handle); });
+
+  const runs: [string, Record<string, any>, Record<string, any>][] = [
+    ['done', { openStream: async () => from([text('a'), text('b'), stop('end_turn'), usage(10, 5)]) }, {}],
+    ['held', { ...HELD, openStream: async () => from([text('a'), stop('end_turn'), usage(10, 5)]) }, { tools: TOOLS }],
+    ['upstream failure', { openStream: async () => thenFail([text('a')]) }, {}],
+    ['client gone', { openStream: async () => from([text('a'), stop('end_turn'), usage(10, 5)]) }, {}],
+  ];
+  for (const [label, over, request] of runs) {
+    created.length = 0; cleared.clear();
+    const { deps } = fakeDeps(over);
+    const gone = () => { throw new Error('write after end'); };
+    const { sink } = fakeSink(label === 'client gone' ? { start: gone, send: gone, end: gone } : {});
+    await converse(deps, caller, body(request), sink);
+    assert.ok(created.length >= 2, `${label}: a timer when the stream opens and after each event`);
+    for (const handle of created) {
+      assert.equal(handle.hasRef(), false, `${label}: unreferenced`);
+      assert.ok(cleared.has(handle), `${label}: cleared`);
+    }
+  }
+});
+
+test('nothing follows done or error, even when the work after the last event is slow', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [last, stream] of [['done', () => from([text('a'), stop('end_turn'), usage(10, 5)])], ['error', () => thenFail([text('a')])]] as const) {
+    const lease = gate();
+    const { deps } = fakeDeps({ openStream: async () => stream() }, { release: async () => { await lease.closed; } });
+    const { out, sink } = fakeSink();
+    const run = converse(deps, caller, body(), sink);
+    await settle();
+    assert.deepEqual(out.timeline, ['start', 'delta', last, 'end'], 'the reply is complete; only the lease release is still running');
+    intervals(t, 3);
+    assert.deepEqual(out.timeline, ['start', 'delta', last, 'end'], `no keep-alive after ${last}`);
+    lease.open();
+    await run;
+    intervals(t, 3);
+    assert.deepEqual(out.timeline, ['start', 'delta', last, 'end']);
+  }
+});

@@ -3,7 +3,10 @@
 # Re-deploys all 5 CDK stacks, re-registers Stripe webhook, refreshes Secrets Manager.
 # Idempotent -- safe to re-run.
 #
-# Usage: ./resume.sh
+# Usage: STRIPE_PRO_PRICE_ID=... STRIPE_TEAM_PRICE_ID=... STRIPE_PORTAL_CONFIGURATION_ID=... ./resume.sh
+#
+# The three Stripe ids must be exported: the Payment stack refuses to synthesise without them, so step 1
+# stops here instead of deploying empty ids over the live ones. Nothing after step 1 runs when it fails.
 set -euo pipefail
 
 PROFILE=jarvis-deploy
@@ -73,14 +76,25 @@ aws secretsmanager update-secret \
 echo ""
 echo "[6/6] Force Lambda cold start..."
 TS=$(date +%s)
-aws lambda update-function-configuration \
-  --function-name jarvis-sandbox-stripe-webhook \
-  --environment "Variables={STRIPE_SECRET_NAME=jarvis/sandbox/stripe,USER_META_TABLE=jarvis-sandbox-user-meta,ENV=sandbox,SECRET_VERSION=$TS}" \
-  --profile $PROFILE --region $REGION --query LastModified --output text >/dev/null
-aws lambda update-function-configuration \
-  --function-name jarvis-sandbox-stripe-checkout \
-  --environment "Variables={STRIPE_SECRET_NAME=jarvis/sandbox/stripe,USER_META_TABLE=jarvis-sandbox-user-meta,ENV=sandbox,APP_DOMAIN=jarvis-automation.com,SECRET_VERSION=$TS}" \
-  --profile $PROFILE --region $REGION --query LastModified --output text >/dev/null
+# update-function-configuration replaces the whole environment, so the variables the deploy just set (Stripe
+# ids, trial days, table names) are read back and sent again with only SECRET_VERSION changed.
+force_cold_start() {
+  local current merged
+  current=$(aws lambda get-function-configuration \
+    --function-name "$1" \
+    --profile $PROFILE --region $REGION --query 'Environment.Variables' --output json)
+  merged=$(CURRENT="$current" SECRET_VERSION="$TS" node -e '
+    const variables = JSON.parse(process.env.CURRENT);
+    if (variables === null || typeof variables !== "object" || Array.isArray(variables)) throw new Error("the function has no readable environment");
+    console.log(JSON.stringify({ Variables: { ...variables, SECRET_VERSION: process.env.SECRET_VERSION } }));
+  ')
+  aws lambda update-function-configuration \
+    --function-name "$1" \
+    --environment "$merged" \
+    --profile $PROFILE --region $REGION --query LastModified --output text >/dev/null
+}
+force_cold_start jarvis-sandbox-stripe-webhook
+force_cold_start jarvis-sandbox-stripe-checkout
 
 bash "$(dirname "$0")/sync-cdk-outputs.sh" sandbox
 

@@ -5,6 +5,7 @@ import GoogleConnectSteps from '../components/GoogleConnectSteps';
 import WindowControls from '../components/WindowControls';
 import { currentAi } from '../lib/ai-choice';
 import { googleAccounts, googleCancelConnect, googleConnect, markOnboardingComplete, type GoogleAccounts } from '../lib/commands';
+import { reconnectErrorText } from '../lib/google-reconnect';
 import '../styles/setup.css';
 
 /**
@@ -36,7 +37,8 @@ export default function QuickSetup({ onDone, onMailSetup }: { onDone: () => void
   async function connect() {
     setConnecting(true); setError('');
     try { await googleConnect(false); }
-    catch (e) { setError(String(e)); }
+    // A reconnect that ended on another account changed nothing; say which account it is for.
+    catch (e) { setError(reconnectErrorText(e, google?.email ?? '', text) ?? String(e)); }
     finally { await refreshGoogle(); setConnecting(false); }
   }
   async function finish() {
