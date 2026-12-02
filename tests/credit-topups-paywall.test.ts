@@ -33,6 +33,39 @@ const zeroBalance: JarvisAiCredit = { ...topUpOnly, entitled: false, state: 'non
 const inDebt: JarvisAiCredit = { ...zeroBalance, state: 'debt', debt_usd_micros: 1_282_051 };
 const suspended: JarvisAiCredit = { ...both, entitled: false, state: 'suspended' };
 
+// The rule itself, on its own: it is one function, so that a change of the
+// rule is a change to it and to this test, and to nothing else.
+test('the pass rule: a top-up balance above zero, with no amount owing and no suspension', () => {
+  // Passes: any balance above zero, with a plan's allowance or without, used up or not, however small.
+  assert.equal(spendableBalance(topUpOnly), true);
+  assert.equal(spendableBalance(both), true);
+  assert.equal(spendableBalance(usedUp), true);
+  assert.equal(spendableBalance({ ...topUpOnly, balance: { usd_micros: 1, hkd: '0.00' } }), true);
+  // A pause for everyone is not the account's state: its balance still counts.
+  assert.equal(spendableBalance({ ...topUpOnly, paused: true }), true);
+  // Does not pass: no balance.
+  assert.equal(spendableBalance(zeroBalance), false);
+  assert.equal(spendableBalance({ ...both, balance: undefined }), false);
+  assert.equal(spendableBalance({ ...both, balance: { usd_micros: -5, hkd: '0.00' } }), false);
+  // Does not pass: an amount owing, by the state or by the figure, whatever the balance.
+  assert.equal(spendableBalance(inDebt), false);
+  assert.equal(spendableBalance({ ...both, entitled: false, state: 'debt' }), false);
+  assert.equal(spendableBalance({ ...both, debt_usd_micros: 1 }), false);
+  // Does not pass: a suspension (a payment in dispute), whatever the balance.
+  assert.equal(spendableBalance(suspended), false);
+  // Does not pass: the allowance alone, a server without top-ups, nothing reported.
+  assert.equal(spendableBalance(old), false);
+  assert.equal(spendableBalance(null), false);
+  assert.equal(spendableBalance(undefined), false);
+  // The HK$ strings are for showing: the rule reads the server's micro-US$ figures only.
+  assert.equal(spendableBalance({ ...zeroBalance, balance: { usd_micros: 0, hkd: '50.00' } }), false);
+  assert.equal(spendableBalance({ ...both, debt_hkd: '0.00' }), true);
+  // The gate asks this function and reads nothing else about the credit.
+  const gate = source('../src/lib/paywall.ts');
+  assert.equal(gate.match(/jarvis_ai/g)?.length, 1);
+  assert.match(gate, /if \(topUps && spendableBalance\(status\.jarvis_ai\)\) return 'open';/);
+});
+
 test('the paywall: top-up credit that can be spent lets the account in, where the build sells it', () => {
   const free: AccountStatus = { available: true, signed_in: true, email: 'a@example.com', tier: 'free', subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false, trial_days: 28, plan_checked: 'live' };
   const withCredit = (jarvis_ai: JarvisAiCredit | null | undefined): AccountStatus => ({ ...free, jarvis_ai });
