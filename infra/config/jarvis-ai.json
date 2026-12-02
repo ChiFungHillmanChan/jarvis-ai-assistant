@@ -5,7 +5,7 @@
   },
   "defaults": {
     "multiplierBps": 20000,
-    "includedMicros": 20000000,
+    "includedMicros": 12820512,
     "defaultCapMicros": 60000000,
     "trialCreditMicros": 20000000,
     "autoTrialCreditMicros": 1000000,

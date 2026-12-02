@@ -15,8 +15,8 @@ const SUBS = { ...DEFAULT_CONFIG, subscriptionAccess: true };
 
 test('no row and no grant is not entitled', () => assert.deepEqual(resolvePlan(undefined, [], DEFAULT_CONFIG, now), NONE));
 
-test('active Pro uses the Stripe period with US$20 included, US$60 cap and billed overage', () =>
-  assert.deepEqual(resolvePlan(pro, [], SUBS, now), { entitled: true, source: 'subscription', state: 'pro', periodKey: 's2026-11-03T00:00:00.000Z', periodEndsAt: '2026-12-03T00:00:00.000Z', includedMicros: 20_000_000, capMicros: 60_000_000, hardStop: false, meterToStripe: true }));
+test('active Pro uses the Stripe period with HK$100 included, US$60 cap and billed overage', () =>
+  assert.deepEqual(resolvePlan(pro, [], SUBS, now), { entitled: true, source: 'subscription', state: 'pro', periodKey: 's2026-11-03T00:00:00.000Z', periodEndsAt: '2026-12-03T00:00:00.000Z', includedMicros: 12_820_512, capMicros: 60_000_000, hardStop: false, meterToStripe: true }));
 
 test('a Stripe trial stops hard at the trial credit and is never metered', () => {
   const p = resolvePlan({ ...pro, subscriptionStatus: 'trialing' }, [], SUBS, now);

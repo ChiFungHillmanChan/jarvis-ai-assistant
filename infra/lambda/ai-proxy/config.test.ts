@@ -143,6 +143,11 @@ test('the top-up settings equal the registry, so the two cannot drift', () => {
   assert.equal(DEFAULT_CONFIG.creditExpiryMonths, credit_expiry_months);
 });
 
+test('the Pro allowance equals the registry, so the two cannot drift', () => {
+  const registry = JSON.parse(readFileSync(new URL('../../../registry/registry.json', import.meta.url), 'utf8'));
+  assert.equal(DEFAULT_CONFIG.includedMicros, registry.managed.allowances_usd_micros.pro);
+});
+
 test('a stored row that omits the top-up settings takes the shipped ones; a wrong value makes the row invalid, which pauses', () => {
   const { hkdPerUsdE4, topUpPacksHkd, creditExpiryMonths, ...old } = DEFAULT_CONFIG;
   assert.deepEqual(effectiveConfig({ config: 'current', body: JSON.stringify(old) }), { config: DEFAULT_CONFIG, invalid: false });

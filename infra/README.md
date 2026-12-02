@@ -655,6 +655,8 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 
 設定列（見下文「JARVIS AI 營運」）的三個欄位：`hkdPerUsdE4`（70000 至 90000）、`topUpPacksHkd`（1 至 10 個互不相同的正整數，每個不多於 10000）、`creditExpiryMonths`（1 至 60）。預設值在 `config/jarvis-ai.json`，並有測試確保與 `registry/registry.json` 的 `managed.hkd_per_usd`、`managed.top_up_packs_hkd`、`managed.credit_expiry_months` 相同。設定列存在但缺少這三個欄位時使用預設值；任何一個超出範圍時整個設定列無效，等同全域暫停。更改匯率只影響其後入帳的額度。更改面額時，須同時部署對應的 `stripeTopUpPriceIds`。
 
+Pro 訂閱的月度額度是 `includedMicros`，預設 12820512 微美元，即 HK$100 按 7.8 的匯率換算並向下取整（與 HK$100 面額入帳的微美元相同），`allowance.included_hkd` 顯示 `"100.00"`；測試確保它與 `registry/registry.json` 的 `managed.allowances_usd_micros.pro` 相同。這個額度只在設定列的 `subscriptionAccess` 為 `true` 時適用（預設 `false`，即訂閱本身不給予 JARVIS AI）；Pro 每月可用的上限是 `defaultCapMicros`（US$60），不是 `includedMicros`。更改匯率不會改變 `includedMicros`，HK$ 顯示會隨之改變。
+
 ### Stripe 設定
 
 - 每個面額一個港元、一次性的 Price，id 以 `stripeTopUpPriceIds` 提供（見「Stripe id 與合成」）。
