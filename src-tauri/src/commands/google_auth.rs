@@ -182,22 +182,24 @@ async fn reconnect_main(auth: &GoogleAuth, db: &Database, scopes: Vec<String>, m
     let session = auth.fresh_session();
     session.start_reconnect_flow(scopes, main, SignIn::Assistant).await?;
     let token = session.ensure_access_token().await?;
-    let chosen = signed_in_email(&session, &token).await;
-    take_reconnect(auth, db, &session, token, main, chosen.as_deref()).await
+    // As for Gmail: an account that cannot be confirmed is not taken.
+    let chosen = signed_in_email(&session, &token)
+        .await
+        .ok_or("Could not confirm which Google account was chosen. Please try again.")?;
+    take_reconnect(auth, db, &session, token, main, &chosen).await
 }
 
-/// Adopt a finished reconnect of `main`, unless it is known to be for another
-/// account. An address Google did not report (offline, say) is taken as the
-/// account its page opened on, so a reconnect does not fail on a profile call.
+/// Adopt a finished reconnect of `main`, unless it came back for `chosen`,
+/// another account.
 async fn take_reconnect(
     auth: &GoogleAuth,
     db: &Database,
     session: &GoogleAuth,
     token: String,
     main: &str,
-    chosen: Option<&str>,
+    chosen: &str,
 ) -> Result<(), String> {
-    if let Some(chosen) = chosen.filter(|chosen| !main.eq_ignore_ascii_case(chosen)) {
+    if !main.eq_ignore_ascii_case(chosen) {
         discard_sign_in(db, session, token, chosen).await;
         return Err(WRONG_ACCOUNT.to_string());
     }
@@ -630,16 +632,10 @@ mod tests {
         auth.refuse_for_tests();
         let session = reconnected("1//new-grant", &[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE]);
 
-        take_reconnect(&auth, &db, &session, "token".to_string(), "me@example.com", Some("Me@Example.com")).await.unwrap();
+        take_reconnect(&auth, &db, &session, "token".to_string(), "me@example.com", "Me@Example.com").await.unwrap();
         assert!(!auth.needs_reconnect());
         assert!(auth.gmail_granted());
         assert_eq!(auth.refresh_token.lock().unwrap().as_deref(), Some("1//new-grant"));
-
-        // Google did not say which account: the one its page opened on.
-        let unconfirmed = GoogleAuth::signed_in_for_tests(&[CALENDAR_EVENTS_SCOPE]);
-        unconfirmed.refuse_for_tests();
-        take_reconnect(&unconfirmed, &db, &session, "token".to_string(), "me@example.com", None).await.unwrap();
-        assert!(!unconfirmed.needs_reconnect());
     }
 
     /// Another account chosen in the browser must not become the main
@@ -654,14 +650,14 @@ mod tests {
         let (stranger, mailbox) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
 
         let session = reconnected(&stranger, &[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE]);
-        let result = take_reconnect(&auth, &db, &session, "token".to_string(), "me@example.com", Some("other@example.com")).await;
+        let result = take_reconnect(&auth, &db, &session, "token".to_string(), "me@example.com", "other@example.com").await;
         assert_eq!(result, Err(WRONG_ACCOUNT.to_string()));
         assert!(auth.needs_reconnect(), "the main account is still the one to reconnect");
         assert_eq!(auth.refresh_token.lock().unwrap().as_deref(), Some("1//test"));
         assert!(REVOKED_IN_TESTS.lock().unwrap().contains(&stranger), "JARVIS keeps no grant for that account");
 
         let session = reconnected(&mailbox, &[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE]);
-        let result = take_reconnect(&auth, &db, &session, "token".to_string(), "me@example.com", Some("work@example.com")).await;
+        let result = take_reconnect(&auth, &db, &session, "token".to_string(), "me@example.com", "work@example.com").await;
         assert_eq!(result, Err(WRONG_ACCOUNT.to_string()));
         assert!(!REVOKED_IN_TESTS.lock().unwrap().contains(&mailbox), "a connected mailbox is on that account");
     }
