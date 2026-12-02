@@ -405,7 +405,7 @@ mod tests {
     fn jarvis_ai_status_reports_use_and_the_servers_credit() {
         let _offered = jarvis_proxy::tests::offer("http://127.0.0.1:9");
         let row = entry_for(&choice("jarvis_ai", None, None)).unwrap();
-        let credit = JarvisAiCredit { entitled: true, state: "grant_trial".into(), used_micros: 250_000, cap_micros: 1_000_000, paused: false, period_ends_at: Some("2027-01-01T09:30:00.000Z".into()) };
+        let credit = JarvisAiCredit { entitled: true, state: "grant_trial".into(), used_micros: 250_000, cap_micros: 1_000_000, paused: false, period_ends_at: Some("2027-01-01T09:30:00.000Z".into()), ..JarvisAiCredit::default() };
         let signed_in = AccountStatus { available: true, signed_in: true, plan_checked: PlanChecked::Live, jarvis_ai: Some(credit.clone()), ..AccountStatus::default() };
         assert_eq!(jarvis_ai_status_from(signed_in.clone(), std::slice::from_ref(&row)), JarvisAiStatus { offered: true, signed_in: true, in_use: true, credit: Some(credit) });
         let gemini = entry_for(&choice("gemini", None, None)).unwrap();
