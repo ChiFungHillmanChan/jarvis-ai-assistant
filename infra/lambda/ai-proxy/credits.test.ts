@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
 const {
@@ -8,6 +9,10 @@ const {
   planReleaseRecorded, planReserve, planSettle, planSweep, spendOrder, spendableMicros,
   beyondHold, holdBesideAllowance, lotRateE4, refundStep, refundTakeable, shortOfHold,
 } = loadTs('lambda/ai-proxy/credits.ts');
+
+const { FLAG_KINDS, HISTORY_KINDS, NOTICE_KINDS } = loadTs('lambda/ai-proxy/credits.ts');
+const require = createRequire(import.meta.url);
+const { documented } = require('../../test-support/readme-contract.cjs');
 
 const RATE = 78_000;
 const now = new Date('2026-12-02T04:00:00.000Z');
@@ -1290,4 +1295,54 @@ test('provisional default 6: a refund or a lost dispute takes credit whatever re
   state = apply(state, refunded);
   const settled = planSettle(state, 'r1', 250_000, later(6_000));
   assert.deepEqual([settled.split.topupMicros, settled.split.debtMicros, settled.mutation.debtMicros], [0, 250_000, 250_000]);
+});
+
+// ---- The README's lists of kinds are the code's lists ----
+
+test('the README lists every notice kind, every ledger line type and every flag kind the code can write, and no other', () => {
+  // The types of a notice, a ledger line and a flag are derived from these lists, so the code cannot write a kind outside them.
+  assert.deepEqual(documented('notice-kinds'), [...NOTICE_KINDS].sort());
+  assert.deepEqual(documented('history-types'), [...HISTORY_KINDS].sort());
+  assert.deepEqual(documented('flag-kinds'), [...FLAG_KINDS].sort());
+  assert.deepEqual([NOTICE_KINDS.length, HISTORY_KINDS.length, FLAG_KINDS.length], [7, 9, 13]);
+});
+
+test('every kind in those lists is really written by a planner, so none is listed for nothing', () => {
+  const seen = { notices: new Set<string>(), history: new Set<string>(), flags: new Set<string>() };
+  const note = (mutation: any) => {
+    if (!mutation) return mutation;
+    for (const notice of mutation.notices) seen.notices.add(notice.kind);
+    for (const line of mutation.history) seen.history.add(line.kind);
+    for (const flag of mutation.flags) seen.flags.add(flag.kind);
+    return mutation;
+  };
+  const step = (state: any, mutation: any) => apply(state, note(mutation));
+  const purchase = (lotId: string, at: Date) => ({ lotId, paymentIntentId: `pi_${lotId}`, hkdPaidCents: 5_000, rateE4: RATE, purchasedAt: at.toISOString(), expiryMonths: 12 });
+  // Purchase, a refund with a shortfall on another lot and a debt, its failure, a top-up that pays the debt.
+  let state = step(EMPTY_STATE, planPurchase(EMPTY_STATE, purchase('cs_a', now), now));
+  state = step(state, planPurchase(state, purchase('cs_b', later(1)), later(1)));
+  state = { ...state, lots: state.lots.map((lot: any) => (lot.lotId === 'cs_a' ? { ...lot, remainingMicros: 0 } : { ...lot, remainingMicros: 1_000_000 })) };
+  const refunded = note(planRefund(state, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 }, false, later(2)));
+  state = apply(state, refunded);
+  state = step(state, planRefundFailed(state, refunded.refund, 'failed', later(3)));
+  note(planRefund(state, { refundId: 're_2', kind: 'refund', lotId: 'cs_a', hkdCents: 6_000 }, false, later(4)));
+  note(planRefundSkipped(state, { refundId: 're_3', kind: 'refund', lotId: 'cs_a', hkdCents: 1 }, 'failed', false, later(4)));
+  state = step(state, planPurchase(state, purchase('cs_c', later(5)), later(5)));
+  // A hold whose lot is refunded before it settles above its hold; a stale hold; a hold already recorded.
+  state = step(state, planReserve(state, request({ lotMicros: 100_000 }), later(6)).mutation);
+  state = step(state, planRefund(state, { refundId: 're_4', kind: 'refund', lotId: 'cs_c', hkdCents: 5_000 }, false, later(7)));
+  note(planSettle(state, 'r1', 300_000, later(8)).mutation);
+  note(planSweep(state, 'r1', 10, 20, later(8 + STALE_RESERVATION_MS)).mutation);
+  note(planReleaseRecorded(state, 'r1', later(8 + STALE_RESERVATION_MS)));
+  // Disputes: opened, won and lost. Then expiry.
+  let disputed = step(EMPTY_STATE, planPurchase(EMPTY_STATE, purchase('cs_d', now), now));
+  disputed = step(disputed, planDisputeOpened(disputed, { disputeId: 'dp_1', lotId: 'cs_d', hkdCents: 5_000 }, null, later(1)));
+  note(planDisputeClosed(disputed, { disputeId: 'dp_1', lotId: 'cs_d', hkdCents: 5_000, outcome: 'won' }, null, false, later(2)));
+  note(planDisputeClosed(disputed, { disputeId: 'dp_1', lotId: 'cs_d', hkdCents: 5_000, outcome: 'lost' }, null, false, later(2)));
+  note(planExpiry(disputed, new Date('2028-01-01T00:00:00.000Z')));
+  assert.deepEqual([...seen.notices].sort(), [...NOTICE_KINDS].sort());
+  assert.deepEqual([...seen.history].sort(), [...HISTORY_KINDS].sort());
+  // Four flags are raised by the webhook and the store, not by a planner; their own tests cover them.
+  const elsewhere = ['change_too_large', 'currency_mismatch', 'dispute_status_unknown', 'payment_mismatch'];
+  assert.deepEqual([...seen.flags, ...elsewhere].sort(), [...FLAG_KINDS].sort());
 });

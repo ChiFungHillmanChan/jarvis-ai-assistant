@@ -20,6 +20,8 @@ Object.assign(process.env, { AI_CREDITS_TABLE: 'credits', AI_USAGE_TABLE: 'usage
 const { handler, DEFAULT_PAGE, MAX_PAGE } = loadTs('lambda/me/history.ts');
 const store = loadTs('lambda/ai-proxy/credit-store.ts');
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
+const { HISTORY_KINDS } = loadTs('lambda/ai-proxy/credits.ts');
+const { documented, paths } = require('../../test-support/readme-contract.cjs');
 
 const event = (routeKey: string, query: Record<string, string> = {}, sub: unknown = 'u1'): any => ({ routeKey, queryStringParameters: query, requestContext: { authorizer: { jwt: { claims: { sub } } } } });
 const call = async (routeKey: string, query: Record<string, string> = {}, sub: unknown = 'u1') => {
@@ -150,6 +152,37 @@ test('GET /billing/history returns purchases, refunds, expiries and debt settlem
   assert.equal(first.body.items.length, 50);
   const second = await call('GET /billing/history', { cursor: first.body.next_cursor }, 'u3');
   assert.deepEqual([second.body.items.length, second.body.next_cursor, second.body.items.at(-1).reference], [10, null, 'cs_0']);
+});
+
+test('the README lists every field GET /usage and GET /billing/history return, and no other', async () => {
+  db = tables(); failing = false;
+  // Rows of every shape the routes read: paid by the allowance, by credit, owed, estimated, and one from before top-ups.
+  db.seed('usage', usageRow('u1', 0));
+  db.seed('usage', usageRow('u1', 1, { allowanceMicros: 1, topupMicros: 2, debtMicros: 3, unfundedMicros: 0, creditCentsE8: 5 * 78_000, estimated: true, absorbedMaxMicros: 9 }));
+  const usage = await call('GET /usage');
+  assert.equal(usage.status, 200);
+  assert.deepEqual(paths(usage.body), documented('usage'));
+  // Every row has every field, whatever was stored for it.
+  for (const item of usage.body.items) assert.deepEqual(paths({ items: [item], next_cursor: null }), documented('usage'));
+  // The next page's cursor is the same field, as a string.
+  for (let i = 2; i < 6; i++) db.seed('usage', usageRow('u1', i));
+  assert.deepEqual(paths((await call('GET /usage', { limit: '2' })).body), documented('usage'));
+
+  // A ledger with a purchase, a refund that takes from another lot and leaves a debt, and a top-up that pays it.
+  await buy('u1', 'cs_a', 1);
+  await buy('u1', 'cs_b', 2);
+  await store.reserveCredit(ledger(), 'u1', { requestId: 'r1', periodKey: 'm', allowanceMicros: 0, lotMicros: 12_820_512, exact: true, workload: 'chat', modelId: 'm', requestBytes: 1, maxTokens: 1, appVersion: null }, new Date(time(3)));
+  await store.settleCredit(ledger(), 'u1', 'r1', 12_820_512, new Date(time(4)), () => []);
+  await store.applyRefund(ledger(), 'u1', { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 }, new Date(time(5)));
+  await buy('u1', 'cs_c', 6);
+  const history = await call('GET /billing/history');
+  assert.equal(history.status, 200);
+  assert.deepEqual(paths(history.body), documented('history'));
+  for (const item of history.body.items) assert.deepEqual(paths({ items: [item], next_cursor: null }), documented('history'));
+  // Every type shown is one the README lists.
+  const types = history.body.items.map((item: any) => item.type);
+  assert.deepEqual([...new Set(types)].sort(), ['debt', 'debt_settlement', 'purchase', 'refund']);
+  for (const type of types) assert.ok(documented('history-types').includes(type) && HISTORY_KINDS.includes(type));
 });
 
 test('both routes need a verified identity, and a failure answers without detail', async (t) => {

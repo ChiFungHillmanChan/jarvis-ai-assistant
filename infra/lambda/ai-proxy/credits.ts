@@ -160,7 +160,9 @@ export interface CreditState {
 
 export const EMPTY_STATE: CreditState = { version: 0, debtMicros: 0, disputes: [], lots: [], reservations: [] };
 
-export type HistoryKind = 'purchase' | 'debt_settlement' | 'refund' | 'refund_shortfall' | 'debt' | 'expiry' | 'dispute_opened' | 'dispute_won' | 'dispute_lost';
+/** Every type of ledger line, as GET /billing/history reports it. infra/README.md lists the same, and a test compares the two. */
+export const HISTORY_KINDS = ['purchase', 'debt_settlement', 'refund', 'refund_shortfall', 'debt', 'expiry', 'dispute_opened', 'dispute_won', 'dispute_lost'] as const;
+export type HistoryKind = typeof HISTORY_KINDS[number];
 
 /** One ledger line. `ref` makes the line unique within its kind; amounts are magnitudes, the kind gives the direction. */
 export interface HistoryEntry {
@@ -174,7 +176,9 @@ export interface HistoryEntry {
   sourceId: string;
 }
 
-export type NoticeKind = 'refund' | 'refund_failed' | 'debt' | 'expiry' | 'dispute_opened' | 'dispute_won' | 'dispute_lost';
+/** Every kind of notice GET /me can show. infra/README.md lists the same, and a test compares the two. */
+export const NOTICE_KINDS = ['refund', 'refund_failed', 'debt', 'expiry', 'dispute_opened', 'dispute_won', 'dispute_lost'] as const;
+export type NoticeKind = typeof NOTICE_KINDS[number];
 
 export interface Notice {
   kind: NoticeKind;
@@ -193,10 +197,13 @@ export interface Notice {
   debtHkdCents: number;
 }
 
-export type FlagKind =
-  | 'dispute_opened' | 'dispute_lost' | 'dispute_status_unknown' | 'debt_recorded' | 'refund_exceeds_purchase'
-  | 'unfunded_spend' | 'stale_reservation' | 'payment_mismatch' | 'currency_mismatch' | 'refund_reversed'
-  | 'refund_not_applied' | 'hold_already_recorded' | 'change_too_large';
+/** Every kind of flag raised for the founder. infra/README.md lists the same, and a test compares the two. */
+export const FLAG_KINDS = [
+  'dispute_opened', 'dispute_lost', 'dispute_status_unknown', 'debt_recorded', 'refund_exceeds_purchase',
+  'unfunded_spend', 'stale_reservation', 'payment_mismatch', 'currency_mismatch', 'refund_reversed',
+  'refund_not_applied', 'hold_already_recorded', 'change_too_large',
+] as const;
+export type FlagKind = typeof FLAG_KINDS[number];
 
 /** Something the founder must look at. Details are ids and amounts only. */
 export interface Flag { kind: FlagKind; ref: string; at: string; details: Record<string, string | number | null> }

@@ -307,6 +307,28 @@ test('a user with no grant but with top-up credit is entitled through the top-up
   assert.equal(creditReads.find(read => read.ExpressionAttributeValues[':prefix'] === 'a#').ConsistentRead, true);
 });
 
+test('the README lists every field of jarvisAi that GET /me returns, and no other', async () => {
+  const { documented, paths } = require('../../test-support/readme-contract.cjs');
+  const { NOTICE_KINDS } = loadTs('lambda/ai-proxy/credits.ts');
+  const notice = (kind: string, i: number) => ({ pk: 'user#u1', sk: `n#2026-11-0${i + 1}T00:00:00.000Z#${kind}#x${i}`, kind, at: `2026-11-0${i + 1}T00:00:00.000Z`, ref: `x${i}`, lotId: 'cs_a', hkdCents: 100, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
+  const fields = (jarvisAi: any) => paths(jarvisAi, { usage_by_feature: '<feature>' });
+  // A user with only top-up credit, with a lot and one notice of every kind.
+  reset([]);
+  creditRows = [account(), lotRow('cs_a', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z'), ...NOTICE_KINDS.map(notice)];
+  periodRow = { billedMicros: 0, billed_chat: 5, requests_chat: 1 };
+  const topupOnly = (await me()).jarvisAi;
+  assert.deepEqual(fields(topupOnly), documented('me'));
+  assert.deepEqual(topupOnly.notices.map((n: any) => n.kind).sort(), [...NOTICE_KINDS].sort());
+  assert.deepEqual(topupOnly.notices.map((n: any) => n.kind).sort(), documented('notice-kinds'));
+  assert.deepEqual(Object.keys(topupOnly.usage_by_feature).sort(), ['chat', 'mail_analysis', 'mail_sort', 'voice']);
+  // The same fields for a user with a grant, with a debt, and with an open dispute.
+  for (const over of [{}, { debtMicros: 5 }, { disputes: ['dp_1'] }]) {
+    reset();
+    creditRows = [account(over), lotRow('cs_a', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z'), notice('refund', 0)];
+    assert.deepEqual(fields((await me()).jarvisAi), documented('me'), JSON.stringify(over));
+  }
+});
+
 test('a debt or an open dispute is reported as it is enforced: not entitled, with the reason in state', async () => {
   reset([G1]);
   creditRows = [account({ debtMicros: 3_000_000 })];

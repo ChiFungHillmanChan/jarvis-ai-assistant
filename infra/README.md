@@ -515,6 +515,142 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 
 `type` 是 `"purchase"`（購買）、`"debt_settlement"`（新購買的額度，或請求完成後釋放的預留，用於償還欠款）、`"refund"`（退款收回的額度）、`"refund_shortfall"`（退款時從其他額度扣回的部分）、`"debt"`（未能扣回而記下的欠款：退款時記下的，`reference` 是退款或爭議的 id；請求結算時記下的，`reference` 是請求 id）、`"expiry"`（到期）、`"dispute_opened"`、`"dispute_won"`、`"dispute_lost"`。金額一律是正數，增減由 `type` 決定；`hkd` 在沒有港元金額時是 `null`。`reference` 是相關的 Stripe Checkout session、退款或爭議的 id，或請求 id。帳目不會自動刪除。錯誤：400 `invalid_cursor`、401 `missing_identity`、500 `history_unavailable`。
 
+### 合約清單（由測試核對）
+
+以下六個清單是完整的：每一項都與程式碼逐一核對，程式碼多了或少了一項，測試（`credits.test.ts`、`lambda/me/index.test.ts`、`lambda/me/history.test.ts` 內「the README lists…」的測試，讀取本檔案內 `<!-- contract:… -->` 標記之間的表格第一欄）便會失敗。欄位路徑的寫法：`a.b` 是物件 `a` 的欄位 `b`，`a[].b` 是陣列 `a` 每個項目的欄位 `b`。各欄位的詳細說明見上文各節；金額欄位的計算方法見「港元金額的計算」。
+
+#### 通知種類（`jarvisAi.notices[].kind`）
+
+<!-- contract:notice-kinds -->
+| `kind` | 何時出現 | `hkd` 的意思 |
+| --- | --- | --- |
+| `refund` | 一筆退款成功，額度已收回 | 退款金額 |
+| `refund_failed` | 額度已收回的退款其後失敗或被取消；額度沒有自動補回 | 該筆退款的金額 |
+| `debt` | 請求完成時，它預留的額度已被退款收回，收費記為欠款 | 這次記下的欠款 |
+| `expiry` | 一筆額度到期，餘額歸零 | 到期時餘下的金額 |
+| `dispute_opened` | 銀行就一筆付款提出爭議，JARVIS AI 暫停 | 爭議金額 |
+| `dispute_won` | 爭議勝訴，額度不變 | 爭議金額 |
+| `dispute_lost` | 爭議敗訴，額度按爭議金額收回 | 爭議金額 |
+<!-- /contract:notice-kinds -->
+
+#### 帳目種類（`GET /billing/history` 的 `items[].type`）
+
+<!-- contract:history-types -->
+| `type` | 意思 | 額度增減 | `reference` |
+| --- | --- | --- | --- |
+| `purchase` | 購買 | 增加 | Checkout session id |
+| `debt_settlement` | 以新購買的額度，或請求完成後釋放的預留，償還欠款 | 減少（欠款同時減少） | 新購買的 Checkout session id，或釋放預留的請求 id |
+| `refund` | 退款收回的額度。重新發出的退款如果已由先前失敗的退款抵銷，金額是 0 | 減少 | 退款 id |
+| `refund_shortfall` | 退款時，該次購買已使用的部分從其他額度扣回 | 減少 | 退款或爭議 id |
+| `debt` | 未能扣回而記下的欠款（退款時，或請求結算時） | 不變（欠款增加） | 退款或爭議 id，或請求 id |
+| `expiry` | 額度到期 | 減少 | 額度 id |
+| `dispute_opened` | 爭議提出 | 不變 | 爭議 id |
+| `dispute_won` | 爭議勝訴 | 不變 | 爭議 id |
+| `dispute_lost` | 爭議敗訴，按爭議金額收回額度 | 減少 | 爭議 id |
+<!-- /contract:history-types -->
+
+#### 標記種類（只供創辦人，寫入帳本的 `#flag` 分割區，用戶端看不到）
+
+<!-- contract:flag-kinds -->
+| `kind` | 意思 |
+| --- | --- |
+| `payment_mismatch` | 付款與任何面額不符，沒有入帳 |
+| `currency_mismatch` | 退款或爭議的貨幣不是港元，沒有處理 |
+| `dispute_opened` | 爭議提出，該用戶的 JARVIS AI 已暫停 |
+| `dispute_lost` | 爭議敗訴，額度已收回 |
+| `dispute_status_unknown` | 爭議以未知的狀態結束，用戶維持暫停 |
+| `debt_recorded` | 記下了一筆欠款（退款時或請求結算時） |
+| `refund_exceeds_purchase` | 退款合計超過購買金額，超出部分沒有計算 |
+| `refund_reversed` | 已收回額度的退款其後失敗或被取消 |
+| `refund_not_applied` | 退款先被回報失敗，其後的「已成功」事件沒有收回額度 |
+| `stale_reservation` | 逾時的預留按估算收費 |
+| `hold_already_recorded` | 逾時的預留已有用量紀錄，已釋放而沒有再收費 |
+| `unfunded_spend` | 實際收費超出預留，超出部分由 JARVIS 承擔 |
+| `change_too_large` | 變更超出單一交易上限，沒有寫入 |
+<!-- /contract:flag-kinds -->
+
+#### `GET /me` 的 `jarvisAi` 全部欄位
+
+<!-- contract:me -->
+| 欄位 | 類型 | 說明 |
+| --- | --- | --- |
+| `entitled` | boolean | 現時是否有使用權 |
+| `source` | 字串或 `null` | `"grant"`、`"subscription"`、`"topup"` |
+| `state` | 字串 | `"grant_trial"`、`"complimentary"`、`"suspended"`、`"none"`、`"topup"`、`"debt"`（訂閱開啟後另有 `"trial"`、`"pro"`） |
+| `periodKey` | 字串或 `null` | 計算期的識別碼 |
+| `periodEndsAt` | ISO 時間或 `null` | 計算期結束時間 |
+| `usedMicros` | 整數 | 本期月度額度已收費用量（微美元） |
+| `includedMicros` | 整數 | 本期月度額度（微美元） |
+| `capMicros` | 整數 | 本期上限（微美元） |
+| `hardStop` | boolean | 現時一律是 `true` |
+| `paused` | boolean | 全域暫停 |
+| `accessRequestedAt` | ISO 時間或 `null` | 上次申請使用權的時間 |
+| `balance.usd_micros` | 整數 | 未到期的增值餘額（微美元） |
+| `balance.hkd` | 港元字串 | 同上，各筆額度按自己的匯率換算後相加 |
+| `allowance.included_usd_micros` | 整數 | 月度額度（微美元） |
+| `allowance.used_usd_micros` | 整數 | 月度額度已用（微美元） |
+| `allowance.resets_at` | ISO 時間或 `null` | 期末時間；沒有授權時是 `null` |
+| `allowance.hkd_rate` | 字串 | 該期的匯率，四位小數，例如 `"7.8000"` |
+| `allowance.included_hkd` | 港元字串 | 月度額度，按該期匯率 |
+| `allowance.used_hkd` | 港元字串 | 月度額度已用，按該期匯率 |
+| `allowance.remaining_hkd` | 港元字串 | `included_hkd` 減 `used_hkd`，不少於 `"0.00"` |
+| `lots[].id` | 字串 | 額度 id（Checkout session id） |
+| `lots[].hkd_paid` | 港元字串 | 購買金額 |
+| `lots[].remaining_usd_micros` | 整數 | 餘額（微美元）；到期後是 0 |
+| `lots[].remaining_hkd` | 港元字串 | 餘額，按該筆額度的匯率 |
+| `lots[].purchased_at` | ISO 時間 | 購買時間 |
+| `lots[].expires_at` | ISO 時間 | 到期時間 |
+| `lots[].status` | 字串 | `"active"`、`"depleted"`、`"expired"`、`"refunded"` |
+| `debt_usd_micros` | 整數 | 欠款（微美元）；沒有時是 0 |
+| `debt_hkd` | 港元字串 | 欠款，按現行設定匯率無條件進位；沒有時是 `"0.00"` |
+| `usage_by_feature.<feature>.requests` | 整數 | 本期該功能的請求數目。`<feature>` 是 `chat`、`mail_analysis`、`mail_sort`、`voice` |
+| `usage_by_feature.<feature>.billed_usd_micros` | 整數 | 本期該功能的收費（微美元） |
+| `usage_by_feature.<feature>.billed_hkd` | 港元字串 | 同上的港元金額 |
+| `notices[].kind` | 字串 | 見「通知種類」 |
+| `notices[].at` | ISO 時間 | 通知時間 |
+| `notices[].lot_id` | 字串或 `null` | 相關額度 |
+| `notices[].hkd` | 港元字串 | 見「通知種類」 |
+| `notices[].taken_hkd` | 港元字串 | 退款時從其他餘額扣回的金額；其他種類是 `"0.00"` |
+| `notices[].debt_usd_micros` | 整數 | 這則通知記下的欠款（微美元） |
+| `notices[].debt_hkd` | 港元字串 | 同上的港元金額，按相關額度的匯率 |
+<!-- /contract:me -->
+
+#### `GET /usage` 全部欄位
+
+<!-- contract:usage -->
+| 欄位 | 類型 | 說明 |
+| --- | --- | --- |
+| `items[].request_id` | 字串 | 請求 id |
+| `items[].time` | ISO 時間 | 請求時間 |
+| `items[].feature` | 字串 | `chat`、`mail_analysis`、`mail_sort`、`voice` |
+| `items[].model` | 字串 | 模型 id |
+| `items[].input_tokens` | 整數 | 輸入 token 數目 |
+| `items[].output_tokens` | 整數 | 輸出 token 數目 |
+| `items[].billed_usd_micros` | 整數 | 收費（微美元） |
+| `items[].billed_hkd` | 港元字串 | 收費的港元金額 |
+| `items[].status` | 字串 | `"ok"` 或 `"error"` |
+| `items[].funding_source` | 字串 | `"allowance"`、`"topup"`、`"mixed"`、`"none"` |
+| `items[].allowance_usd_micros` | 整數 | 由月度額度支付的部分 |
+| `items[].topup_usd_micros` | 整數 | 由增值額度支付的部分 |
+| `items[].debt_usd_micros` | 整數 | 記為欠款的部分；一般是 0 |
+| `items[].estimated` | boolean | `true` 表示收費是估算 |
+| `next_cursor` | 字串或 `null` | 下一頁的游標；`null` 即沒有下一頁 |
+<!-- /contract:usage -->
+
+#### `GET /billing/history` 全部欄位
+
+<!-- contract:history -->
+| 欄位 | 類型 | 說明 |
+| --- | --- | --- |
+| `items[].type` | 字串 | 見「帳目種類」 |
+| `items[].at` | ISO 時間 | 帳目時間 |
+| `items[].lot_id` | 字串或 `null` | 相關額度 |
+| `items[].hkd` | 港元字串或 `null` | 金額，一律是正數；沒有港元金額時是 `null` |
+| `items[].usd_micros` | 整數 | 金額（微美元），一律是正數或 0 |
+| `items[].reference` | 字串 | 引起這行帳目的 Checkout session、退款、爭議或請求的 id |
+| `next_cursor` | 字串或 `null` | 下一頁的游標；`null` 即沒有下一頁 |
+<!-- /contract:history -->
+
 ### 設定
 
 設定列（見下文「JARVIS AI 營運」）的三個欄位：`hkdPerUsdE4`（70000 至 90000）、`topUpPacksHkd`（1 至 10 個互不相同的正整數，每個不多於 10000）、`creditExpiryMonths`（1 至 60）。預設值在 `config/jarvis-ai.json`，並有測試確保與 `registry/registry.json` 的 `managed.hkd_per_usd`、`managed.top_up_packs_hkd`、`managed.credit_expiry_months` 相同。設定列存在但缺少這三個欄位時使用預設值；任何一個超出範圍時整個設定列無效，等同全域暫停。更改匯率只影響其後入帳的額度。更改面額時，須同時部署對應的 `stripeTopUpPriceIds`。
