@@ -495,6 +495,7 @@ pub fn run() {
             commands::payments::payments_reopen_url,
             commands::account::account_status,
             commands::account::account_sign_in,
+            commands::account::account_cancel_sign_in,
             commands::account::account_sign_out,
             voice::commands::start_listening,
             voice::commands::stop_listening,
@@ -707,6 +708,7 @@ mod tests {
         for command in [
             "commands::account::account_status",
             "commands::account::account_sign_in",
+            "commands::account::account_cancel_sign_in",
             "commands::account::account_sign_out",
             "commands::ai_choice::jarvis_ai_status",
         ] {
