@@ -718,6 +718,122 @@ Pro 訂閱的月度額度是 `includedMicros`，預設 12820512 微美元，即 
 
 預付額度只能用於 JARVIS 本身的服務，相信不屬於香港儲值支付工具的發牌範圍；正式收款前建議由律師確認。
 
+## JARVIS AI 上線部署（先 dev，後 prod）
+
+本節是把 JARVIS AI 及增值額度部署到 dev（以 Stripe 測試卡實測）然後 prod 的次序。每一步都只部署一個 stack（`--exclusively`），只用 `jarvis-deploy` profile；所有 stack 在 `ap-southeast-1`（`cdk.json` 的 `primaryRegion`），Bedrock 模型在 `ap-northeast-1`。`npm run deploy:<env>` 會先執行 `scripts/check-bedrock-logging.sh`：`config/jarvis-ai.json` 的 `catalog` 內任何模型所在區域開啟了 Bedrock 調用記錄時拒絕部署。`deploy:prod` 對任何改動都要求在終端機確認。
+
+**次序及原因。** Data（建立 `usage`、`period`、`grants`、`config`、`credits` 五個 AI 資料表；Payment 及 AiProxy 都引用它們的 export，所以必須先部署）→ AiProxy（代理、限制表、警報、該環境的 Bedrock 預算及 kill switch）→ Payment（`/topup`、`/usage`、`/billing/history`、額度排程，並開啟 `/me` 的自動試用）。AiProxy 放在 Payment 之前：Payment 一部署，登入用戶呼叫 `/me` 即會得到 30 日的自動試用；代理未存在時，試用會白白過期。Observability stack 不含 Bedrock 預算（預算在 AiProxy stack），上線毋須部署它。
+
+**每個指令都要 Stripe id。** 每次合成都會建立 Payment stack，所以即使只部署 Data 或 AiProxy，亦要先匯出三個 Stripe id 及增值面額的 Price id（見上文「Stripe id 與合成」）。**其後每次部署 Payment stack 都要再提供全部四個值**，否則缺少的會被空字串取代：三個訂閱 id 缺少時合成停止，增值 id 缺少時增值即時停售。
+
+**Bedrock 預算。** 部署 AiProxy 時以 `--context bedrockBudgetUsd=<整數美元>` 設定該環境的預算（預設 US$100）；其後每次部署 AiProxy 都要再提供同一個值。預算計算的是整個帳戶的 Bedrock 花費，見「JARVIS AI 營運」。
+
+### 準備（每個環境一次）
+
+```bash
+cd infra && npm ci && npm run build
+for d in lambda/*/; do [ -f "$d/package.json" ] && (cd "$d" && npm ci); done
+```
+
+### dev：Stripe 測試模式
+
+dev 現時沒有 Stripe id，`jarvis/dev/stripe` 仍是建立時的佔位內容。實測前，創辦人在 JARVIS AI Limited 帳戶的 Stripe **測試模式**完成：
+
+1. 建立 restricted 測試金鑰，權限與 live 金鑰相同（Customers write、Checkout Sessions write、Customer portal write、Subscriptions read、Invoices read、Promotion Codes read）。
+2. 建立測試 Price：Pro、Team（金額與 live 相同）、一個 Customer portal 設定（`bpc_`），以及 HK$50、HK$100、HK$200 三個港元一次性 Price。
+3. 建立測試模式的 webhook endpoint：網址是 `Jarvis-dev-Payment` 的輸出 `StripeWebhookUrl`，API 版本 `2025-02-24.acacia`，訂閱上文「付款設定與 sandbox 驗證」所列的十個事件，以及 `refund.created`、`refund.updated`、`refund.failed`、`charge.dispute.created`、`charge.dispute.closed` 五個事件；複製它的簽章 secret。
+4. 把兩個值寫入 secret（只可寫入，讀取被 resource policy 鎖住）：在權限 0600 的暫存檔寫入 `{"webhookSecret":"whsec_...","apiKey":"rk_test_..."}`，然後
+   `aws secretsmanager put-secret-value --profile jarvis-deploy --region ap-southeast-1 --secret-id jarvis/dev/stripe --secret-string file://<暫存檔>`，完成後刪除暫存檔。金鑰不可貼在對話、指令行或提交。
+
+### dev：部署
+
+```bash
+cd infra
+export STRIPE_PRO_PRICE_ID=<測試 Pro price id>
+export STRIPE_TEAM_PRICE_ID=<測試 Team price id>
+export STRIPE_PORTAL_CONFIGURATION_ID=<測試 portal 設定 id>
+export STRIPE_TOPUP_PRICE_IDS='50=<測試 price id>,100=<測試 price id>,200=<測試 price id>'
+
+# 1. Data：新增五個 AI 資料表
+npx cdk diff --profile jarvis-deploy --method template --context env=dev --exclusively Jarvis-dev-Data
+caffeinate -i npm run deploy:dev -- --exclusively Jarvis-dev-Data
+
+# 2. AiProxy：代理、警報、dev 的 Bedrock 預算及 kill switch
+npx cdk diff --profile jarvis-deploy --method template --context env=dev --context bedrockBudgetUsd=100 --exclusively Jarvis-dev-AiProxy
+caffeinate -i npm run deploy:dev -- --context bedrockBudgetUsd=100 --exclusively Jarvis-dev-AiProxy
+
+# 3. Payment：增值、用量、帳目、排程及自動試用
+npx cdk diff --profile jarvis-deploy --method template --context env=dev --exclusively Jarvis-dev-Payment
+caffeinate -i npm run deploy:dev -- --exclusively Jarvis-dev-Payment
+```
+
+`Jarvis-dev-Registry` 已部署，毋須改動。部署後在電郵中確認兩個新的 SNS 訂閱（`jarvis-dev-ai-alerts` 及 `jarvis-dev-credit-alerts`），否則警報不會送達。
+
+**dev 實測（測試卡）。** 以 debug／QA 版 App 連接 dev，五個值只在指令行設定，絕不寫入 `.env`：`JARVIS_PAYMENT_API`（`Jarvis-dev-Payment` 的 `ApiBaseUrl`）、`JARVIS_COGNITO_DOMAIN`（`Jarvis-dev-Auth` 的 `UserPoolDomainUrl`）、`JARVIS_COGNITO_CLIENT_ID`（`Jarvis-dev-Auth` 的 `UserPoolClientId`）、`JARVIS_AI_PROXY_URL`（`Jarvis-dev-AiProxy` 的 `AiProxyUrl`）及 `JARVIS_ACCOUNTS_ONLY=1`。核對：登入後 `/me` 顯示自動試用；以 JARVIS AI 對話一次並有用量；以 `4242 4242 4242 4242` 購買 HK$50，餘額顯示 HK$50.00；試用（US$1 已收費）用完之前，請求先由試用支付，`GET /usage` 的 `funding_source` 可以核對；要直接測試增值額度的扣減，可先按「JARVIS AI 營運」在 dev 以 `TRIALS=off` 關閉自動試用，再以未曾登入的帳戶測試；在 Stripe 測試模式全額退款，額度被收回並出現退款通知。
+
+### prod：部署
+
+prod 的 live webhook endpoint 已存在（網址是 `Jarvis-prod-Payment` 的輸出 `StripeWebhookUrl`），先在 Stripe（live 模式）為它加入上述五個事件；live 金鑰已在 `jarvis/prod/stripe`。
+
+```bash
+cd infra
+ENV_NAME=prod
+live() { aws lambda get-function-configuration --profile jarvis-deploy --region ap-southeast-1 --function-name "jarvis-$ENV_NAME-$1" --query "Environment.Variables.$2" --output text; }
+export STRIPE_PRO_PRICE_ID="$(live stripe-checkout STRIPE_PRO_PRICE_ID)"            # 應為 price_1UiErTFnOSzNPaYK0VoYpKJR
+export STRIPE_TEAM_PRICE_ID="$(live stripe-checkout STRIPE_TEAM_PRICE_ID)"          # 應為 price_1UiErTFnOSzNPaYKnecynENC
+export STRIPE_PORTAL_CONFIGURATION_ID="$(live stripe-portal STRIPE_PORTAL_CONFIGURATION_ID)"  # 應為 bpc_1UiEruFnOSzNPaYKSNm3B3O8
+export STRIPE_TOPUP_PRICE_IDS='50=price_1UiErVFnOSzNPaYKHvNeOZWI,100=price_1UiErVFnOSzNPaYKr2fGCH8y,200=price_1UiErWFnOSzNPaYKTRDTX6z0'
+echo "$STRIPE_PRO_PRICE_ID $STRIPE_TEAM_PRICE_ID $STRIPE_PORTAL_CONFIGURATION_ID"   # 三個都要與註釋相同才繼續
+
+# 1. Data
+npx cdk diff --profile jarvis-deploy --method template --context env=prod --exclusively Jarvis-prod-Data
+caffeinate -i npm run deploy:prod -- --exclusively Jarvis-prod-Data
+
+# 2. AiProxy（預算按下文「全域每日上限的設定」與上限一併決定）
+npx cdk diff --profile jarvis-deploy --method template --context env=prod --context bedrockBudgetUsd=100 --exclusively Jarvis-prod-AiProxy
+caffeinate -i npm run deploy:prod -- --context bedrockBudgetUsd=100 --exclusively Jarvis-prod-AiProxy
+
+# 3. Payment
+npx cdk diff --profile jarvis-deploy --method template --context env=prod --exclusively Jarvis-prod-Payment
+caffeinate -i npm run deploy:prod -- --exclusively Jarvis-prod-Payment
+
+# 4. Registry（prod 未有；GET /v1/registry 加在 Payment 的 API 上）
+npx cdk diff --profile jarvis-deploy --method template --context env=prod --exclusively Jarvis-prod-Registry
+caffeinate -i npm run deploy:prod -- --exclusively Jarvis-prod-Registry
+```
+
+第 3 步（Payment）同時把 Stripe secret 的讀取鎖擴大至新的 `jarvis-prod-stripe-topup` 函式。部署後確認 `jarvis-prod-ai-alerts` 及 `jarvis-prod-credit-alerts` 的電郵訂閱。
+
+另可選擇部署 `Jarvis-prod-Auth`：prod 的 app client 仍容許 `ALLOW_USER_SRP_AUTH`，現行程式只容許 refresh token（只經 hosted UI 登入）。這是收緊，app client id 不變；App 不使用 SRP 登入。
+
+**prod 註冊表的發佈。** 第 4 步之後：
+
+1. 讀出 `Jarvis-prod-Registry` 的輸出 `RegistryPublisherRoleArn`、`RegistryBucketName` 及 `RegistryUrl`，以及 `Jarvis-dev-Registry` 的 `RegistryUrl`。
+2. 在 GitHub 的 environment `registry-prod`（已存在）加入三個變數：`REGISTRY_ROLE_ARN`、`REGISTRY_BUCKET`（prod 的兩個輸出）及 `REGISTRY_DEV_URL`（dev 的 `RegistryUrl`）。現時這個 environment 沒有任何變數，所以 prod 發佈會失敗。
+3. 確認 dev 正在提供 `main` 的註冊表（推送至 `main` 後 Registry workflow 的「Publish (dev)」成功）。
+4. Actions → Registry → Run workflow（分支 `main`）。prod job 先核對 dev 提供的位元組及簽章與這次簽署的完全相同，然後才發佈。
+5. `curl -sD - <prod RegistryUrl> -o /dev/null` 應為 200，並有 `X-Registry-Signature`。
+
+正式版本只在建置時設定了 `JARVIS_REGISTRY_URL` 才會讀取遠端註冊表；沒有設定時只用內置副本，而內置副本已列出 JARVIS AI，所以 prod 註冊表不是帳戶版 App 提供 JARVIS AI 的先決條件，只決定日後的註冊表更新能否不經發佈新版本到達用戶。
+
+**帳戶版（`JARVIS_RELEASE_ACCOUNTS=1`）所需的值。** 全部取自 prod 的 stack 輸出：
+
+| 建置變數 | 來源 |
+| --- | --- |
+| `JARVIS_PAYMENT_API` | `Jarvis-prod-Payment` 的 `ApiBaseUrl` |
+| `JARVIS_COGNITO_DOMAIN` | `Jarvis-prod-Auth` 的 `UserPoolDomainUrl` |
+| `JARVIS_COGNITO_CLIENT_ID` | `Jarvis-prod-Auth` 的 `UserPoolClientId` |
+| `JARVIS_AI_PROXY_URL` | `Jarvis-prod-AiProxy` 的 `AiProxyUrl`（第 2 步之後才存在） |
+| `JARVIS_REGISTRY_URL`（可選） | `Jarvis-prod-Registry` 的 `RegistryUrl`（第 4 步之後才存在） |
+
+```bash
+out() { aws cloudformation describe-stacks --profile jarvis-deploy --region ap-southeast-1 --stack-name "$1" --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text; }
+out Jarvis-prod-Payment ApiBaseUrl; out Jarvis-prod-Auth UserPoolDomainUrl; out Jarvis-prod-Auth UserPoolClientId
+out Jarvis-prod-AiProxy AiProxyUrl; out Jarvis-prod-Registry RegistryUrl
+```
+
+`scripts/release.sh` 以 `set -a` 載入 `.env`，`.env` 內同名的變數會蓋過執行前在指令行匯出的值。所以這些值必須寫在 `.env`，或先從 `.env` 刪除同名的變數；只有 `JARVIS_REGISTRY_URL` 必須只在指令行設定（見 `registry/README.md`）。腳本在確認前會列出三個主機名稱，核對它們是 prod 的主機（不是 sandbox 或 dev）才輸入確認。
+
 ## JARVIS AI 營運（kill switch、全域暫停、安全服務）
 
 以下指令一律加 `--profile jarvis-deploy`，region 為 `ap-southeast-1`（Bedrock 與 Budgets 以外的資源都在這裡）。`<env>` 為 `sandbox` / `dev` / `prod`。
@@ -772,6 +888,10 @@ aws dynamodb put-item --profile jarvis-deploy --region ap-southeast-1 \
 ```
 
 `body` 必須是完整、有效的設定，不可只寫 `globalPause` 或 `globalDailyCapMicros` 兩個欄位；內容無效時 proxy 會失效關閉（fail closed），等同全域暫停。列不存在時 proxy 使用 `config/jarvis-ai.json` 的 defaults，所以只有要暫停、改上限或更改自動試用時才需建立這一列。`ai-config-item.json` 寫入後即可刪除，不要提交。
+
+**設定列會凍結該環境的其他預設值。** 列不存在時，該環境使用 `config/jarvis-ai.json` 的現行預設值，部署新版本即會更新（例如 Pro 的 `includedMicros`、價格及模型）。上面第 2 步在列不存在時，會把當時的全部預設值複製入列；其後即使部署新的預設值，該環境仍使用列內的舊值，直至再寫一次該列（列內的值以 `config/jarvis-ai.json` 為準手動更新）。所以只有確實要暫停、改上限或更改自動試用時才建立這一列；建立前先確認列內的其他欄位就是想要的值。
+
+**全域每日上限的設定。** 每個環境有自己的設定表（`jarvis-<env>-ai-config`），所以上限本來就是按環境設定的：用上面三個步驟，在第 2 步加 `CAP=<微美元整數>`。上限按香港日計算所有用戶已收費金額的合計（不是 AWS 成本；以 2 倍收費計，US$10 已收費約等於 US$5 的 Bedrock 成本），到達後該環境所有請求回應 503 `paused`，直至香港時間翌日。DECISIONS 所訂的「上限 = 有使用權的活躍用戶數 × 每名用戶每日上限」並沒有自動計算：伺服器沒有每名用戶的每日上限（`registry.json` 的 `managed.per_user_daily_cap` 只是記錄，代理不會讀取；每名用戶每日只在超過已收費 US$20 時發出警報），上限是一個固定數字，須由創辦人隨用戶數目調整。調整時同時調整該環境的 Bedrock 預算：預算（美元）約為每日上限（已收費美元）的 10 倍，令整個月每日都到達上限時（30 日 × 上限 ÷ 2 倍收費），花費剛好到預算的 150%，即 kill switch 的位置。
 
 **關閉自動試用，改為逐個測試者人手授權。** 自動試用開啟時，任何能登入的人都可以得到試用（每日最多 `autoTrialMaxPerDay` 人）。要完全關閉：依上面三個步驟，在第 2 步的指令前加 `TRIALS=off`（即把設定列的 `autoTrialCreditMicros` 設為 0），寫入後最遲約 30 秒生效。其後新用戶得到 402 `not_entitled`，已建立的試用不受影響。然後為每位測試者人手建立授權（測試者須先登入一次，令 user pool 內有該帳戶）：
 
