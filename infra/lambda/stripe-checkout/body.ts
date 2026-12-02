@@ -38,3 +38,14 @@ export function readCode(body: string | undefined, isBase64: boolean): string | 
     return code.length <= MAX_CODE_LENGTH ? code : false;
   } catch { return null; }
 }
+
+/**
+ * The top-up pack asked for, in whole Hong Kong dollars. Only a whole number is accepted; whether it is a pack
+ * on sale is checked against the server's settings, and the amount charged comes from the pack's Stripe Price.
+ */
+export function readPack(body: string | undefined, isBase64: boolean): number | null {
+  try {
+    const parsed = JSON.parse(isBase64 ? Buffer.from(body || '', 'base64').toString('utf8') : body || '{}');
+    return Number.isSafeInteger(parsed?.pack) && parsed.pack > 0 ? parsed.pack : null;
+  } catch { return null; }
+}

@@ -2,6 +2,7 @@ import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda
 import type Stripe from 'stripe';
 import { BillingError, failure, json, loadBilling, objectId, prices, subscriptionsFor, updateUser, userRow, verifyCustomer, withBillingLock } from '../stripe-checkout/billing';
 import type { Tier } from '../stripe-checkout/billing';
+import { creditEvent } from './topup-events';
 
 export function entitledTier(priceId: string | null | undefined, status: Stripe.Subscription.Status): Tier {
   if (!['active', 'trialing', 'past_due'].includes(status)) return 'free';
@@ -142,7 +143,8 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
   try { stripeEvent = billing.stripe.webhooks.constructEvent(rawBody, signature, billing.webhookSecret); }
   catch { return json(400, { error: 'invalid_signature' }); }
   try {
-    await reconcile(billing.stripe, stripeEvent);
+    // Top-up purchases, refunds and disputes go to the credit ledger; everything else is a subscription event.
+    if (!(await creditEvent(billing.stripe, stripeEvent))) await reconcile(billing.stripe, stripeEvent);
     return json(200, { received: true });
   } catch (error) {
     // Any fetch, ownership, configuration, lease or write failure stays non-2xx

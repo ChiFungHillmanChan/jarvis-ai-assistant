@@ -146,7 +146,7 @@ export interface Notice {
 
 export type FlagKind =
   | 'dispute_opened' | 'dispute_lost' | 'dispute_status_unknown' | 'debt_recorded' | 'refund_exceeds_purchase'
-  | 'unfunded_spend' | 'stale_reservation' | 'payment_mismatch' | 'refund_not_hkd' | 'refund_reversed';
+  | 'unfunded_spend' | 'stale_reservation' | 'payment_mismatch' | 'currency_mismatch' | 'refund_reversed';
 
 /** Something the founder must look at. Details are ids and amounts only. */
 export interface Flag { kind: FlagKind; ref: string; at: string; details: Record<string, string | number | null> }

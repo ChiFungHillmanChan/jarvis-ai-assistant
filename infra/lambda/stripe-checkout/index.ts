@@ -10,7 +10,7 @@ export { isLiveSubscriptionStatus } from './billing';
 const cognito = new CognitoIdentityProviderClient({});
 const RECOVERY_WINDOW_MS = 23 * 60 * 60 * 1000;
 
-async function customerFor(stripe: Stripe, userId: string, username: string, owner: string) {
+export async function customerFor(stripe: Stripe, userId: string, username: string, owner: string) {
   let row = await userRow(userId);
   if (row.stripeCustomerId) {
     await verifyCustomer(stripe, row.stripeCustomerId, userId);

@@ -1,0 +1,360 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHarness } from '../../test-support/billing.cjs';
+import { loadTs } from '../../test-support/load-ts.cjs';
+
+const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
+const { addMonths } = loadTs('lambda/ai-proxy/credits.ts');
+const store = loadTs('lambda/ai-proxy/credit-store.ts');
+
+const PRICES = '50=price_t50,100=price_t100,200=price_t200';
+const TABLE = 'fixture-credits';
+// Stripe's time of payment: an hour ago, so nothing in these tests has expired whenever they run.
+const PAID = Math.floor(Date.now() / 1000) - 3600;
+const PAID_ISO = new Date(PAID * 1000).toISOString();
+
+function setup(over: Record<string, string> = {}) {
+  const h = createHarness({ STRIPE_TOPUP_PRICE_IDS: PRICES, ...over });
+  h.customers.set('cus_fixture', { id: 'cus_fixture', metadata: { userId: 'user_fixture', project: 'jarvis' } });
+  h.rows.set('user_fixture', { stripeCustomerId: 'cus_fixture' });
+  return h;
+}
+
+/** A top-up Checkout session as Stripe returns it once paid, with its line items expanded. */
+function session(h: any, id: string, pack: number, over: Record<string, unknown> = {}) {
+  const value = {
+    id, mode: 'payment', status: 'complete', payment_status: 'paid', customer: 'cus_fixture', client_reference_id: 'user_fixture',
+    currency: 'hkd', amount_total: pack * 100, payment_intent: `pi_${id}`,
+    metadata: { project: 'jarvis', kind: 'topup', userId: 'user_fixture', pack: String(pack), rate: '7.8000' },
+    line_items: { data: [{ price: { id: `price_t${pack}` }, quantity: 1 }] },
+    ...over,
+  };
+  h.sessions.set(id, value);
+  return value;
+}
+
+let eventCounter = 0;
+const send = (h: any, type: string, object: unknown, created = PAID) => h.handler('stripe-webhook')(h.webhookEvent(type, object, `evt_${++eventCounter}`, created));
+const paid = (h: any, id: string, type = 'checkout.session.completed', created = PAID) => send(h, type, { id, mode: 'payment' }, created);
+const refund = (id: string, sessionId: string, amount: number, over: Record<string, unknown> = {}) => ({ id, object: 'refund', amount, currency: 'hkd', charge: `ch_${sessionId}`, payment_intent: `pi_${sessionId}`, status: 'succeeded', ...over });
+const dispute = (id: string, sessionId: string, amount: number, status: string, over: Record<string, unknown> = {}) => ({ id, object: 'dispute', amount, currency: 'hkd', charge: `ch_${sessionId}`, payment_intent: `pi_${sessionId}`, status, ...over });
+
+const ledger = (h: any) => ({ db: h.ledger, table: TABLE, sleep: async () => {} });
+const state = (h: any) => store.loadState(ledger(h), 'user_fixture');
+const lot = async (h: any, id: string) => (await state(h)).lots.find((l: any) => l.lotId === id);
+const rows = (h: any, prefix: string, pk = 'user#user_fixture') => h.ledger.all(TABLE).filter((row: any) => row.pk === pk && row.sk.startsWith(prefix));
+const flags = (h: any) => rows(h, '', '#flag');
+/** Spends from the user's credit as the proxy does: hold, then settle. */
+async function spend(h: any, micros: number, requestId: string) {
+  const request = { requestId, periodKey: 'm', allowanceMicros: 0, lotMicros: micros, exact: true, workload: 'chat', modelId: 'm', requestBytes: 1, maxTokens: 1, appVersion: null };
+  assert.equal((await store.reserveCredit(ledger(h), 'user_fixture', request, new Date())).ok, true);
+  await store.settleCredit(ledger(h), 'user_fixture', requestId, micros, new Date(), () => []);
+}
+
+test('a paid top-up session creates one lot from what Stripe says was paid; the same event twice creates it once', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50);
+  assert.equal((await paid(h, 'cs_a')).statusCode, 200);
+  assert.equal((await paid(h, 'cs_a')).statusCode, 200);
+  const current = await state(h);
+  assert.deepEqual(current.lots, [{
+    lotId: 'cs_a', paymentIntentId: 'pi_cs_a', hkdPaidCents: 5_000, rateE4: 78_000, usdMicros: 6_410_256, remainingMicros: 6_410_256,
+    refundedCents: 0, refundedMicros: 0, expiredMicros: 0, expiredReturnedMicros: 0, debtPaidMicros: 0,
+    purchasedAt: PAID_ISO, expiresAt: addMonths(PAID_ISO, 12),
+  }]);
+  assert.equal(current.version, 1);
+  assert.deepEqual(rows(h, 'h#').map((entry: any) => [entry.kind, entry.hkdCents, entry.usdMicros]), [['purchase', 5_000, 6_410_256]]);
+  // The session was read again from Stripe with its line items, not taken from the event.
+  assert.deepEqual(h.calls.filter((c: any) => c.kind === 'checkout.retrieve')[0], { kind: 'checkout.retrieve', id: 'cs_a', params: { expand: ['line_items'] } });
+});
+
+test('metadata never sets the money: the pack and rate written on the session are ignored', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50, { metadata: { project: 'jarvis', kind: 'topup', userId: 'user_fixture', pack: '200', rate: '1.0000' } });
+  await paid(h, 'cs_a');
+  const created = await lot(h, 'cs_a');
+  assert.deepEqual([created.hkdPaidCents, created.rateE4, created.usdMicros], [5_000, 78_000, 6_410_256]);
+});
+
+test('the lot takes the rate in the stored settings when the payment is processed, and keeps it when the rate changes', async () => {
+  const h = setup();
+  session(h, 'cs_old', 50); session(h, 'cs_new', 50);
+  await paid(h, 'cs_old');
+  h.ledger.seed('fixture-config', { config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, hkdPerUsdE4: 77_500, creditExpiryMonths: 6 }) });
+  await paid(h, 'cs_new');
+  const [older, newer] = [await lot(h, 'cs_old'), await lot(h, 'cs_new')];
+  assert.deepEqual([older.rateE4, older.usdMicros, older.expiresAt], [78_000, 6_410_256, addMonths(PAID_ISO, 12)]);
+  assert.deepEqual([newer.rateE4, newer.usdMicros, newer.expiresAt], [77_500, 6_451_612, addMonths(PAID_ISO, 6)]);
+});
+
+test('a session that is not exactly one pack for one known user creates no lot and is flagged for the founder', async () => {
+  const cases: [string, Record<string, unknown>][] = [
+    ['amount', { amount_total: 4_900 }],
+    ['amount', { amount_total: 0, payment_status: 'paid' }],
+    ['currency', { currency: 'usd' }],
+    ['price', { line_items: { data: [{ price: { id: 'price_unknown' }, quantity: 1 }] } }],
+    ['price', { line_items: { data: [{ price: { id: 'price_t50' }, quantity: 2 }] }, amount_total: 10_000 }],
+    ['price', { line_items: { data: [{ price: { id: 'price_t50' }, quantity: 1 }, { price: { id: 'price_t50' }, quantity: 1 }] }, amount_total: 10_000 }],
+    ['price', { line_items: undefined }],
+    ['user', { client_reference_id: null }],
+    ['user', { client_reference_id: 'someone_else' }],
+    ['customer', { customer: 'cus_other' }],
+    ['payment_intent', { payment_intent: null }],
+  ];
+  for (const [reason, over] of cases) {
+    const h = setup();
+    session(h, 'cs_odd', 50, over);
+    assert.equal((await paid(h, 'cs_odd')).statusCode, 200, reason);
+    assert.deepEqual(h.ledger.all(TABLE).filter((row: any) => row.pk !== '#flag'), [], `${reason}: no lot, no account row`);
+    assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref, row.details.reason]), [['payment_mismatch', 'cs_odd', reason]], reason);
+    // The founder's alarm counts this line; it names the kind and the session only.
+    const metric = h.logs.map((line: any[]) => JSON.parse(line[1])).filter((line: any) => line.CreditFlag === 1);
+    assert.deepEqual(metric.map((line: any) => [line.kind, line.ref, Object.keys(line).sort()]), [['payment_mismatch', 'cs_odd', ['CreditFlag', 'Env', '_aws', 'kind', 'ref']]], reason);
+  }
+});
+
+test('a one-time payment for another product on the shared Stripe account is acknowledged and ignored', async () => {
+  const h = createHarness();
+  h.sessions.set('cs_other', { id: 'cs_other', mode: 'payment', status: 'complete', payment_status: 'paid', currency: 'hkd', amount_total: 5_000, metadata: {}, line_items: { data: [{ price: { id: 'price_x' }, quantity: 1 }] } });
+  assert.equal((await paid(h, 'cs_other')).statusCode, 200);
+  assert.deepEqual(h.ledger.all(TABLE), []);
+});
+
+test('a paid top-up is retried by Stripe, not lost, while the pack Prices or the settings are not usable', async () => {
+  const h = createHarness();
+  h.customers.set('cus_fixture', { id: 'cus_fixture', metadata: { userId: 'user_fixture', project: 'jarvis' } });
+  h.rows.set('user_fixture', { stripeCustomerId: 'cus_fixture' });
+  session(h, 'cs_a', 50);
+  const unconfigured = await paid(h, 'cs_a');
+  assert.equal(unconfigured.statusCode, 503);
+  assert.deepEqual(JSON.parse(unconfigured.body), { error: 'topup_prices_not_configured' });
+  assert.deepEqual(h.ledger.all(TABLE), []);
+  h.env.STRIPE_TOPUP_PRICE_IDS = PRICES;
+  h.ledger.seed('fixture-config', { config: 'current', body: '{' });
+  assert.equal((await paid(h, 'cs_a')).statusCode, 503);
+  assert.deepEqual(h.ledger.all(TABLE), []);
+  h.ledger.seed('fixture-config', { config: 'current', body: JSON.stringify(DEFAULT_CONFIG) });
+  assert.equal((await paid(h, 'cs_a')).statusCode, 200);
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256);
+});
+
+test('a delayed payment creates the lot only when it succeeds, and nothing when it fails', async () => {
+  const h = setup();
+  session(h, 'cs_wait', 100, { payment_status: 'unpaid' });
+  assert.equal((await paid(h, 'cs_wait', 'checkout.session.completed')).statusCode, 200);
+  assert.deepEqual(h.ledger.all(TABLE), [], 'completed but not paid: nothing yet');
+  h.sessions.get('cs_wait').payment_status = 'paid';
+  assert.equal((await paid(h, 'cs_wait', 'checkout.session.async_payment_succeeded', PAID + 600)).statusCode, 200);
+  const created = await lot(h, 'cs_wait');
+  assert.deepEqual([created.hkdPaidCents, created.usdMicros, created.purchasedAt], [10_000, 12_820_512, new Date((PAID + 600) * 1000).toISOString()]);
+
+  const failed = setup();
+  session(failed, 'cs_fail', 100, { payment_status: 'unpaid' });
+  assert.equal((await paid(failed, 'cs_fail', 'checkout.session.completed')).statusCode, 200);
+  assert.equal((await paid(failed, 'cs_fail', 'checkout.session.async_payment_failed')).statusCode, 200);
+  assert.deepEqual(failed.ledger.all(TABLE), []);
+});
+
+test('the same refund delivered twice, under two event types, deducts once', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  assert.equal((await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000))).statusCode, 200);
+  assert.equal((await send(h, 'refund.updated', refund('re_1', 'cs_a', 2_000))).statusCode, 200);
+  assert.equal((await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000))).statusCode, 200);
+  const current = await lot(h, 'cs_a');
+  assert.deepEqual([current.remainingMicros, current.refundedCents], [6_410_256 - 2_564_102, 2_000]);
+  assert.equal(rows(h, 'r#').length, 1);
+  assert.deepEqual(rows(h, 'n#').map((notice: any) => [notice.kind, notice.hkdCents, notice.takenHkdCents]), [['refund', 2_000, 0]]);
+});
+
+test('two partial refunds on one charge are applied by their own ids, never from a cumulative figure', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000));
+  await send(h, 'refund.created', refund('re_2', 'cs_a', 3_000));
+  // A redelivery of the first after the second changes nothing.
+  await send(h, 'refund.updated', refund('re_1', 'cs_a', 2_000));
+  const current = await lot(h, 'cs_a');
+  assert.deepEqual([current.remainingMicros, current.refundedCents, current.refundedMicros], [0, 5_000, 6_410_256]);
+  assert.equal((await state(h)).debtMicros, 0);
+  assert.deepEqual(rows(h, 'r#').map((record: any) => [record.refundId, record.usdMicros]), [['re_1', 2_564_102], ['re_2', 3_846_154]]);
+});
+
+test('a refund that arrives before its lot waits for it, and is applied once when the lot is created', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50);
+  assert.equal((await send(h, 'refund.created', refund('re_early', 'cs_a', 5_000))).statusCode, 200);
+  assert.deepEqual(h.ledger.all(TABLE).map((row: any) => [row.pk, row.sk]), [['pi#pi_cs_a', 'pending#refund#re_early']]);
+  await paid(h, 'cs_a');
+  await paid(h, 'cs_a');
+  await send(h, 'refund.updated', refund('re_early', 'cs_a', 5_000));
+  const current = await lot(h, 'cs_a');
+  assert.deepEqual([current.remainingMicros, current.refundedCents], [0, 5_000]);
+  assert.equal((await state(h)).debtMicros, 0);
+  assert.deepEqual(rows(h, 'pending#', 'pi#pi_cs_a'), []);
+  assert.deepEqual(rows(h, 'h#').map((entry: any) => entry.kind).sort(), ['purchase', 'refund']);
+});
+
+test('a refund after partial spend comes off the lot at the lot’s own rate', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await spend(h, 1_000_000, 'r1');
+  await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000));
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 5_410_256 - 2_564_102);
+  assert.equal((await state(h)).debtMicros, 0);
+});
+
+test('a refund larger than the lot has left takes the shortfall from other lots, then becomes a debt, which the next top-up settles first', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a', 'checkout.session.completed', PAID);
+  session(h, 'cs_b', 50); await paid(h, 'cs_b', 'checkout.session.completed', PAID + 60);
+  // Spend everything in the first lot and all but US$1 of the second, then refund the first purchase in full.
+  await spend(h, 6_410_256 + 5_410_256, 'r1');
+  assert.deepEqual([(await lot(h, 'cs_a')).remainingMicros, (await lot(h, 'cs_b')).remainingMicros], [0, 1_000_000]);
+  assert.equal((await send(h, 'refund.created', refund('re_full', 'cs_a', 5_000))).statusCode, 200);
+  let current = await state(h);
+  assert.equal(current.debtMicros, 5_410_256);
+  assert.deepEqual(current.lots.map((l: any) => l.remainingMicros), [0, 0]);
+  assert.deepEqual(rows(h, 'h#').filter((entry: any) => entry.sourceId === 're_full').map((entry: any) => [entry.kind, entry.lotId, entry.usdMicros]).sort(), [
+    ['debt', 'cs_a', 5_410_256], ['refund', 'cs_a', 6_410_256], ['refund_shortfall', 'cs_b', 1_000_000],
+  ]);
+  // "HK$50.00 was refunded; HK$7.80 of credit used from that purchase was taken from your remaining balance", and HK$42.20 is owed.
+  assert.deepEqual(rows(h, 'n#').map((notice: any) => [notice.kind, notice.hkdCents, notice.takenHkdCents, notice.debtHkdCents]), [['refund', 5_000, 780, 4_220]]);
+  assert.deepEqual(flags(h).map((row: any) => row.kind), ['debt_recorded']);
+
+  // The next top-up of HK$50 pays the US$5.410256 owed; US$1 of it is left as credit.
+  session(h, 'cs_c', 50); await paid(h, 'cs_c', 'checkout.session.completed', PAID + 120);
+  current = await state(h);
+  assert.equal(current.debtMicros, 0);
+  const next = await lot(h, 'cs_c');
+  assert.deepEqual([next.usdMicros, next.remainingMicros, next.debtPaidMicros], [6_410_256, 1_000_000, 5_410_256]);
+  assert.deepEqual(rows(h, 'h#').filter((entry: any) => entry.kind === 'debt_settlement').map((entry: any) => [entry.lotId, entry.usdMicros, entry.hkdCents]), [['cs_c', 5_410_256, 4_220]]);
+});
+
+test('a refund that has not succeeded deducts nothing; one that fails after it was applied is flagged, not re-credited', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  for (const status of ['pending', 'requires_action']) await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000, { status }));
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256);
+  await send(h, 'refund.updated', refund('re_1', 'cs_a', 2_000));
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256 - 2_564_102);
+  assert.equal((await send(h, 'refund.failed', refund('re_1', 'cs_a', 2_000, { status: 'failed' }))).statusCode, 200);
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256 - 2_564_102);
+  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref]), [['refund_reversed', 're_1']]);
+  // A refund that failed without ever being applied needs no one's attention.
+  await send(h, 'refund.failed', refund('re_never', 'cs_a', 1_000, { status: 'failed' }));
+  assert.equal(flags(h).length, 1);
+});
+
+test('a refund that fails while it is still waiting for its lot is dropped, so the lot is created whole', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50);
+  await send(h, 'refund.created', refund('re_early', 'cs_a', 5_000));
+  await send(h, 'refund.failed', refund('re_early', 'cs_a', 5_000, { status: 'failed' }));
+  assert.deepEqual(h.ledger.all(TABLE), []);
+  await paid(h, 'cs_a');
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256);
+});
+
+test('refunds that cannot be a top-up are ignored: no payment intent, or another currency on an unknown payment', async () => {
+  const h = setup();
+  await send(h, 'refund.created', refund('re_x', 'cs_none', 2_000, { payment_intent: null }));
+  await send(h, 'refund.created', refund('re_y', 'cs_none', 2_000, { currency: 'usd' }));
+  assert.deepEqual(h.ledger.all(TABLE), []);
+  // A refund in another currency on a known top-up payment is not converted: it is flagged.
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await send(h, 'refund.created', refund('re_z', 'cs_a', 2_000, { currency: 'usd' }));
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256);
+  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref]), [['currency_mismatch', 're_z']]);
+});
+
+test('a dispute suspends JARVIS AI for the user and flags the founder; won lifts it and leaves the credit', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  assert.equal((await send(h, 'charge.dispute.created', dispute('dp_1', 'cs_a', 5_000, 'needs_response'))).statusCode, 200);
+  assert.equal((await send(h, 'charge.dispute.created', dispute('dp_1', 'cs_a', 5_000, 'needs_response'))).statusCode, 200);
+  assert.deepEqual((await state(h)).disputes, ['dp_1']);
+  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref]), [['dispute_opened', 'dp_1']]);
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256);
+  assert.equal((await send(h, 'charge.dispute.closed', dispute('dp_1', 'cs_a', 5_000, 'won'))).statusCode, 200);
+  assert.deepEqual((await state(h)).disputes, []);
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256);
+  assert.deepEqual(rows(h, 'h#').map((entry: any) => entry.kind).sort(), ['dispute_opened', 'dispute_won', 'purchase']);
+  // A late redelivery of `created` must not suspend the user again.
+  await send(h, 'charge.dispute.created', dispute('dp_1', 'cs_a', 5_000, 'needs_response'));
+  assert.deepEqual((await state(h)).disputes, []);
+});
+
+test('a dispute lost is a refund of the disputed amount, applied once, and the suspension ends', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await spend(h, 1_000_000, 'r1');
+  await send(h, 'charge.dispute.created', dispute('dp_1', 'cs_a', 5_000, 'needs_response'));
+  assert.equal((await send(h, 'charge.dispute.closed', dispute('dp_1', 'cs_a', 5_000, 'lost'))).statusCode, 200);
+  assert.equal((await send(h, 'charge.dispute.closed', dispute('dp_1', 'cs_a', 5_000, 'lost'))).statusCode, 200);
+  const current = await state(h);
+  assert.deepEqual([current.disputes, current.lots[0].remainingMicros, current.lots[0].refundedCents, current.debtMicros], [[], 0, 5_000, 1_000_000]);
+  assert.deepEqual(rows(h, 'r#').map((record: any) => [record.refundId, record.kind]), [['dp_1', 'dispute_lost']]);
+  assert.deepEqual(flags(h).map((row: any) => row.kind).sort(), ['debt_recorded', 'dispute_lost', 'dispute_opened']);
+});
+
+test('dispute events out of order or before the lot: closed before created never suspends, and both wait for the lot', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50);
+  await send(h, 'charge.dispute.closed', dispute('dp_1', 'cs_a', 5_000, 'warning_closed'));
+  await send(h, 'charge.dispute.created', dispute('dp_1', 'cs_a', 5_000, 'warning_needs_response'));
+  assert.equal(rows(h, 'pending#', 'pi#pi_cs_a').length, 2);
+  await paid(h, 'cs_a');
+  const current = await state(h);
+  assert.deepEqual([current.disputes, current.lots[0].remainingMicros], [[], 6_410_256]);
+  assert.equal(rows(h, 'd#')[0].status, 'warning_closed');
+  assert.deepEqual(rows(h, 'pending#', 'pi#pi_cs_a'), []);
+
+  // Created before the lot and still open: the lot is created, and the user is suspended from that moment.
+  const open = setup();
+  session(open, 'cs_b', 50);
+  await send(open, 'charge.dispute.created', dispute('dp_2', 'cs_b', 5_000, 'needs_response'));
+  await paid(open, 'cs_b');
+  assert.deepEqual((await state(open)).disputes, ['dp_2']);
+});
+
+test('a dispute closed with a status this code does not know keeps the user suspended and is flagged', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await send(h, 'charge.dispute.created', dispute('dp_1', 'cs_a', 5_000, 'needs_response'));
+  assert.equal((await send(h, 'charge.dispute.closed', dispute('dp_1', 'cs_a', 5_000, 'prevented'))).statusCode, 200);
+  assert.deepEqual((await state(h)).disputes, ['dp_1']);
+  assert.deepEqual(flags(h).map((row: any) => row.kind).sort(), ['dispute_opened', 'dispute_status_unknown']);
+});
+
+test('a ledger failure answers non-2xx so Stripe retries, and the retry finishes the work', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50);
+  await send(h, 'refund.created', refund('re_early', 'cs_a', 2_000));
+  // The lot is written, then applying the waiting refund fails.
+  let transactions = 0;
+  h.ledger.hooks.beforeWrite = (kind: string) => { if (kind === 'Transact' && ++transactions === 2) throw new Error('Synthetic temporary database failure'); };
+  assert.equal((await paid(h, 'cs_a')).statusCode, 500);
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256, 'the lot exists, the refund is still waiting');
+  h.ledger.hooks.beforeWrite = null;
+  assert.equal((await paid(h, 'cs_a')).statusCode, 200);
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256 - 2_564_102);
+  assert.deepEqual(rows(h, 'pending#', 'pi#pi_cs_a'), []);
+});
+
+test('top-up events write no user data to the log, and subscription events are still handled as before', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await send(h, 'refund.created', refund('re_1', 'cs_a', 5_000));
+  await send(h, 'charge.dispute.created', dispute('dp_1', 'cs_a', 5_000, 'needs_response'));
+  const text = JSON.stringify(h.logs);
+  for (const secret of ['user_fixture', 'cus_fixture', 'buyer@example.test', 'pi_cs_a']) assert.ok(!text.includes(secret), secret);
+  assert.deepEqual(h.logs.map((line: any[]) => JSON.parse(line[1]).kind), ['dispute_opened']);
+
+  const sub = h.seedSubscription('active');
+  assert.equal((await send(h, 'customer.subscription.updated', sub)).statusCode, 200);
+  assert.equal(h.rows.get('user_fixture').tier, 'pro');
+  h.sessions.set('cs_sub', { id: 'cs_sub', mode: 'subscription', customer: 'cus_fixture', client_reference_id: 'user_fixture', subscription: sub.id });
+  assert.equal((await send(h, 'checkout.session.completed', { id: 'cs_sub', mode: 'subscription' })).statusCode, 200);
+  assert.deepEqual(h.ledger.all(TABLE).filter((row: any) => row.sk === 'a#lot#cs_sub'), []);
+});
