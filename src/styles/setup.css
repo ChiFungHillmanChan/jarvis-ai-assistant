@@ -54,6 +54,9 @@
 .choose-ai-options .setup-checkbox:has(input:checked) { border-color: rgba(0,180,255,.6); background: rgba(0,180,255,.06); }
 .choose-ai-options input { accent-color: #43b4ed; }
 .choose-ai-options small { display: block; color: #9fb3c8; margin-top: 2px; }
+.choose-ai-more { grid-column: 1 / -1; }
+.choose-ai-more summary { font-size: 12px; color: #9fb3c8; cursor: pointer; width: fit-content; }
+.choose-ai-more .choose-ai-options { margin: 10px 0 0; }
 .choose-ai-details button { margin: 4px 8px 4px 0; }
 .welcome-card .setup-hint { margin-top: 14px; }
 .setup-screen > .setup-guide { margin: auto; min-height: 0; }

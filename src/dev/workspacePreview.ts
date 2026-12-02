@@ -45,6 +45,8 @@ export function installWorkspacePreview() {
   // Home (Task 17). Add &home-needs-google or &home-needs-ai to the URL for the setup card.
   const homeFlags = new URLSearchParams(location.search);
   const homeNeedsGoogle = homeFlags.has('home-needs-google'), homeNeedsAi = homeFlags.has('home-needs-ai');
+  // Add &first-run to the URL for the quick setup, with no AI chosen yet.
+  const firstRun = homeFlags.has('first-run');
   const localDay = (iso: string) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
   const homeBrief = { date: shift(0), shown_at: day + ' 08:30:00', trigger: 'scheduled', local: [now.toDateString(), 'Meetings: 4 today', '  09:30　Standup', '  11:00　Evoke pilot check-in', 'Tasks: 1 overdue, 1 due today', 'Mail: 3 unread'].join('\n'), summary: 'Four meetings today. **Reply to Jordan about the quote** before the onboarding review.', summary_pending: false, summary_error: null };
   // Settings > Voice (Task 14). Nothing is spoken or downloaded.
@@ -68,7 +70,7 @@ export function installWorkspacePreview() {
     cloud: [sampleModel('gemini', 'sample-lite', 'Gemini Flash-Lite (sample)', 0.25, 1.5), sampleModel('gemini', 'sample-flash', 'Gemini Flash (sample)', 0.75, 3.75), sampleModel('gemini', 'sample-smart', 'Gemini Smart (sample)', 1.5, 7.5), sampleModel('gemini', 'sample-pro', 'Gemini Pro (sample)', 2, 12), sampleModel('openai', 'sample-luna', 'GPT Luna (sample)', 0.1, 0.5), sampleModel('claude', 'sample-haiku', 'Claude Haiku (sample)', 0.1, 0.5)],
     local: [], registry: { version: 7, issued_at: day + 'T00:00:00Z', source: 'bundled' }, registry_updates: false, app_version: '0.5.13 (preview)',
     presets: [{ id: 'sample_primary', label: { en: 'Gemini (sample preset)', 'zh-HK': 'Gemini（示範預設）' } }, { id: 'sample_local', label: { en: 'Local first (sample preset)', 'zh-HK': '本機優先（示範預設）' } }], default_preset: 'sample_primary',
-    setup: [sampleSetup('ollama', 'Ollama', 'required', null), sampleSetup('openai', 'OpenAI', 'optional', 'https://platform.openai.com/api-keys'), sampleSetup('gemini', 'Google Gemini', 'optional', 'https://aistudio.google.com/apikey'), sampleSetup('claude', 'Anthropic Claude', 'optional', 'https://console.anthropic.com/settings/keys'), sampleSetup('kimi', 'Kimi', 'required', null), sampleSetup('qwen', 'Qwen', 'required', null)],
+    setup: [sampleSetup('ollama', 'Ollama', 'required', null), sampleSetup('openai', 'OpenAI', 'optional', 'https://platform.openai.com/api-keys'), sampleSetup('gemini', 'Google Gemini', 'optional', 'https://aistudio.google.com/apikey'), sampleSetup('claude', 'Anthropic Claude', 'optional', 'https://console.anthropic.com/settings/keys'), sampleSetup('kimi', 'Kimi', 'required', null), sampleSetup('qwen', 'Qwen', 'required', null), sampleSetup('openai_compat', 'Other service', 'required', null)],
     compatible: [
       { id: 'kimi', name: 'Kimi', regions: [{ id: 'global', base_url: 'https://api.moonshot.ai/v1', key_page: 'https://platform.moonshot.ai/console/api-keys' }, { id: 'china', base_url: 'https://api.moonshot.cn/v1', key_page: 'https://platform.moonshot.cn/console/api-keys' }], host_suffixes: ['moonshot.ai', 'moonshot.cn'] },
       { id: 'qwen', name: 'Qwen', regions: [{ id: 'global', base_url: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', key_page: 'https://www.alibabacloud.com/help/en/model-studio/get-api-key' }], host_suffixes: ['aliyuncs.com'] },
@@ -79,7 +81,7 @@ export function installWorkspacePreview() {
   let endpoints = [{ id: 'sample-ollama', name: 'Ollama', url: 'http://127.0.0.1:11434', backend_type: 'ollama', use_tls: false, connection_timeout_ms: 5000, keep_alive_minutes: 5, is_active: true, last_health_status: true }];
   const keyStatus: Record<string, boolean> = { gemini: false, claude: true, openai: true };
   let aws: { configured: boolean; region: string | null } = { configured: true, region: 'ap-southeast-1' };
-  let currentAiValue: { provider: string; label: string; model: string | null; base_url: string | null } = { provider: 'openai', label: 'OpenAI', model: null, base_url: null };
+  let currentAiValue: { provider: string; label: string; model: string | null; base_url: string | null } | null = firstRun ? null : { provider: 'openai', label: 'OpenAI', model: null, base_url: null };
   // Settings > Usage (Task 12). Sample figures; add &usage-empty to the URL for the empty state.
   const usageEmpty = new URLSearchParams(location.search).has('usage-empty');
   const featureSplit: [string, number, number][] = [['mail_sort', 0.55, 0.62], ['chat', 0.22, 0.2], ['tools', 0.06, 0.09], ['briefing', 0.1, 0.06], ['mail_analysis', 0.07, 0.03]];
@@ -105,9 +107,9 @@ export function installWorkspacePreview() {
     const args = (raw || {}) as Record<string, any>;
     if (command.startsWith('plugin:')) return null;
     switch (command) {
-      case 'check_onboarding_status': return true;
+      case 'check_onboarding_status': return !firstRun;
       case 'account_status': return { available: false, signed_in: false, email: null, tier: null, subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false };
-      case 'get_settings': return { values: { ai_provider: 'gemini_primary', google_email: 'alex@example.com', ...saved } };
+      case 'get_settings': return { values: { ai_provider: 'gemini_primary', google_email: 'alex@example.com', ...saved, ...(firstRun ? { onboarding_intro_complete: 'true' } : {}) } };
       case 'update_setting': case 'set_user_preference': saved[args.key] = args.value; localStorage.setItem('jarvis-workspace-preview', JSON.stringify(saved)); return null;
       case 'get_user_preference': if (args.key in saved) return saved[args.key]; throw 'db read: Query returned no rows';
       case 'enable_wallpaper': case 'disable_wallpaper': return null;
