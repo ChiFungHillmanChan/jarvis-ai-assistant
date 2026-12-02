@@ -100,6 +100,21 @@ pub const REVOKED: &str = "Google authorization expired or was revoked. Reconnec
 /// the user's language; mirrored in src/lib/google-reconnect.ts.
 pub const WRONG_ACCOUNT: &str = "Another Google account was chosen";
 
+/// Whether two addresses name one Google account. Google reports the same
+/// Gmail account as gmail.com or googlemail.com, in any letter case. Every
+/// check that refuses a sign-in or guards a revocation compares with this,
+/// so a spelling difference cannot revoke a grant JARVIS still uses.
+pub fn same_account(a: &str, b: &str) -> bool {
+    fn canonical(address: &str) -> String {
+        let address = address.trim().to_lowercase();
+        match address.strip_suffix("@googlemail.com") {
+            Some(name) => format!("{name}@gmail.com"),
+            None => address,
+        }
+    }
+    canonical(a) == canonical(b)
+}
+
 /// Which browser sign-in a cancel is for. The Assistant connection and a Mail
 /// mailbox run separate flows, and cancelling one must not end the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +230,15 @@ fn sign_in_params(kind: SignIn, add_to: Option<&str>) -> Vec<(&'static str, Stri
 /// the new token holds exactly what this sign-in asks for.
 fn reconnect_params(account: &str) -> Vec<(&'static str, String)> {
     vec![("prompt", "consent".to_string()), ("login_hint", account.to_string())]
+}
+
+/// Authorization parameters for a Mail mailbox sign-in: Google's account
+/// chooser for a new mailbox, or the address of the one being reconnected.
+fn mailbox_params(reconnect: Option<&str>) -> Vec<(&'static str, String)> {
+    match reconnect {
+        Some(account) => reconnect_params(account),
+        None => sign_in_params(SignIn::Mailbox, None),
+    }
 }
 
 /// The page the browser shows after Google sends the user back. All text is
@@ -340,18 +364,20 @@ impl GoogleAuth {
         self.start_auth_flow_with_prompt(scopes, sign_in_params(SignIn::Assistant, Some(account)), SignIn::Assistant).await
     }
 
-    /// Separate mailbox grants need an explicit chooser without changing the
-    /// existing Calendar/chat sign-in behavior. `cancel_sign_in(SignIn::Mailbox)`
-    /// stops it.
-    pub async fn start_auth_flow_with_account_selection(&self, scopes: Vec<String>) -> Result<(), String> {
-        self.start_auth_flow_with_prompt(scopes, sign_in_params(SignIn::Mailbox, None), SignIn::Mailbox).await
+    /// A Mail mailbox's sign-in. Separate mailbox grants need an explicit
+    /// chooser without changing the existing Calendar/chat sign-in behavior;
+    /// with `reconnect`, Google's page opens on that address instead. The
+    /// user can still change account there, so the caller checks which one
+    /// came back. `cancel_sign_in(SignIn::Mailbox)` stops it.
+    pub async fn start_mailbox_flow(&self, scopes: Vec<String>, reconnect: Option<&str>) -> Result<(), String> {
+        self.start_auth_flow_with_prompt(scopes, mailbox_params(reconnect), SignIn::Mailbox).await
     }
 
-    /// Sign `account` in again, preselected on Google's page. The user can
-    /// still change account there, so the caller checks which one came back.
-    /// `kind` is the sign-in a cancel stops.
-    pub async fn start_reconnect_flow(&self, scopes: Vec<String>, account: &str, kind: SignIn) -> Result<(), String> {
-        self.start_auth_flow_with_prompt(scopes, reconnect_params(account), kind).await
+    /// Sign the Assistant's `account` in again, preselected on Google's page.
+    /// The user can still change account there, so the caller checks which
+    /// one came back. Cancelled like `start_auth_flow`.
+    pub async fn start_reconnect_flow(&self, scopes: Vec<String>, account: &str) -> Result<(), String> {
+        self.start_auth_flow_with_prompt(scopes, reconnect_params(account), SignIn::Assistant).await
     }
 
     async fn start_auth_flow_with_prompt(&self, scopes: Vec<String>, params: Vec<(&'static str, String)>, kind: SignIn) -> Result<(), String> {
@@ -1131,6 +1157,32 @@ mod tests {
         assert!(params.contains(&("login_hint", "me@example.com".to_string())));
         assert!(params.contains(&("prompt", "consent".to_string())), "consent, so Google returns a refresh token; no select_account");
         assert!(!params.iter().any(|(k, _)| *k == "include_granted_scopes"));
+    }
+
+    /// The one decision behind the Mail page's two buttons: Reconnect names
+    /// its mailbox and Google opens on it; Connect names none and Google
+    /// shows its chooser, as before.
+    #[test]
+    fn a_mailbox_reconnect_opens_on_its_address_and_a_new_mailbox_on_the_chooser() {
+        assert_eq!(
+            mailbox_params(Some("work@example.com")),
+            vec![("prompt", "consent".to_string()), ("login_hint", "work@example.com".to_string())],
+        );
+        assert_eq!(mailbox_params(None), vec![("prompt", "consent select_account".to_string())]);
+    }
+
+    /// One account can come back spelled differently from the record. Only a
+    /// different account may be refused, or have its new grant revoked.
+    #[test]
+    fn one_account_is_recognised_however_google_spells_it() {
+        assert!(same_account("me@example.com", "Me@Example.COM"));
+        assert!(same_account(" me@example.com\n", "me@example.com"));
+        assert!(same_account("alex@googlemail.com", "alex@gmail.com"));
+        assert!(same_account("Alex@GoogleMail.com", "alex@googlemail.com"));
+        assert!(!same_account("alex@gmail.com", "alexa@gmail.com"));
+        assert!(!same_account("alex@gmail.com", "alex@example.com"));
+        assert!(!same_account("alex@googlemail.com.example", "alex@gmail.com.example"), "only the whole domain");
+        assert!(!same_account("", "alex@gmail.com"));
     }
 
     /// Google stops honouring a grant weekly while the app is in Testing.
