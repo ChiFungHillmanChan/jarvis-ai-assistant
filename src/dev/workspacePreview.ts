@@ -47,6 +47,10 @@ export function installWorkspacePreview() {
   const homeNeedsGoogle = homeFlags.has('home-needs-google'), homeNeedsAi = homeFlags.has('home-needs-ai');
   // Add &first-run to the URL for the quick setup, with no AI chosen yet.
   const firstRun = homeFlags.has('first-run');
+  // Add &jarvis for the JARVIS AI option, where the sign-in and its test succeed; &jarvis=refused for an
+  // account the service refuses, &jarvis=unavailable for one it has nothing for. No server is asked.
+  const jarvisAi = homeFlags.get('jarvis');
+  let jarvisAiSignedIn = false;
   const localDay = (iso: string) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
   const homeBrief = { date: shift(0), shown_at: day + ' 08:30:00', trigger: 'scheduled', local: [now.toDateString(), 'Meetings: 4 today', '  09:30　Standup', '  11:00　Evoke pilot check-in', 'Tasks: 1 overdue, 1 due today', 'Mail: 3 unread'].join('\n'), summary: 'Four meetings today. **Reply to Jordan about the quote** before the onboarding review.', summary_pending: false, summary_error: null };
   // Settings > Voice (Task 14). Nothing is spoken or downloaded.
@@ -109,6 +113,8 @@ export function installWorkspacePreview() {
     switch (command) {
       case 'check_onboarding_status': return !firstRun;
       case 'account_status': return { available: false, signed_in: false, email: null, tier: null, subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false };
+      case 'jarvis_ai_status': return { offered: jarvisAi !== null && !(jarvisAi === 'unavailable' && jarvisAiSignedIn), signed_in: jarvisAiSignedIn, in_use: currentAiValue?.provider === 'jarvis_ai', credit: null };
+      case 'account_sign_in': await new Promise(done => setTimeout(done, 2500)); jarvisAiSignedIn = true; return { available: true, signed_in: true, email: 'alex@example.com', tier: 'free', subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false, trial_days: 0, plan_checked: 'live', accounts_only: true };
       case 'get_settings': return { values: { ai_provider: 'gemini_primary', google_email: 'alex@example.com', ...saved, ...(firstRun ? { onboarding_intro_complete: 'true' } : {}) } };
       case 'update_setting': case 'set_user_preference': saved[args.key] = args.value; localStorage.setItem('jarvis-workspace-preview', JSON.stringify(saved)); return null;
       case 'get_user_preference': if (args.key in saved) return saved[args.key]; throw 'db read: Query returned no rows';
@@ -206,7 +212,13 @@ export function installWorkspacePreview() {
       case 'google_accounts': return { main: { state: homeNeedsGoogle ? 'not_connected' : 'connected', name: 'Alex Chan', email: 'alex@example.com', gmail: !homeNeedsGoogle, calendar: !homeNeedsGoogle }, others: [] };
       case 'current_ai': return homeNeedsAi ? null : currentAiValue;
       // Nothing is sent or saved: the preview answers as if the test passed and keeps no key.
-      case 'choose_ai': { const c = args.choice; const label = c.provider === 'compatible' ? 'Sample service' : c.provider === 'ollama' ? 'Ollama' : c.provider === 'gemini' ? 'Gemini' : c.provider === 'claude' ? 'Claude' : 'OpenAI'; currentAiValue = { provider: c.provider, label, model: c.model ?? null, base_url: c.baseUrl ?? null }; return currentAiValue; }
+      case 'choose_ai': { const c = args.choice;
+        if (c.provider === 'jarvis_ai') {
+          // The backend's sentence for an account without credit (ai/failure.rs), in the interface language.
+          if (jarvisAi === 'refused') throw JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code: 'not_entitled', provider_reason: null, message: saved.ui_locale === 'zh-HK' ? '這個帳戶目前沒有可用的 JARVIS AI 額度。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。' : 'No JARVIS AI credit is available for this account right now. Try again later, or use your own API key: open Settings, Your AI.' } } });
+          currentAiValue = { provider: 'jarvis_ai', label: 'JARVIS AI', model: null, base_url: null }; return currentAiValue;
+        }
+        const label = c.provider === 'compatible' ? 'Sample service' : c.provider === 'ollama' ? 'Ollama' : c.provider === 'gemini' ? 'Gemini' : c.provider === 'claude' ? 'Claude' : 'OpenAI'; currentAiValue = { provider: c.provider, label, model: c.model ?? null, base_url: c.baseUrl ?? null }; return currentAiValue; }
       case 'list_ai_models': return ['sample-chat', 'sample-chat-long'];
       case 'ai_consent_needed': case 'ai_google_content_note': return null;
       case 'probe_local_setup': return { os: 'macos', arch: 'aarch64', macosVersion: '15.2', totalRamGb: 16, availableDiskGb: 120, ollamaInstalled: false, ollamaRunning: false, recommendedTag: 'sample-local', downloadUrl: 'https://ollama.com/download/mac', installedModels: [] };
