@@ -1801,6 +1801,10 @@ mod tests {
     /// which keep their meaning, and reach the frontend under the server's
     /// own names.
     #[tokio::test]
+    // The guard serialises the process-wide keychain stand-in across tests;
+    // this test's runtime has one thread, so holding it over an await
+    // cannot deadlock (as in aws::model_list).
+    #[allow(clippy::await_holding_lock)]
     async fn the_servers_answer_carries_top_up_credit() {
         let _guard = plan_guard();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1845,6 +1849,10 @@ mod tests {
     /// shown as zero. A list keeps its readable items; a notice of a kind
     /// this build does not know is kept, to be shown as a general line.
     #[tokio::test]
+    // The guard serialises the process-wide keychain stand-in across tests;
+    // this test's runtime has one thread, so holding it over an await
+    // cannot deadlock (as in aws::model_list).
+    #[allow(clippy::await_holding_lock)]
     async fn a_malformed_top_up_field_never_breaks_me_or_hides_the_plan() {
         let _guard = plan_guard();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1888,6 +1896,10 @@ mod tests {
     /// the frontend than before; one of the wrong type is left out, and the
     /// figure it stood beside is still read.
     #[tokio::test]
+    // The guard serialises the process-wide keychain stand-in across tests;
+    // this test's runtime has one thread, so holding it over an await
+    // cannot deadlock (as in aws::model_list).
+    #[allow(clippy::await_holding_lock)]
     async fn an_hk_dollar_amount_that_is_missing_or_malformed_costs_only_itself() {
         let _guard = plan_guard();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
