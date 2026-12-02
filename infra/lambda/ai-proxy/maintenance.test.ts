@@ -15,7 +15,7 @@ const ROUTES: Record<string, string> = { GetCommand: 'get', QueryCommand: 'query
 DynamoDBDocumentClient.from = () => ({ send: (command: any) => (db as any)[ROUTES[command.constructor.name]](command.input) });
 Object.assign(process.env, { AI_CREDITS_TABLE: 'credits', AI_USAGE_TABLE: 'usage', AI_PERIOD_TABLE: 'period', AI_CONFIG_TABLE: 'config', ENV: 'test' });
 
-const { expireDue, handler, staleCharge, sweepStale } = loadTs('lambda/ai-proxy/maintenance.ts');
+const { expireDue, handler, staleAbsorbedMax, staleCharge, sweepStale } = loadTs('lambda/ai-proxy/maintenance.ts');
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
 const { STALE_RESERVATION_MS } = loadTs('lambda/ai-proxy/credits.ts');
 const store = loadTs('lambda/ai-proxy/credit-store.ts');
@@ -46,11 +46,13 @@ test('a stale hold is charged its input estimate and no output, recorded as esti
     userId: 'u1', sk: `${start.toISOString()}#r-stale`, requestId: 'r-stale', ts: start.toISOString(), periodKey: 'm2026-12', workload: 'chat',
     modelId: 'qwen.qwen3-32b-v1:0', region: 'ap-northeast-1', inputTokens: 1_000, outputTokens: 0, costMicros: 180, billedMicros: 360,
     status: 'error', latencyMs: 0, appVersion: '0.6.0', allowanceMicros: 0, topupMicros: 360, unfundedMicros: 0, estimated: true,
+    // The most this request could have been billed is 16,566 micros; 360 was charged.
+    absorbedMaxMicros: 16_206,
   });
   const period = db.item('period', { userId: 'u1', periodKey: 'm2026-12' });
   assert.deepEqual([period.billedMicros, period.topupMicros, period.requests, period.billed_chat], [0, 360, 1, 360]);
   const flags = db.all('credits').filter((r: any) => r.pk === '#flag');
-  assert.deepEqual(flags.map((r: any) => [r.kind, r.ref, r.details.estimatedMicros, r.details.heldMicros]), [['stale_reservation', 'r-stale', 360, 500_000]]);
+  assert.deepEqual(flags.map((r: any) => [r.kind, r.ref, r.details.estimatedMicros, r.details.heldMicros, r.details.absorbedMaxMicros]), [['stale_reservation', 'r-stale', 360, 500_000, 16_206]]);
   // A second run finds nothing left to do for it.
   assert.deepEqual(await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, at), { swept: 0, failed: 0 });
   assert.equal(db.all('usage').length, 1);
@@ -131,4 +133,12 @@ test('a job that could not finish fails the invocation, so its alarm fires', asy
   await hold('u1', 'r1', createdAt);
   db.seed('usage', { userId: 'u1', sk: `${createdAt.toISOString()}#r1` });
   await assert.rejects(handler({ job: 'sweep' }), /credit sweep incomplete/);
+});
+
+test('what JARVIS may have absorbed on a stale hold is recorded: the request\'s maximum bill less the estimate charged, never below zero', () => {
+  const reservation = { requestId: 'r1', createdAt: start.toISOString(), periodKey: 'm2026-12', allowanceMicros: 0, holds: [], totalMicros: 500_000, workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', requestBytes: 3_000, maxTokens: 2048, appVersion: null };
+  // 5,048 input tokens and 2,048 output tokens on the dearest model (DeepSeek) cost 8,283 micros, billed 16,566.
+  assert.equal(staleAbsorbedMax(reservation, DEFAULT_CONFIG, 0), 16_566);
+  assert.equal(staleAbsorbedMax(reservation, DEFAULT_CONFIG, 360), 16_206);
+  assert.equal(staleAbsorbedMax(reservation, DEFAULT_CONFIG, 20_000), 0);
 });

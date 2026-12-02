@@ -4,8 +4,9 @@ import { loadTs } from '../../test-support/load-ts.cjs';
 
 const {
   EMPTY_STATE, STALE_RESERVATION_MS, addMonths, admit, balanceMicros, formatHkd, formatRate, hkdCentsToMicros, isExpired, lotStatus,
-  microsToHkdCents, planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRelease, planReserve, planSettle,
+  microsToHkdCents, planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRelease, planReserve, planSettle,
   planSweep, spendOrder, spendableMicros,
+  beyondHold, holdBesideAllowance, lotRateE4, refundStep, refundTakeable,
 } = loadTs('lambda/ai-proxy/credits.ts');
 
 const RATE = 78_000;
@@ -470,17 +471,18 @@ test('a stale reservation is resolved by the sweep with an estimate and flagged;
   let state = buy(EMPTY_STATE, 'cs_a', 50);
   state = apply(state, planReserve(state, request({ lotMicros: 500_000, allowanceMicros: 0 }), now).mutation);
   assert.equal(STALE_RESERVATION_MS, 15 * 60_000);
-  assert.equal(planSweep(state, 'r1', 1_000, later(STALE_RESERVATION_MS - 1)), null);
-  assert.equal(planSweep(state, 'nope', 1_000, later(STALE_RESERVATION_MS)), null);
+  assert.equal(planSweep(state, 'r1', 1_000, 15_000, later(STALE_RESERVATION_MS - 1)), null);
+  assert.equal(planSweep(state, 'nope', 1_000, 15_000, later(STALE_RESERVATION_MS)), null);
   const at = later(STALE_RESERVATION_MS);
-  const swept = planSweep(state, 'r1', 1_000, at);
+  const swept = planSweep(state, 'r1', 1_000, 15_000, at);
   assert.deepEqual(swept.split, { allowanceMicros: 0, topupMicros: 1_000, unfundedMicros: 0, lots: [{ lotId: 'cs_a', micros: 1_000 }] });
   assert.equal(swept.reservation.requestId, 'r1');
-  assert.deepEqual(swept.mutation.flags, [{ kind: 'stale_reservation', ref: 'r1', at: at.toISOString(), details: { requestId: 'r1', heldMicros: 500_000, estimatedMicros: 1_000, createdAt: now.toISOString() } }]);
+  assert.deepEqual(swept.mutation.flags, [{ kind: 'stale_reservation', ref: 'r1', at: at.toISOString(), details: { requestId: 'r1', heldMicros: 500_000, estimatedMicros: 1_000, absorbedMaxMicros: 15_000, createdAt: now.toISOString() } }]);
+  assert.throws(() => planSweep(state, 'r1', 1_000, 0.5, at), RangeError);
   const after = apply(state, swept.mutation);
   assert.deepEqual(after.reservations, []);
   assert.equal(after.lots[0].remainingMicros, 6_410_256 - 1_000);
-  assert.equal(planSweep(after, 'r1', 1_000, at), null);
+  assert.equal(planSweep(after, 'r1', 1_000, 15_000, at), null);
 });
 
 test('no planner changes the state it was given', () => {
@@ -495,4 +497,71 @@ test('no planner changes the state it was given', () => {
   planExpiry(held, new Date('2029-01-01T00:00:00.000Z'));
   planPurchase(held, { lotId: 'cs_c', paymentIntentId: null, hkdPaidCents: 5_000, rateE4: RATE, purchasedAt: now.toISOString(), expiryMonths: 12 }, now);
   assert.equal(JSON.stringify(held), frozen);
+});
+
+// ---- Provisional defaults: decided while building, each in one function the founder can override. ----
+// Default 1 (a stale hold is charged its input and no output) is tested in pricing.test.ts and maintenance.test.ts.
+
+test('provisional default 2: a refund takes credit back only once it has succeeded; if it then fails, the user and the founder are told once and nothing is given back', () => {
+  assert.deepEqual(['succeeded', 'pending', 'requires_action', 'failed', 'canceled', null, undefined, 'something_new'].map(refundStep), ['deduct', 'wait', 'wait', 'failed', 'failed', 'wait', 'wait', 'wait']);
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  const applied = planRefund(state, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000 }, false, later(1_000));
+  state = apply(state, applied);
+  const at = later(60_000);
+  const failed = planRefundFailed(state, applied.refund, 'failed', at);
+  // No lot is touched and no debt changes: the credit stays removed.
+  assert.deepEqual([failed.lots, failed.debtMicros, failed.history, failed.refund], [[], 0, [], null]);
+  assert.deepEqual(failed.refundFailed, { ...applied.refund, failedAt: at.toISOString() });
+  assert.deepEqual(failed.notices, [{ kind: 'refund_failed', at: at.toISOString(), ref: 're_1', lotId: 'cs_a', hkdCents: 2_000, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 }]);
+  assert.deepEqual(failed.flags, [{ kind: 'refund_reversed', ref: 're_1', at: at.toISOString(), details: { refundId: 're_1', lotId: 'cs_a', status: 'failed', hkdCents: 2_000, usdMicros: 2_564_102 } }]);
+  assert.equal(apply(state, failed).lots[0].remainingMicros, 6_410_256 - 2_564_102);
+  // Reported again, never applied, or the deduction of a lost dispute: nothing to do.
+  assert.equal(planRefundFailed(state, failed.refundFailed, 'canceled', later(120_000)), null);
+  assert.equal(planRefundFailed(state, null, 'failed', at), null);
+  assert.equal(planRefundFailed(state, { ...applied.refund, kind: 'dispute_lost' }, 'failed', at), null);
+});
+
+test('provisional default 3: cost beyond the hold lands on the allowance when the request had one, and is otherwise absorbed by JARVIS: recorded, never taken, never a debt', () => {
+  assert.deepEqual(beyondHold(30_000, 50_000), { allowanceMicros: 30_000, absorbedMicros: 0 });
+  assert.deepEqual(beyondHold(30_000, 0), { allowanceMicros: 0, absorbedMicros: 30_000 });
+  assert.deepEqual(beyondHold(0, 0), { allowanceMicros: 0, absorbedMicros: 0 });
+  // Through a settlement: the absorbed amount is the split's unfundedMicros, which the usage row and the flag carry.
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = apply(state, planReserve(state, request({ lotMicros: 100_000 }), now).mutation);
+  const settled = planSettle(state, 'r1', 130_000, now);
+  assert.equal(settled.split.unfundedMicros, 30_000);
+  assert.equal(settled.mutation.flags[0].details.unfundedMicros, 30_000);
+  assert.deepEqual([apply(state, settled.mutation).lots[0].remainingMicros, settled.mutation.debtMicros], [6_410_256 - 100_000, 0]);
+});
+
+test('provisional default 4: a lot takes the rate in the settings when its payment is processed, whatever rate the checkout showed', () => {
+  assert.equal(lotRateE4(77_500, '7.8000'), 77_500);
+  assert.equal(lotRateE4(78_000, undefined), 78_000);
+  assert.equal(lotRateE4(78_000, '1.0000'), 78_000, 'a rate written on the session can never make credit cheaper');
+});
+
+test('provisional default 5: with allowance left, the hold is what the allowance cannot cover, capped at the spendable credit, and the request is admitted either way', () => {
+  assert.equal(holdBesideAllowance(800_000, 50_000, 6_410_256), 750_000);
+  assert.equal(holdBesideAllowance(800_000, 50_000, 10_256), 10_256, 'less credit than the rest of the maximum: all of it is held');
+  assert.equal(holdBesideAllowance(800_000, 50_000, 0), 0);
+  assert.equal(holdBesideAllowance(40_000, 50_000, 6_410_256), 0, 'the allowance covers the maximum: nothing is held');
+  const admission = admit(MONTHLY, 19_950_000, EMPTY_STATE, 800_000, false, now);
+  assert.deepEqual([admission.ok, admission.lotMicros, admission.exact], [true, 0, false]);
+});
+
+test('provisional default 6: a refund takes only credit that no request in flight is holding', () => {
+  assert.equal(refundTakeable(1_000_000, 0), 1_000_000);
+  assert.equal(refundTakeable(1_000_000, 300_000), 700_000);
+  assert.equal(refundTakeable(1_000_000, 1_000_000), 0);
+  assert.equal(refundTakeable(200_000, 300_000), 0);
+  // The shortfall of a refund leaves a hold on another lot alone as well.
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = buy(state, 'cs_b', 50, later(1_000));
+  state = apply(state, planReserve(state, request({ requestId: 'r0', lotMicros: 6_410_256 }), later(2_000)).mutation);
+  state = apply(state, planSettle(state, 'r0', 6_410_256, later(3_000)).mutation);
+  state = apply(state, planReserve(state, request({ lotMicros: 6_000_000 }), later(4_000)).mutation);
+  const refunded = planRefund(state, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 }, false, later(5_000));
+  // cs_a is spent. cs_b has US$6.410256, of which US$6 is held: only US$0.410256 is taken, the rest is owed.
+  assert.deepEqual([refunded.refund.fromLotMicros, refunded.refund.fromOtherLotsMicros, refunded.debtMicros], [0, 410_256, 6_000_000]);
+  assert.equal(refunded.lots.find((lot: any) => lot.lotId === 'cs_b').remainingMicros, 6_000_000);
 });

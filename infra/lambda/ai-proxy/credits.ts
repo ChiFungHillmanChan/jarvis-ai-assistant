@@ -128,14 +128,14 @@ export interface HistoryEntry {
   sourceId: string;
 }
 
-export type NoticeKind = 'refund' | 'expiry' | 'dispute_opened' | 'dispute_won' | 'dispute_lost';
+export type NoticeKind = 'refund' | 'refund_failed' | 'expiry' | 'dispute_opened' | 'dispute_won' | 'dispute_lost';
 
 export interface Notice {
   kind: NoticeKind;
   at: string;
   ref: string;
   lotId: string | null;
-  /** Refunded, expired or disputed amount. */
+  /** Refunded, expired or disputed amount; for `refund_failed`, the refund that did not reach the customer. */
   hkdCents: number;
   /** Refunds only: credit already used from that purchase that was taken from the rest of the balance. */
   takenHkdCents: number;
@@ -162,6 +162,8 @@ export interface RefundRecord {
   fromOtherLotsMicros: number;
   debtMicros: number;
   appliedAt: string;
+  /** Set once, when Stripe reports that the refund failed or was cancelled after its credit was taken back. */
+  failedAt?: string;
 }
 
 export type DisputeStatus = 'open' | 'won' | 'lost' | 'warning_closed';
@@ -187,7 +189,75 @@ export interface Mutation {
   notices: Notice[];
   flags: Flag[];
   refund: RefundRecord | null;
+  /** A refund record to mark as failed. Written only if the record exists and is not marked yet. */
+  refundFailed: RefundRecord | null;
   dispute: DisputeRecord | null;
+}
+
+/*
+ * Provisional money defaults.
+ *
+ * The six rules below were decided while building, not by the founder, and the founder can override each. Every
+ * one is a small function of its own with a test of its own (named "provisional default N" in credits.test.ts,
+ * pricing.test.ts for the first), so changing the decision means changing that function and that test.
+ *
+ *   1. staleHoldUsage (pricing.ts)  a hold whose request never settled is charged its input and no output
+ *   2. refundStep                   a refund takes credit back only once it has succeeded; a later failure
+ *                                   tells the user and the founder and gives nothing back by itself
+ *   3. beyondHold                   cost past what was held is never taken from a lot and never becomes a debt
+ *   4. lotRateE4                    a lot takes the rate in the settings when its payment is processed
+ *   5. holdBesideAllowance          with allowance left, a request is admitted on whatever credit there is
+ *   6. refundTakeable               a refund leaves credit that a request in flight is holding
+ */
+
+/**
+ * Provisional default 2. What a refund in the given Stripe status does to the credit: `deduct` once it has
+ * succeeded, `failed` when it failed or was cancelled, `wait` while it is still on its way.
+ * Not built: taking the credit back as soon as the refund is created, or giving it back when a refund fails.
+ */
+export function refundStep(status: string | null | undefined): 'deduct' | 'failed' | 'wait' {
+  if (status === 'succeeded') return 'deduct';
+  return status === 'failed' || status === 'canceled' ? 'failed' : 'wait';
+}
+
+/**
+ * Provisional default 3. Where a request's cost beyond its hold goes. A request admitted with allowance left
+ * counts it on the allowance, as before top-ups existed. A request paid by credit alone had its whole maximum
+ * held, so anything beyond is JARVIS's own mistake in estimating: JARVIS absorbs it. It is recorded on the usage
+ * row and the period row (`unfundedMicros`) and flagged, never taken from a lot and never a debt.
+ * Not built: taking it from the user's remaining credit, or recording it as a debt.
+ */
+export function beyondHold(beyondMicros: number, allowanceAtAdmissionMicros: number): { allowanceMicros: number; absorbedMicros: number } {
+  return allowanceAtAdmissionMicros > 0 ? { allowanceMicros: beyondMicros, absorbedMicros: 0 } : { allowanceMicros: 0, absorbedMicros: beyondMicros };
+}
+
+/**
+ * Provisional default 4. The rate a new lot is fixed at: the one in the stored settings when the payment is
+ * processed. The rate written on the Checkout session when it was opened is kept for audit and not used, because
+ * session metadata is never trusted for money.
+ * Not built: the rate shown to the customer when the checkout was opened.
+ */
+export function lotRateE4(settingsRateE4: number, _rateShownAtCheckout: string | null | undefined): number {
+  return settingsRateE4;
+}
+
+/**
+ * Provisional default 5. The credit to hold for a request that still has allowance left: the part of its maximum
+ * cost the allowance cannot cover, or all the spendable credit if that is less. The request is admitted either
+ * way, and cost beyond both lands on the allowance (default 3).
+ * Not built: refusing the request unless allowance and credit together cover its maximum cost.
+ */
+export function holdBesideAllowance(maxCostMicros: number, allowanceMicros: number, spendable: number): number {
+  return Math.min(Math.max(0, maxCostMicros - allowanceMicros), spendable);
+}
+
+/**
+ * Provisional default 6. What a refund may take from a lot: its credit less what requests in flight are holding.
+ * A held amount stays with its request; whatever that request does not use pays the debt when it settles.
+ * Not built: taking held credit at once, which would leave a request in flight without the credit it was promised.
+ */
+export function refundTakeable(remainingMicros: number, heldMicros: number): number {
+  return Math.max(0, remainingMicros - heldMicros);
 }
 
 /** Whole numbers only, compared as instants: both come from toISOString, but a hand-written row must not misorder. */
@@ -242,6 +312,7 @@ class Draft {
   notices: Notice[] = [];
   flags: Flag[] = [];
   refund: RefundRecord | null = null;
+  refundFailed: RefundRecord | null = null;
   dispute: DisputeRecord | null = null;
   private readonly lots = new Map<string, Lot>();
   private readonly touched = new Set<string>();
@@ -297,7 +368,7 @@ class Draft {
       debtMicros: this.debtMicros, disputes: this.disputes,
       lots: [...this.touched].map(id => this.lots.get(id)!), createdLot: this.createdLot,
       reserve: this.reserve, release: this.release,
-      history: this.history, notices: this.notices, flags: this.flags, refund: this.refund, dispute: this.dispute,
+      history: this.history, notices: this.notices, flags: this.flags, refund: this.refund, refundFailed: this.refundFailed, dispute: this.dispute,
     };
   }
 }
@@ -332,7 +403,7 @@ export function admit(plan: Plan, usedMicros: number, state: CreditState, maxCos
   const spendable = spendableMicros(state, now);
   if (refused === null) {
     const allowance = plan.capMicros - usedMicros;
-    return { ok: true, periodKey: plan.periodKey!, allowanceMicros: allowance, lotMicros: Math.min(Math.max(0, maxCostMicros - allowance), spendable), exact: false };
+    return { ok: true, periodKey: plan.periodKey!, allowanceMicros: allowance, lotMicros: holdBesideAllowance(maxCostMicros, allowance, spendable), exact: false };
   }
   if (refused === 'paused' || refused === 'suspended') return { ok: false, code: refused };
   // The plan gives nothing (none, or its allowance is used up). Without top-up credit the answer is the plan's own.
@@ -395,7 +466,7 @@ export interface Split {
   allowanceMicros: number;
   /** Taken from top-up lots. */
   topupMicros: number;
-  /** Cost beyond what was held, for a request with no allowance: charged to nobody and flagged. */
+  /** Cost beyond what was held, for a request with no allowance: absorbed by JARVIS, charged to nobody, and flagged. */
   unfundedMicros: number;
   lots: Hold[];
 }
@@ -425,7 +496,7 @@ export function planSettle(state: CreditState, requestId: string, billedMicros: 
   }
   const topupMicros = lots.reduce((sum, hold) => sum + hold.micros, 0);
   // `left` is above 0 only if a held lot no longer has the credit, which no planner allows. It is never charged.
-  const overAllowance = reservation.allowanceMicros > 0 ? beyond : 0;
+  const overAllowance = beyondHold(beyond, reservation.allowanceMicros).allowanceMicros;
   const unfundedMicros = billedMicros - fromAllowance - overAllowance - topupMicros;
   if (unfundedMicros > 0) draft.flags.push({ kind: 'unfunded_spend', ref: requestId, at: now.toISOString(), details: { requestId, billedMicros, heldMicros: reservation.totalMicros, unfundedMicros } });
   draft.drop(requestId);
@@ -449,13 +520,16 @@ export const isStale = (reservation: Reservation, now: Date): boolean => now.get
 
 /**
  * Resolves a hold left by a request that crashed or timed out: charges the given estimate as a settlement would
- * and flags it. Null when the reservation is gone or not yet stale.
+ * and flags it. `absorbedMaxMicros` is the most JARVIS may have absorbed by charging only the estimate (the
+ * request's maximum bill less the estimate); the real figure is unknown, because the reply was never seen.
+ * Null when the reservation is gone or not yet stale.
  */
-export function planSweep(state: CreditState, requestId: string, estimatedMicros: number, now: Date): { mutation: Mutation; split: Split; reservation: Reservation } | null {
+export function planSweep(state: CreditState, requestId: string, estimatedMicros: number, absorbedMaxMicros: number, now: Date): { mutation: Mutation; split: Split; reservation: Reservation } | null {
   const reservation = state.reservations.find(r => r.requestId === requestId);
   if (!reservation || !isStale(reservation, now)) return null;
+  whole(absorbedMaxMicros, 'absorbedMaxMicros');
   const settled = planSettle(state, requestId, estimatedMicros, now)!;
-  settled.mutation.flags.push({ kind: 'stale_reservation', ref: requestId, at: now.toISOString(), details: { requestId, heldMicros: reservation.totalMicros, estimatedMicros, createdAt: reservation.createdAt } });
+  settled.mutation.flags.push({ kind: 'stale_reservation', ref: requestId, at: now.toISOString(), details: { requestId, heldMicros: reservation.totalMicros, estimatedMicros, absorbedMaxMicros, createdAt: reservation.createdAt } });
   return { ...settled, reservation };
 }
 
@@ -517,8 +591,8 @@ function deduct(draft: Draft, deduction: Deduction, now: Date): void {
   // Worked out on the running total, so partial refunds that add up to the whole purchase remove exactly the whole credit.
   const target = counted === lot.hkdPaidCents ? lot.usdMicros : hkdCentsToMicros(counted, lot.rateE4);
   const usdMicros = target - lot.refundedMicros;
-  const held = draft.held().get(lot.lotId) ?? 0;
-  const fromLot = Math.min(usdMicros, Math.max(0, lot.remainingMicros - held));
+  const held = draft.held();
+  const fromLot = Math.min(usdMicros, refundTakeable(lot.remainingMicros, held.get(lot.lotId) ?? 0));
   lot.remainingMicros -= fromLot;
   // Credit that expired unused was never spent: a refund of it takes nothing from the rest of the balance.
   const fromExpired = Math.min(usdMicros - fromLot, lot.expiredMicros - lot.expiredReturnedMicros);
@@ -529,9 +603,11 @@ function deduct(draft: Draft, deduction: Deduction, now: Date): void {
 
   let shortfall = usdMicros - fromLot - fromExpired;
   let fromOthers = 0;
-  for (const { lot: other, micros } of draft.free(now, lot.lotId)) {
+  for (const other of spendOrder(draft.all(), now)) {
     if (shortfall === 0) break;
-    const take = Math.min(shortfall, micros);
+    if (other.lotId === lot.lotId) continue;
+    const take = Math.min(shortfall, refundTakeable(other.remainingMicros, held.get(other.lotId) ?? 0));
+    if (take === 0) continue;
     draft.edit(other.lotId).remainingMicros -= take;
     shortfall -= take;
     fromOthers += take;
@@ -559,6 +635,22 @@ export function planRefund(state: CreditState, deduction: Deduction, applied: bo
   whole(deduction.hkdCents, 'hkdCents');
   const draft = new Draft(state);
   deduct(draft, deduction, now);
+  return draft.finish();
+}
+
+/**
+ * A refund whose credit was already taken back has failed or been cancelled at Stripe: the money stayed with
+ * JARVIS and the credit stays removed (provisional default 2). The user is told with a notice, the founder with
+ * a flag, and the record is marked so that this happens once however often Stripe reports it. Null when there
+ * is nothing to do: the refund was never applied, is marked already, or is the deduction of a lost dispute.
+ */
+export function planRefundFailed(state: CreditState, record: RefundRecord | null, status: string, now: Date): Mutation | null {
+  if (!record || record.kind !== 'refund' || record.failedAt !== undefined) return null;
+  const at = now.toISOString();
+  const draft = new Draft(state);
+  draft.refundFailed = { ...record, failedAt: at };
+  draft.notices.push({ kind: 'refund_failed', at, ref: record.refundId, lotId: record.lotId, hkdCents: record.hkdCents, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
+  draft.flags.push({ kind: 'refund_reversed', ref: record.refundId, at, details: { refundId: record.refundId, lotId: record.lotId, status, hkdCents: record.hkdCents, usdMicros: record.usdMicros } });
   return draft.finish();
 }
 

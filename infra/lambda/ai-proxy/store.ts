@@ -132,14 +132,16 @@ export function usageItem(record: UsageRecord): Record<string, unknown> {
 /**
  * The usage row and the period counters of a request that held top-up credit, written in the transaction that
  * debits the lots. `billedMicros` on the period stays what the allowance paid, so the allowance check is unchanged;
- * the per-feature counters are totals. `estimated` marks a row the sweep wrote for a request that never settled.
+ * the per-feature counters are totals. `estimate` is given for a row the sweep wrote for a request that never
+ * settled: the row is marked `estimated` and carries the most JARVIS may have absorbed by charging only that.
+ * `unfundedMicros` is what JARVIS absorbed for certain: billed cost that neither the allowance nor any lot paid.
  */
-export function fundedWrites(tables: { usage: string; period: string }, record: UsageRecord, split: Split, hkdPerUsdE4: number, estimated: boolean): TransactItem[] {
+export function fundedWrites(tables: { usage: string; period: string }, record: UsageRecord, split: Split, hkdPerUsdE4: number, estimate: { absorbedMaxMicros: number } | null): TransactItem[] {
   return [
     {
       Put: {
         TableName: tables.usage,
-        Item: { ...usageItem(record), allowanceMicros: split.allowanceMicros, topupMicros: split.topupMicros, unfundedMicros: split.unfundedMicros, estimated },
+        Item: { ...usageItem(record), allowanceMicros: split.allowanceMicros, topupMicros: split.topupMicros, unfundedMicros: split.unfundedMicros, estimated: estimate !== null, ...(estimate ? { absorbedMaxMicros: estimate.absorbedMaxMicros } : {}) },
         ConditionExpression: 'attribute_not_exists(sk)',
       },
     },
@@ -320,7 +322,7 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
       load: userId => loadState(credits, userId),
       reserve: (userId, request, now) => reserveCredit(credits, userId, request, now),
       settle: (record, hkdPerUsdE4, now) => settleCredit(credits, record.userId, record.requestId, record.billedMicros, now,
-        split => fundedWrites(usageTables, record, split, hkdPerUsdE4, false)),
+        split => fundedWrites(usageTables, record, split, hkdPerUsdE4, null)),
       release: (userId, requestId, now) => releaseCredit(credits, userId, requestId, now),
     },
     log: writeLog,

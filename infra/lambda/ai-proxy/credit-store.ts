@@ -1,5 +1,5 @@
 import {
-  planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRelease, planReserve, planSettle, planSweep,
+  planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRelease, planReserve, planSettle, planSweep,
 } from './credits';
 import type {
   CreditState, Deduction, DisputeEvent, DisputeRecord, DisputeStatus, Flag, HistoryEntry, Lot, Mutation, Notice, Purchase,
@@ -151,6 +151,8 @@ export function mutationItems(table: string, userId: string, version: number, mu
   for (const notice of mutation.notices) items.push({ Put: { TableName: table, Item: { pk, sk: `n#${notice.at}#${notice.kind}#${notice.ref}`, userId, ...notice } } });
   for (const flag of mutation.flags) items.push({ Put: { TableName: table, Item: flagRow(userId, flag) } });
   if (mutation.refund) items.push({ Put: { TableName: table, Item: { pk, sk: `r#${mutation.refund.refundId}`, userId, ...mutation.refund }, ...fresh } });
+  // Marked once: a second report of the same failure finds `failedAt` and the transaction is cancelled.
+  if (mutation.refundFailed) items.push({ Put: { TableName: table, Item: { pk, sk: `r#${mutation.refundFailed.refundId}`, userId, ...mutation.refundFailed }, ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(failedAt)' } });
   if (mutation.dispute) items.push({ Put: { TableName: table, Item: { pk, sk: `d#${mutation.dispute.disputeId}`, userId, ...mutation.dispute } } });
   return items;
 }
@@ -231,13 +233,13 @@ export function releaseCredit(store: CreditStore, userId: string, requestId: str
  */
 export function sweepReservation(
   store: CreditStore, userId: string, requestId: string, now: Date,
-  estimate: (reservation: Reservation) => { billedMicros: number; extra: (split: Split) => TransactItem[] },
+  estimate: (reservation: Reservation) => { billedMicros: number; absorbedMaxMicros: number; extra: (split: Split) => TransactItem[] },
 ): Promise<Split | null> {
   return mutate<Split | null>(store, userId, state => {
     const reservation = state.reservations.find(r => r.requestId === requestId);
     if (!reservation) return { mutation: null, result: null };
-    const { billedMicros, extra } = estimate(reservation);
-    const planned = planSweep(state, requestId, billedMicros, now);
+    const { billedMicros, absorbedMaxMicros, extra } = estimate(reservation);
+    const planned = planSweep(state, requestId, billedMicros, absorbedMaxMicros, now);
     if (!planned) return { mutation: null, result: null };
     return { mutation: planned.mutation, result: planned.split, extra: extra(planned.split) };
   });
@@ -256,6 +258,17 @@ export function applyRefund(store: CreditStore, userId: string, deduction: Deduc
   return mutate<boolean>(store, userId, async state => {
     const applied = (await readRow(store, userPk(userId), `r#${deduction.refundId}`)) !== undefined;
     const mutation = planRefund(state, deduction, applied, now);
+    return { mutation, result: mutation !== null };
+  });
+}
+
+/**
+ * Records that an applied refund failed or was cancelled at Stripe: one notice for the user, one flag for the
+ * founder, no credit given back. False when the refund was never applied or its failure is recorded already.
+ */
+export function failRefund(store: CreditStore, userId: string, refundId: string, status: string, now: Date): Promise<boolean> {
+  return mutate<boolean>(store, userId, async state => {
+    const mutation = planRefundFailed(state, await readRefund(store, userId, refundId), status, now);
     return { mutation, result: mutation !== null };
   });
 }
@@ -377,7 +390,9 @@ export async function readNotices(store: CreditStore, userId: string, limit: num
 
 export async function readRefund(store: CreditStore, userId: string, refundId: string): Promise<RefundRecord | null> {
   const row = await readRow(store, userPk(userId), `r#${refundId}`);
-  return row ? pick<RefundRecord>(row, ['refundId', 'kind', 'lotId', 'hkdCents', 'usdMicros', 'fromLotMicros', 'fromExpiredMicros', 'fromOtherLotsMicros', 'debtMicros', 'appliedAt']) : null;
+  if (!row) return null;
+  const record = pick<RefundRecord>(row, ['refundId', 'kind', 'lotId', 'hkdCents', 'usdMicros', 'fromLotMicros', 'fromExpiredMicros', 'fromOtherLotsMicros', 'debtMicros', 'appliedAt']);
+  return typeof row.failedAt === 'string' ? { ...record, failedAt: row.failedAt } : record;
 }
 
 export interface Due { userId: string; id: string }

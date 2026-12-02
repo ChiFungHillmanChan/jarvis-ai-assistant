@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
-const { costMicros, billedMicros, estimateUsage, maxBilledMicros, INPUT_OVERHEAD_TOKENS } = loadTs('lambda/ai-proxy/pricing.ts');
+const { costMicros, billedMicros, estimateUsage, maxBilledMicros, staleHoldUsage, INPUT_OVERHEAD_TOKENS } = loadTs('lambda/ai-proxy/pricing.ts');
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
 
 const qwen = { inputMicrosPerMTok: 180000, outputMicrosPerMTok: 730000 };
@@ -53,4 +53,12 @@ test('the most a request can be billed: every body byte and the overhead as inpu
   // It is never below what the same request is billed when the provider reports real usage within those bounds.
   const real = billedMicros(costMicros({ inputTokens: 900, outputTokens: 2048 }, deepseek), 20000);
   assert.ok(maxBilledMicros(900, 2048, [qwen, deepseek], 20000) >= real);
+});
+
+test('provisional default 1: a hold whose request never settled is charged its input, estimated from the request size, and no output', () => {
+  assert.deepEqual(staleHoldUsage(3_000), { inputTokens: 1_000, outputTokens: 0 });
+  assert.deepEqual(staleHoldUsage(1), { inputTokens: 1, outputTokens: 0 });
+  assert.deepEqual(staleHoldUsage(0), { inputTokens: 0, outputTokens: 0 });
+  // 1,000 input tokens on Qwen cost 180 micros and are billed 360: far below the request's maximum bill.
+  assert.equal(billedMicros(costMicros(staleHoldUsage(3_000), qwen), 20000), 360);
 });

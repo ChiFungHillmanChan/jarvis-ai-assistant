@@ -4,7 +4,7 @@ import { loadTs } from '../../test-support/load-ts.cjs';
 import { createFakeDynamo } from '../../test-support/fake-dynamo.cjs';
 
 const {
-  CreditBusyError, DUE_INDEX, PENDING_TTL_DAYS, applyRefund, clearPending, closeDispute, expireLots, expiredLots, findLot, holdPending,
+  CreditBusyError, DUE_INDEX, PENDING_TTL_DAYS, applyRefund, clearPending, closeDispute, expireLots, expiredLots, failRefund, findLot, holdPending,
   loadState, mutate, openDispute, pendingFor, putFlag, readHistory, readNotices, readRefund, recordPurchase, releaseCredit, reservationsBefore,
   reserveCredit, settleCredit, sweepReservation,
 } = loadTs('lambda/ai-proxy/credit-store.ts');
@@ -229,7 +229,7 @@ test('the sweep finds a stale hold in the index, charges the estimate with its u
   await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
   await reserveCredit(store, 'u1', request({ lotMicros: 500_000 }), now);
   const estimate = (reservation: any) => ({
-    billedMicros: reservation.requestBytes,
+    billedMicros: reservation.requestBytes, absorbedMaxMicros: 12_558,
     extra: (split: any) => [{ Put: { TableName: 'usage', Item: { userId: 'u1', sk: reservation.requestId, estimated: true, topupMicros: split.topupMicros } } }],
   });
   const early = later(STALE_RESERVATION_MS - 1);
@@ -242,7 +242,7 @@ test('the sweep finds a stale hold in the index, charges the estimate with its u
   assert.deepEqual(db.item('usage', { userId: 'u1', sk: 'r1' }), { userId: 'u1', sk: 'r1', estimated: true, topupMicros: 900 });
   const state = await loadState(store, 'u1');
   assert.deepEqual([state.reservations.length, state.lots[0].remainingMicros], [0, 6_410_256 - 900]);
-  assert.deepEqual(flagged.map(flag => flag.kind), ['stale_reservation']);
+  assert.deepEqual(flagged.map(flag => [flag.kind, flag.details.estimatedMicros, flag.details.absorbedMaxMicros]), [['stale_reservation', 900, 12_558]]);
   assert.deepEqual(await reservationsBefore(store, at, 25), []);
 });
 
@@ -298,17 +298,39 @@ test('every row the ledger writes holds ids, amounts and times only', async () =
   await applyRefund(store, 'u1', { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 }, later(3_000));
   await openDispute(store, 'u1', { disputeId: 'dp_1', lotId: 'cs_b', hkdCents: 5_000 }, later(4_000));
   await putFlag(store, null, { kind: 'payment_mismatch', ref: 'cs_odd', at: now.toISOString(), details: { sessionId: 'cs_odd' } });
+  await failRefund(store, 'u1', 're_1', 'failed', later(5_000));
   const allowed = new Set([
     'pk', 'sk', 'userId', 'version', 'debtMicros', 'disputes', 'due', 'dueAt',
     'lotId', 'paymentIntentId', 'hkdPaidCents', 'rateE4', 'usdMicros', 'remainingMicros', 'refundedCents', 'refundedMicros', 'expiredMicros',
     'expiredReturnedMicros', 'debtPaidMicros', 'purchasedAt', 'expiresAt',
     'requestId', 'createdAt', 'periodKey', 'allowanceMicros', 'holds', 'totalMicros', 'workload', 'modelId', 'requestBytes', 'maxTokens', 'appVersion',
     'kind', 'at', 'ref', 'hkdCents', 'sourceId', 'takenHkdCents', 'debtHkdCents', 'details',
-    'refundId', 'fromLotMicros', 'fromExpiredMicros', 'fromOtherLotsMicros', 'appliedAt',
+    'refundId', 'fromLotMicros', 'fromExpiredMicros', 'fromOtherLotsMicros', 'appliedAt', 'failedAt',
     'disputeId', 'status', 'openedAt', 'closedAt', 'id', 'heldAt', 'purgeAt',
   ]);
   const seen = new Set(db.all(TABLE).flatMap((row: any) => Object.keys(row)));
   assert.deepEqual([...seen].filter(name => !allowed.has(name as string)), []);
   // Only rows waiting for a lot ever expire by themselves: no money row carries the table's TTL attribute.
   assert.deepEqual(db.all(TABLE).filter((row: any) => row.purgeAt !== undefined).map((row: any) => row.sk), ['pending#dispute_opened#dp_0']);
+});
+
+test('a refund that fails after it was applied is recorded once: one notice, one flag, the record marked, and no credit back', async () => {
+  const { db, store, flagged } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  assert.equal(await failRefund(store, 'u1', 're_1', 'failed', later(500)), false, 'a refund that was never applied needs nothing');
+  await applyRefund(store, 'u1', { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000 }, later(1_000));
+  const before = (await loadState(store, 'u1')).lots[0].remainingMicros;
+  const at = later(60_000);
+  // Stripe reports the failure under two event types, at the same moment.
+  assert.deepEqual((await Promise.all([failRefund(store, 'u1', 're_1', 'failed', at), failRefund(store, 'u1', 're_1', 'failed', at)])).sort(), [false, true]);
+  assert.equal(await failRefund(store, 'u1', 're_1', 'canceled', later(120_000)), false);
+  assert.equal((await loadState(store, 'u1')).lots[0].remainingMicros, before);
+  assert.deepEqual((await readRefund(store, 'u1', 're_1')).failedAt, at.toISOString());
+  assert.deepEqual((await readNotices(store, 'u1', 10)).map((notice: any) => [notice.kind, notice.ref, notice.hkdCents]), [['refund_failed', 're_1', 2_000], ['refund', 're_1', 2_000]]);
+  assert.deepEqual(flagged.map(flag => [flag.kind, flag.ref]), [['refund_reversed', 're_1']]);
+  assert.equal(rowsOf(db, '', '#flag').length, 1);
+  // The write that marks the record refuses a record that is marked already, whatever the planner was told.
+  const mark = db.log.filter((entry: any) => entry.kind === 'Transact').flatMap((entry: any) => entry.input.TransactItems).filter((item: any) => item.Put?.Item.failedAt);
+  assert.ok(mark.length >= 1);
+  for (const item of mark) assert.equal(item.Put.ConditionExpression, 'attribute_exists(pk) AND attribute_not_exists(failedAt)');
 });

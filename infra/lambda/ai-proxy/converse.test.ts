@@ -917,7 +917,7 @@ function creditFixture(lots: [string, number, string][] = [], account: Record<st
     load: (userId: string) => creditStore.loadState(store, userId),
     reserve: (userId: string, request: any, at: Date) => creditStore.reserveCredit(store, userId, request, at),
     settle: (record: any, rate: number, at: Date) => creditStore.settleCredit(store, record.userId, record.requestId, record.billedMicros, at,
-      (split: any) => fundedWrites({ usage: 'usage', period: 'period' }, record, split, rate, false)),
+      (split: any) => fundedWrites({ usage: 'usage', period: 'period' }, record, split, rate, null)),
     release: (userId: string, requestId: string, at: Date) => creditStore.releaseCredit(store, userId, requestId, at),
   };
   const lot = (lotId: string) => db.item('credits', { pk: 'user#u1', sk: `a#lot#${lotId}` });

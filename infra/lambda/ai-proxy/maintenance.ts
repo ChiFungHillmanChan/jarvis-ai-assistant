@@ -8,7 +8,7 @@ import { expireLots, expiredLots, reservationsBefore, sweepReservation } from '.
 import type { CreditStore } from './credit-store';
 import { STALE_RESERVATION_MS } from './credits';
 import type { Reservation } from './credits';
-import { billedMicros, costMicros, estimateUsage } from './pricing';
+import { billedMicros, costMicros, maxBilledMicros, staleHoldUsage } from './pricing';
 import { fundedWrites } from './store';
 
 /**
@@ -35,7 +35,7 @@ export interface Tables { usage: string; period: string }
  */
 export function staleCharge(userId: string, reservation: Reservation, config: AiConfig): UsageRecord {
   const price = config.prices[reservation.modelId] ?? Object.values(config.prices).reduce((a, b) => (b.inputMicrosPerMTok > a.inputMicrosPerMTok ? b : a));
-  const tokens = estimateUsage(reservation.requestBytes, 0);
+  const tokens = staleHoldUsage(reservation.requestBytes);
   const cost = costMicros(tokens, price);
   return {
     userId, requestId: reservation.requestId, ts: reservation.createdAt, periodKey: reservation.periodKey,
@@ -43,6 +43,14 @@ export function staleCharge(userId: string, reservation: Reservation, config: Ai
     inputTokens: tokens.inputTokens, outputTokens: 0, costMicros: cost, billedMicros: billedMicros(cost, config.multiplierBps),
     status: 'error', latencyMs: 0, appVersion: reservation.appVersion,
   };
+}
+
+/**
+ * The most JARVIS may have absorbed by charging a stale hold only its estimate: the most the request could have
+ * been billed, at today's prices, less what was charged. An upper bound: what the model really produced is unknown.
+ */
+export function staleAbsorbedMax(reservation: Reservation, config: AiConfig, chargedMicros: number): number {
+  return Math.max(0, maxBilledMicros(reservation.requestBytes, reservation.maxTokens, Object.values(config.prices), config.multiplierBps) - chargedMicros);
 }
 
 export async function sweepStale(store: CreditStore, tables: Tables, config: AiConfig, now: Date): Promise<{ swept: number; failed: number }> {
@@ -56,7 +64,8 @@ export async function sweepStale(store: CreditStore, tables: Tables, config: AiC
       try {
         const split = await sweepReservation(store, userId, id, now, reservation => {
           const record = staleCharge(userId, reservation, config);
-          return { billedMicros: record.billedMicros, extra: charged => fundedWrites(tables, record, charged, config.hkdPerUsdE4, true) };
+          const absorbedMaxMicros = staleAbsorbedMax(reservation, config, record.billedMicros);
+          return { billedMicros: record.billedMicros, absorbedMaxMicros, extra: charged => fundedWrites(tables, record, charged, config.hkdPerUsdE4, { absorbedMaxMicros }) };
         });
         if (split) { swept++; progress++; }
       } catch {

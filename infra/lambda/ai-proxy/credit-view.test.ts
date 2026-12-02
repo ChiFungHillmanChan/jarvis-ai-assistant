@@ -121,6 +121,9 @@ test('a refund notice carries the three amounts of its message, and at most ten 
   const notice = { kind: 'refund', at: '2026-12-01T00:00:00.000Z', ref: 're_1', lotId: 'cs_a', hkdCents: 5_000, takenHkdCents: 2_340, debtMicros: 3_000_000, debtHkdCents: 2_340 };
   assert.deepEqual(noticeView(notice), { kind: 'refund', at: '2026-12-01T00:00:00.000Z', lot_id: 'cs_a', hkd: '50.00', taken_hkd: '23.40', debt_usd_micros: 3_000_000, debt_hkd: '23.40' });
   assert.equal(view(NONE, 0, EMPTY_STATE, undefined, Array(MAX_NOTICES_SHOWN + 3).fill(notice)).notices.length, 10);
+  // A refund that did not complete after its credit was taken back is shown with the refund's amount.
+  const failed = { kind: 'refund_failed', at: '2026-12-02T00:00:00.000Z', ref: 're_1', lotId: 'cs_a', hkdCents: 5_000, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 };
+  assert.deepEqual(noticeView(failed), { kind: 'refund_failed', at: '2026-12-02T00:00:00.000Z', lot_id: 'cs_a', hkd: '50.00', taken_hkd: '0.00', debt_usd_micros: 0, debt_hkd: '0.00' });
 });
 
 test('/usage row shape: time, feature, model, tokens, billed, status and funding source, and nothing else', () => {

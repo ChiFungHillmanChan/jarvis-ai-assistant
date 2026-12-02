@@ -20,6 +20,15 @@ export function estimateUsage(requestBytes: number, streamedBytes: number): Usag
   return { inputTokens: Math.ceil(requestBytes / 3), outputTokens: Math.ceil(streamedBytes / 3) };
 }
 
+/**
+ * Provisional default 1 (see credits.ts). What a hold is charged for when its request never settled: the input,
+ * estimated from the size of the request body, and no output. The reply, if there was one, was never seen.
+ * Not built: charging the whole hold (the request's maximum cost), or charging nothing.
+ */
+export function staleHoldUsage(requestBytes: number): Usage {
+  return estimateUsage(requestBytes, 0);
+}
+
 /** Role, template and tool-format tokens a provider may count on top of the request body. */
 export const INPUT_OVERHEAD_TOKENS = 2048;
 

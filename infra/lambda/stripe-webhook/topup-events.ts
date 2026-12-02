@@ -1,8 +1,9 @@
 import type Stripe from 'stripe';
 import {
-  applyRefund, clearPending, closeDispute, findLot, holdPending, openDispute, pendingFor, putFlag, readRefund, recordPurchase,
+  applyRefund, clearPending, closeDispute, failRefund, findLot, holdPending, openDispute, pendingFor, putFlag, recordPurchase,
 } from '../ai-proxy/credit-store';
 import type { CreditStore, Pending } from '../ai-proxy/credit-store';
+import { lotRateE4, refundStep } from '../ai-proxy/credits';
 import type { Flag, FlagKind } from '../ai-proxy/credits';
 import { objectId, userRow } from '../stripe-checkout/billing';
 import { credits, topUpConfig, topUpPrices } from '../stripe-checkout/topup-config';
@@ -87,7 +88,7 @@ async function paidSession(stripe: Stripe, event: Stripe.Event, sessionId: strin
   }
 
   await recordPurchase(store, userId, {
-    lotId: session.id, paymentIntentId, hkdPaidCents: session.amount_total!, rateE4: config.hkdPerUsdE4,
+    lotId: session.id, paymentIntentId, hkdPaidCents: session.amount_total!, rateE4: lotRateE4(config.hkdPerUsdE4, session.metadata.rate),
     // When Stripe says the payment was made, not when this delivery arrived.
     purchasedAt: new Date(event.created * 1000).toISOString(), expiryMonths: config.creditExpiryMonths,
   }, now);
@@ -99,7 +100,8 @@ async function refundEvent(refund: Stripe.Refund, now: Date): Promise<void> {
   // Top-ups are paid through a payment intent and in HK$. Anything else on this shared account is another product's.
   if (!paymentIntentId) return;
   const store = credits();
-  if (refund.status === 'succeeded') {
+  const step = refundStep(refund.status);
+  if (step === 'deduct') {
     const target = await findLot(store, paymentIntentId);
     if (refund.currency !== 'hkd') {
       if (target) await putFlag(store, target.userId, flag('currency_mismatch', refund.id, now, { refundId: refund.id, lotId: target.lotId, currency: refund.currency, amount: refund.amount }));
@@ -108,17 +110,16 @@ async function refundEvent(refund: Stripe.Refund, now: Date): Promise<void> {
     await applyOrHold(store, paymentIntentId, { kind: 'refund', id: refund.id, hkdCents: refund.amount }, now);
     return;
   }
-  if (refund.status !== 'failed' && refund.status !== 'canceled') return;
+  if (step !== 'failed') return;
   // A refund that did not go through. If it was waiting for its lot it is dropped. If its credit was already taken
-  // back, the money has returned to JARVIS but the credit has not returned to the user: the founder decides.
+  // back, the money stayed with JARVIS but the credit has not returned to the user: the user gets a notice, the
+  // founder a flag, and the founder decides. Nothing is given back here.
   const target = await findLot(store, paymentIntentId);
   if (!target) {
     await clearPending(store, paymentIntentId, { kind: 'refund', id: refund.id, hkdCents: refund.amount });
     return;
   }
-  if (await readRefund(store, target.userId, refund.id)) {
-    await putFlag(store, target.userId, flag('refund_reversed', refund.id, now, { refundId: refund.id, lotId: target.lotId, status: refund.status, amount: refund.amount }));
-  }
+  await failRefund(store, target.userId, refund.id, String(refund.status), now);
 }
 
 async function disputeEvent(type: 'charge.dispute.created' | 'charge.dispute.closed', dispute: Stripe.Dispute, now: Date): Promise<void> {

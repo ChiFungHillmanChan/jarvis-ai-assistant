@@ -231,7 +231,7 @@ test('a refund larger than the lot has left takes the shortfall from other lots,
   assert.deepEqual(rows(h, 'h#').filter((entry: any) => entry.kind === 'debt_settlement').map((entry: any) => [entry.lotId, entry.usdMicros, entry.hkdCents]), [['cs_c', 5_410_256, 4_220]]);
 });
 
-test('a refund that has not succeeded deducts nothing; one that fails after it was applied is flagged, not re-credited', async () => {
+test('a refund that has not succeeded deducts nothing; one that fails after it was applied is flagged and shown to the user once, not re-credited', async () => {
   const h = setup();
   session(h, 'cs_a', 50); await paid(h, 'cs_a');
   for (const status of ['pending', 'requires_action']) await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000, { status }));
@@ -240,10 +240,20 @@ test('a refund that has not succeeded deducts nothing; one that fails after it w
   assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256 - 2_564_102);
   assert.equal((await send(h, 'refund.failed', refund('re_1', 'cs_a', 2_000, { status: 'failed' }))).statusCode, 200);
   assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256 - 2_564_102);
-  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref]), [['refund_reversed', 're_1']]);
+  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref, row.details.status, row.details.hkdCents]), [['refund_reversed', 're_1', 'failed', 2_000]]);
+  // The account shows that the refund did not complete.
+  const notices = () => rows(h, 'n#').map((row: any) => [row.kind, row.ref, row.hkdCents]);
+  assert.deepEqual(notices(), [['refund', 're_1', 2_000], ['refund_failed', 're_1', 2_000]]);
+  // Stripe reports the same failure again, as the same event type and as another: still one notice and one flag.
+  await send(h, 'refund.failed', refund('re_1', 'cs_a', 2_000, { status: 'failed' }));
+  await send(h, 'refund.updated', refund('re_1', 'cs_a', 2_000, { status: 'canceled' }));
+  assert.equal(notices().length, 2);
+  assert.equal(flags(h).length, 1);
+  assert.equal((await lot(h, 'cs_a')).remainingMicros, 6_410_256 - 2_564_102);
   // A refund that failed without ever being applied needs no one's attention.
   await send(h, 'refund.failed', refund('re_never', 'cs_a', 1_000, { status: 'failed' }));
   assert.equal(flags(h).length, 1);
+  assert.equal(notices().length, 2);
 });
 
 test('a refund that fails while it is still waiting for its lot is dropped, so the lot is created whole', async () => {
