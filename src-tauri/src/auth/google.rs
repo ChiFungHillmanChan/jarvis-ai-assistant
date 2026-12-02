@@ -95,6 +95,26 @@ pub const SIGN_IN_CANCELLED: &str = "Google sign-in cancelled";
 /// Returned once Google has refused the stored grant (`invalid_grant`).
 pub const REVOKED: &str = "Google authorization expired or was revoked. Reconnect Google in Settings.";
 
+/// Returned when a reconnect ended on another Google account than the one
+/// being reconnected. Nothing was stored. Stable so the UI can explain it in
+/// the user's language; mirrored in src/lib/google-reconnect.ts.
+pub const WRONG_ACCOUNT: &str = "Another Google account was chosen";
+
+/// Whether two addresses name one Google account. Google reports the same
+/// Gmail account as gmail.com or googlemail.com, in any letter case. Every
+/// check that refuses a sign-in or guards a revocation compares with this,
+/// so a spelling difference cannot revoke a grant JARVIS still uses.
+pub fn same_account(a: &str, b: &str) -> bool {
+    fn canonical(address: &str) -> String {
+        let address = address.trim().to_lowercase();
+        match address.strip_suffix("@googlemail.com") {
+            Some(name) => format!("{name}@gmail.com"),
+            None => address,
+        }
+    }
+    canonical(a) == canonical(b)
+}
+
 /// Which browser sign-in a cancel is for. The Assistant connection and a Mail
 /// mailbox run separate flows, and cancelling one must not end the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +220,24 @@ fn sign_in_params(kind: SignIn, add_to: Option<&str>) -> Vec<(&'static str, Stri
             params
         }
         SignIn::Mailbox => vec![("prompt", "consent select_account".to_string())],
+    }
+}
+
+/// Authorization parameters for signing one known account in again, after
+/// Google refused its grant or the user disconnected it. `login_hint`
+/// preselects the account, so there is no chooser to pick it from again.
+/// Never `include_granted_scopes`, for the reason given on `sign_in_params`:
+/// the new token holds exactly what this sign-in asks for.
+fn reconnect_params(account: &str) -> Vec<(&'static str, String)> {
+    vec![("prompt", "consent".to_string()), ("login_hint", account.to_string())]
+}
+
+/// Authorization parameters for a Mail mailbox sign-in: Google's account
+/// chooser for a new mailbox, or the address of the one being reconnected.
+fn mailbox_params(reconnect: Option<&str>) -> Vec<(&'static str, String)> {
+    match reconnect {
+        Some(account) => reconnect_params(account),
+        None => sign_in_params(SignIn::Mailbox, None),
     }
 }
 
@@ -326,11 +364,20 @@ impl GoogleAuth {
         self.start_auth_flow_with_prompt(scopes, sign_in_params(SignIn::Assistant, Some(account)), SignIn::Assistant).await
     }
 
-    /// Separate mailbox grants need an explicit chooser without changing the
-    /// existing Calendar/chat sign-in behavior. `cancel_sign_in(SignIn::Mailbox)`
-    /// stops it.
-    pub async fn start_auth_flow_with_account_selection(&self, scopes: Vec<String>) -> Result<(), String> {
-        self.start_auth_flow_with_prompt(scopes, sign_in_params(SignIn::Mailbox, None), SignIn::Mailbox).await
+    /// A Mail mailbox's sign-in. Separate mailbox grants need an explicit
+    /// chooser without changing the existing Calendar/chat sign-in behavior;
+    /// with `reconnect`, Google's page opens on that address instead. The
+    /// user can still change account there, so the caller checks which one
+    /// came back. `cancel_sign_in(SignIn::Mailbox)` stops it.
+    pub async fn start_mailbox_flow(&self, scopes: Vec<String>, reconnect: Option<&str>) -> Result<(), String> {
+        self.start_auth_flow_with_prompt(scopes, mailbox_params(reconnect), SignIn::Mailbox).await
+    }
+
+    /// Sign the Assistant's `account` in again, preselected on Google's page.
+    /// The user can still change account there, so the caller checks which
+    /// one came back. Cancelled like `start_auth_flow`.
+    pub async fn start_reconnect_flow(&self, scopes: Vec<String>, account: &str) -> Result<(), String> {
+        self.start_auth_flow_with_prompt(scopes, reconnect_params(account), SignIn::Assistant).await
     }
 
     async fn start_auth_flow_with_prompt(&self, scopes: Vec<String>, params: Vec<(&'static str, String)>, kind: SignIn) -> Result<(), String> {
@@ -603,6 +650,14 @@ impl GoogleAuth {
         auth
     }
 
+    /// As after Google answered a refresh with `invalid_grant`: the access
+    /// token is spent and the grant is known to be refused.
+    #[cfg(test)]
+    pub(crate) fn refuse_for_tests(&self) {
+        self.store_access_token("spent".to_string(), Some(std::time::Duration::from_secs(0)));
+        self.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Linked, but Google no longer honours the grant: only a new sign-in
     /// fixes it. A refresh that failed for any other reason (offline, Google
     /// down) is not this.
@@ -634,9 +689,20 @@ impl GoogleAuth {
         if let Some(token) = self.live_access_token() {
             return Ok(token);
         }
-        self.refresh_access_token().await?;
+        self.refresh_access_token().await.map_err(|e| self.refresh_failure(e))?;
         self.get_access_token()
             .ok_or_else(|| "Token refresh succeeded but no token available".to_string())
+    }
+
+    /// What a failed refresh tells the caller. The call on which Google
+    /// refuses the grant reads like every call after it, so a page that
+    /// offers Reconnect on `REVOKED` does so from the first failure.
+    fn refresh_failure(&self, error: String) -> String {
+        if self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
+            REVOKED.to_string()
+        } else {
+            error
+        }
     }
 
     pub fn load_from_db(&self, db: &crate::db::Database) {
@@ -952,6 +1018,17 @@ mod tests {
         assert!(!auth.needs_reconnect(), "a live token is still usable");
     }
 
+    /// The refresh that finds the grant refused reports it as every later
+    /// call does; any other failure (offline, Google down) is passed on.
+    #[test]
+    fn the_refresh_that_finds_the_grant_refused_says_so_like_later_calls() {
+        let auth = GoogleAuth::new_empty();
+        let offline = "Token refresh failed: error sending request".to_string();
+        assert_eq!(auth.refresh_failure(offline.clone()), offline);
+        auth.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(auth.refresh_failure("Token refresh failed: invalid_grant".to_string()), REVOKED);
+    }
+
     fn with_scopes(scopes: &[&str]) -> GoogleAuth {
         let auth = GoogleAuth::new_empty();
         *auth.granted_scopes.lock().unwrap() = scopes.iter().map(|s| s.to_string()).collect();
@@ -1069,6 +1146,72 @@ mod tests {
         let mailbox = sign_in_params(SignIn::Mailbox, None);
         assert!(mailbox.contains(&("prompt", "consent select_account".to_string())));
         assert!(!mailbox.iter().any(|(k, _)| *k == "include_granted_scopes"));
+    }
+
+    /// A reconnect opens Google's page on the account being reconnected, with
+    /// no chooser. Like every mailbox sign-in it must not include granted
+    /// scopes: a mailbox on the main account would be handed write access.
+    #[test]
+    fn a_reconnect_preselects_the_account_and_never_includes_granted_scopes() {
+        let params = reconnect_params("me@example.com");
+        assert!(params.contains(&("login_hint", "me@example.com".to_string())));
+        assert!(params.contains(&("prompt", "consent".to_string())), "consent, so Google returns a refresh token; no select_account");
+        assert!(!params.iter().any(|(k, _)| *k == "include_granted_scopes"));
+    }
+
+    /// The one decision behind the Mail page's two buttons: Reconnect names
+    /// its mailbox and Google opens on it; Connect names none and Google
+    /// shows its chooser, as before.
+    #[test]
+    fn a_mailbox_reconnect_opens_on_its_address_and_a_new_mailbox_on_the_chooser() {
+        assert_eq!(
+            mailbox_params(Some("work@example.com")),
+            vec![("prompt", "consent".to_string()), ("login_hint", "work@example.com".to_string())],
+        );
+        assert_eq!(mailbox_params(None), vec![("prompt", "consent select_account".to_string())]);
+    }
+
+    /// One account can come back spelled differently from the record. Only a
+    /// different account may be refused, or have its new grant revoked.
+    #[test]
+    fn one_account_is_recognised_however_google_spells_it() {
+        assert!(same_account("me@example.com", "Me@Example.COM"));
+        assert!(same_account(" me@example.com\n", "me@example.com"));
+        assert!(same_account("alex@googlemail.com", "alex@gmail.com"));
+        assert!(same_account("Alex@GoogleMail.com", "alex@googlemail.com"));
+        assert!(!same_account("alex@gmail.com", "alexa@gmail.com"));
+        assert!(!same_account("alex@gmail.com", "alex@example.com"));
+        assert!(!same_account("alex@googlemail.com.example", "alex@gmail.com.example"), "only the whole domain");
+        assert!(!same_account("", "alex@gmail.com"));
+    }
+
+    /// Google stops honouring a grant weekly while the app is in Testing.
+    /// What the grant covered outlives that, in memory and when the scopes
+    /// are read back from the database at the next launch: `google_connect`
+    /// asks again for what the grant had (`connect_scopes`).
+    #[test]
+    fn a_refused_grant_still_knows_what_it_covered_also_after_a_restart() {
+        let db = crate::db::test_database();
+        let auth = GoogleAuth::signed_in_for_tests(&[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE]);
+        // As at connect (`save_to_db`), without the Keychain write.
+        auth.save_granted_scopes(&db).unwrap();
+        auth.refuse_for_tests();
+        assert!(auth.needs_reconnect());
+        assert!(auth.gmail_granted() && auth.calendar_granted());
+
+        // The next launch: the stored refresh token loads, then the scopes.
+        let restarted = GoogleAuth::new_empty();
+        *restarted.refresh_token.lock().unwrap() = Some("1//test".to_string());
+        restarted.load_granted_scopes(&db);
+        restarted.refuse_for_tests();
+        assert!(restarted.needs_reconnect());
+        assert!(restarted.gmail_granted() && restarted.calendar_granted());
+
+        // A refused Calendar-only grant does not read as Gmail afterwards.
+        let calendar_only = GoogleAuth::signed_in_for_tests(&[CALENDAR_EVENTS_SCOPE]);
+        calendar_only.save_granted_scopes(&db).unwrap();
+        restarted.load_granted_scopes(&db);
+        assert!(!restarted.gmail_granted());
     }
 
     /// The Gmail sign-in runs on a separate session and replaces the main one

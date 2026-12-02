@@ -1,8 +1,8 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import * as mail from "../lib/mail";
 import type { MailAccount } from "../lib/mail";
-import { syncCalendar } from "../lib/commands";
 import { useUiLocale } from "../i18n";
+import { useMailboxConnect } from "../hooks/useMailboxConnect";
 import { confirmAction } from "./ConfirmDialog";
 import "../pages/settings-workspace.css";
 
@@ -14,45 +14,20 @@ import "../pages/settings-workspace.css";
  */
 export default function OtherGoogleAccounts({ accounts, canAdd, onChanged }: { accounts: MailAccount[]; canAdd: boolean; onChanged: () => Promise<void> }) {
   const { text } = useUiLocale();
+  // The Google sign-in: Add another account, or Reconnect / Allow calendar on one of these.
+  const mailbox = useMailboxConnect(text, onChanged);
+  const { error, notice, setError, setNotice } = mailbox;
+  // The id of the account being disconnected.
+  const [disconnecting, setDisconnecting] = useState<string | null>(null);
   // "connect" while a Google sign-in is open, or the id of the account being disconnected.
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const cancelled = useRef(false);
+  const busy = mailbox.connecting ? "connect" : disconnecting;
 
-  async function connect() {
-    setBusy("connect"); setError(null); setNotice(null); cancelled.current = false;
-    try {
-      const account = await mail.mailConnectAccount();
-      setNotice(account.calendar
-        ? text(`${account.email} added. Its mail and calendar are syncing now.`, `已加入 ${account.email}，正在同步郵件及日曆。`)
-        : text(`${account.email} added without calendar access. To see its events, connect it again and allow Calendar.`, `已加入 ${account.email}，但未獲日曆權限。如要顯示其日曆，請再次連接並允許存取日曆。`));
-      // First sync now instead of at the next five-minute tick. The calendar
-      // waits for the mail sync, which holds the Mail lock.
-      void (async () => {
-        await mail.mailSyncAccount(account.id, false).catch(() => undefined);
-        await syncCalendar().catch(() => undefined);
-      })();
-    } catch (e) {
-      // Cancelling a sign-in the user abandoned is not a failure.
-      if (cancelled.current) setNotice(text("Google sign-in cancelled.", "已取消 Google 登入。"));
-      else setError(String(e));
-    } finally {
-      setBusy(null);
-      await onChanged();
-    }
-  }
-  // Closing the browser tab tells JARVIS nothing; this stops the wait.
-  function cancel() {
-    cancelled.current = true;
-    void mail.mailCancelConnect().catch(() => undefined);
-  }
   async function disconnect(account: MailAccount) {
     if (!(await confirmAction(text(`Disconnect ${account.email}? Its events are removed from JARVIS; its mail copies stay on this Mac.`, `是否中斷 ${account.email} 的連接？其日曆活動會從 JARVIS 移除，郵件副本會保留在此 Mac。`), text("Disconnect", "中斷連接")))) return;
-    setBusy(account.id); setError(null); setNotice(null);
+    setDisconnecting(account.id); setError(null); setNotice(null);
     try { await mail.mailDisconnectAccount(account.id); }
     catch (e) { setError(String(e)); }
-    finally { setBusy(null); await onChanged(); }
+    finally { setDisconnecting(null); await onChanged(); }
   }
 
   const status = (account: MailAccount) => !account.connected
@@ -66,15 +41,15 @@ export default function OtherGoogleAccounts({ accounts, canAdd, onChanged }: { a
       {accounts.map(account => <li key={account.id} className="connections-account">
         <div><strong>{account.email}</strong><p>{status(account)}</p></div>
         <div className="integration-actions">
-          {(!account.connected || !account.calendar) && <button disabled={!!busy} title={text("Choose this account on Google's page.", "請在 Google 頁面選擇此帳戶。")} onClick={() => { void connect(); }}>{account.connected ? text("Allow calendar", "加入日曆") : text("Reconnect", "重新連接")}</button>}
+          {(!account.connected || !account.calendar) && <button disabled={!!busy} onClick={() => { void mailbox.connect(account); }}>{account.connected ? text("Allow calendar", "加入日曆") : text("Reconnect", "重新連接")}</button>}
           {account.connected && <button disabled={!!busy} onClick={() => { void disconnect(account); }}>{busy === account.id ? text("Disconnecting…", "正在中斷連接…") : text("Disconnect", "中斷連接")}</button>}
         </div>
       </li>)}
     </ul>}
     <div className="integration-actions">
       {busy === "connect"
-        ? <button onClick={cancel}>{text("Cancel Google sign-in", "取消 Google 登入")}</button>
-        : canAdd && <button className="connections-primary" disabled={!!busy} onClick={() => { void connect(); }}>{text("Add another Google account", "加入其他 Google 帳戶")}</button>}
+        ? <button onClick={mailbox.cancel}>{text("Cancel Google sign-in", "取消 Google 登入")}</button>
+        : canAdd && <button className="connections-primary" disabled={!!busy} onClick={() => { void mailbox.connect(); }}>{text("Add another Google account", "加入其他 Google 帳戶")}</button>}
     </div>
     {busy === "connect" && <p className="settings-help" role="status">{text("Finish signing in in your browser. If you closed the Google tab, choose Cancel.", "請在瀏覽器完成登入。如已關閉 Google 登入分頁，請按「取消 Google 登入」。")}</p>}
     {!canAdd && busy !== "connect" && <p className="settings-help">{text("Connect the main account first.", "請先連接主帳戶。")}</p>}
