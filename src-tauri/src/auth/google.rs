@@ -663,9 +663,20 @@ impl GoogleAuth {
         if let Some(token) = self.live_access_token() {
             return Ok(token);
         }
-        self.refresh_access_token().await?;
+        self.refresh_access_token().await.map_err(|e| self.refresh_failure(e))?;
         self.get_access_token()
             .ok_or_else(|| "Token refresh succeeded but no token available".to_string())
+    }
+
+    /// What a failed refresh tells the caller. The call on which Google
+    /// refuses the grant reads like every call after it, so a page that
+    /// offers Reconnect on `REVOKED` does so from the first failure.
+    fn refresh_failure(&self, error: String) -> String {
+        if self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
+            REVOKED.to_string()
+        } else {
+            error
+        }
     }
 
     pub fn load_from_db(&self, db: &crate::db::Database) {
@@ -979,6 +990,17 @@ mod tests {
 
         auth.store_access_token("fresh".to_string(), Some(std::time::Duration::from_secs(3600)));
         assert!(!auth.needs_reconnect(), "a live token is still usable");
+    }
+
+    /// The refresh that finds the grant refused reports it as every later
+    /// call does; any other failure (offline, Google down) is passed on.
+    #[test]
+    fn the_refresh_that_finds_the_grant_refused_says_so_like_later_calls() {
+        let auth = GoogleAuth::new_empty();
+        let offline = "Token refresh failed: error sending request".to_string();
+        assert_eq!(auth.refresh_failure(offline.clone()), offline);
+        auth.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(auth.refresh_failure("Token refresh failed: invalid_grant".to_string()), REVOKED);
     }
 
     fn with_scopes(scopes: &[&str]) -> GoogleAuth {

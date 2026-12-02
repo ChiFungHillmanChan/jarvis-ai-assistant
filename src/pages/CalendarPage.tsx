@@ -7,7 +7,7 @@ import { useTauriCommand } from "../hooks/useTauriCommand";
 import type { CalendarEventView, Task } from "../lib/types";
 import { listen } from "@tauri-apps/api/event";
 import { createEvent, getTasks, syncCalendar } from "../lib/commands";
-import { isGoogleRevoked } from "../lib/google-reconnect";
+import { GOOGLE_REVOKED, isGoogleRevoked } from "../lib/google-reconnect";
 import ReconnectGoogle from "../components/ReconnectGoogle";
 import { useWorkspaceValue } from "../workspace/WorkspaceContext";
 import "./tool-pages.css";
@@ -89,7 +89,12 @@ export default function CalendarPage() {
 
   async function sync() {
     setSyncing(true); setActionError(null); setNotice(null);
-    try { await syncCalendar(range.from, range.to); setNotice(text("Calendar synced.", "日曆已同步。")); refetch(); } catch (error) { setActionError(String(error)); } finally { setSyncing(false); }
+    try {
+      const summary = await syncCalendar(range.from, range.to);
+      // Other accounts synced, but Google refused the main one: that is in the summary, not an error.
+      if (summary.includes(GOOGLE_REVOKED)) setActionError(GOOGLE_REVOKED); else setNotice(text("Calendar synced.", "日曆已同步。"));
+      refetch();
+    } catch (error) { setActionError(String(error)); } finally { setSyncing(false); }
   }
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
