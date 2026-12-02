@@ -86,9 +86,9 @@ export function refusalLine(error: unknown, text: Text): string | null {
   return null;
 }
 
-/** Micro-US$ as "US$1.50": the server's figure, to the cent. */
+/** Micro-US$ as "US$1.50": the server's figure in whole cents, rounded down, so never more than there is. */
 function dollars(micros: number): string {
-  return `US$${(Math.max(0, micros) / 1_000_000).toFixed(2)}`;
+  return `US$${(Math.floor(Math.max(0, micros) / 10_000) / 100).toFixed(2)}`;
 }
 
 /**
@@ -99,20 +99,24 @@ function dollars(micros: number): string {
  */
 export function creditLine(credit: JarvisAiCredit | null, text: Text): string {
   if (!credit) return '';
-  if (credit.paused) return text('JARVIS AI is temporarily paused. Please try again later.', 'JARVIS AI 暫時停止服務，請稍後再試。');
+  // In the order the server refuses a request: the account's suspension before a pause for everyone.
   if (credit.state === 'suspended') return text('JARVIS AI is suspended on this account.', '這個帳戶的 JARVIS AI 已被暫停。');
+  if (credit.paused) return text('JARVIS AI is temporarily paused. Please try again later.', 'JARVIS AI 暫時停止服務，請稍後再試。');
   // One answer from the server for a trial that ended and for an account never given one.
   if (!credit.entitled) return text('No JARVIS AI credit is available for this account right now.', '這個帳戶目前沒有可用的 JARVIS AI 額度。');
   if (!(credit.cap_micros > 0)) return '';
   const left = credit.cap_micros - credit.used_micros;
   if (left <= 0) return text('Your JARVIS AI credit is used up.', '你的 JARVIS AI 額度已用完。');
-  return text(`${dollars(left)} of ${dollars(credit.cap_micros)} JARVIS AI credit left.`, `JARVIS AI 額度尚餘 ${dollars(left)}（共 ${dollars(credit.cap_micros)}）。`);
+  const total = dollars(credit.cap_micros);
+  // Something is left, but under a cent: not "US$0.00", which reads as nothing.
+  if (left < 10_000) return text(`Less than US$0.01 of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘不足 US$0.01（共 ${total}）。`);
+  return text(`${dollars(left)} of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘 ${dollars(left)}（共 ${total}）。`);
 }
 
 /** What using JARVIS AI sends where, said once before it is first used. */
 export function disclosure(text: Text): string {
   return text(
-    'With JARVIS AI, your requests pass through JARVIS\'s server to AWS Bedrock; their content is not stored, and only usage figures are kept.',
-    '使用 JARVIS AI 時，你的請求會經 JARVIS 的伺服器傳送至 AWS Bedrock；內容不會被儲存，只會保留用量數字。',
+    'With JARVIS AI, your requests go through JARVIS\'s server to AI models on AWS Bedrock. Their content is not stored; JARVIS keeps usage figures with your account ID and the time.',
+    '使用 JARVIS AI 時，你的請求會經 JARVIS 的伺服器傳送至 AWS Bedrock 上的 AI 模型。請求內容不會被儲存；JARVIS 會保留用量數字，連同你的帳戶識別碼及時間。',
   );
 }

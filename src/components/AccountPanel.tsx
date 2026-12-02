@@ -162,10 +162,11 @@ export default function AccountPanel() {
       {status.signed_in ? (
         <>
           <p style={styles.hint}>{t("signedInAs", { email: status.email ?? "-" })}</p>
-          <p style={styles.hint}>{t("planLabel", { plan: t(tierKey(status.tier)) })}</p>
-          {line && <p style={styles.hint}>{t(line.key, { date: formatPlanDate(line.date, locale) })}</p>}
+          {/* No plan is sold in such a build, so none is named and none is managed. */}
+          {!status.accounts_only && <p style={styles.hint}>{t("planLabel", { plan: t(tierKey(status.tier)) })}</p>}
+          {!status.accounts_only && line && <p style={styles.hint}>{t(line.key, { date: formatPlanDate(line.date, locale) })}</p>}
           <div style={styles.row}>
-            {(status.tier === "pro" || status.tier === "team") && (
+            {!status.accounts_only && (status.tier === "pro" || status.tier === "team") && (
               <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void manageBilling()}>{t("manageBilling")}</button>
             )}
             <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void refresh()}>{busy === "refresh" ? t("refreshing") : t("refresh")}</button>

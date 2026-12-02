@@ -120,7 +120,14 @@ test('a test request the server refuses rejects with its reason, and nothing mor
 test('the credit line is the server\'s figures, to the cent, in both languages', () => {
   assert.equal(creditLine(trial, en), 'US$0.75 of US$1.00 JARVIS AI credit left.');
   assert.equal(creditLine(trial, zh), 'JARVIS AI 額度尚餘 US$0.75（共 US$1.00）。');
-  assert.equal(creditLine({ ...trial, used_micros: 999_999 }, en), 'US$0.00 of US$1.00 JARVIS AI credit left.');
+  // Rounded down to the cent, never up: the line never shows more than there is.
+  assert.equal(creditLine({ ...trial, used_micros: 240_001 }, en), 'US$0.75 of US$1.00 JARVIS AI credit left.');
+  assert.equal(creditLine({ ...trial, used_micros: 990_000 }, en), 'US$0.01 of US$1.00 JARVIS AI credit left.');
+  // Something left, under a cent.
+  for (const used of [990_001, 999_999]) {
+    assert.equal(creditLine({ ...trial, used_micros: used }, en), 'Less than US$0.01 of US$1.00 JARVIS AI credit left.');
+    assert.equal(creditLine({ ...trial, used_micros: used }, zh), 'JARVIS AI 額度尚餘不足 US$0.01（共 US$1.00）。');
+  }
   // Used up, the server still reports the trial as entitled: the figures say so.
   // What was used can pass the limit (requests in flight together): never a negative amount.
   for (const used of [1_000_000, 1_000_001, 99_000_000]) {
@@ -137,6 +144,8 @@ test('the credit line says why an account cannot use the service', () => {
   assert.equal(creditLine({ ...trial, paused: true }, zh), 'JARVIS AI 暫時停止服務，請稍後再試。');
   assert.equal(creditLine({ ...trial, entitled: false, state: 'suspended' }, en), 'JARVIS AI is suspended on this account.');
   assert.equal(creditLine({ ...trial, entitled: false, state: 'suspended' }, zh), '這個帳戶的 JARVIS AI 已被暫停。');
+  // Suspended and paused at once: the server refuses for the suspension first.
+  assert.equal(creditLine({ ...trial, entitled: false, state: 'suspended', paused: true }, en), 'JARVIS AI is suspended on this account.');
   // entitled false, state "none": a trial that ended and an account never
   // given one look the same, so the line is true of both and names no trial.
   const none: JarvisAiCredit = { entitled: false, state: 'none', used_micros: 0, cap_micros: 0, paused: false, period_ends_at: null };
@@ -145,17 +154,18 @@ test('the credit line says why an account cannot use the service', () => {
   assert.doesNotMatch(creditLine(none, en) + creditLine(none, zh), /trial|試用/i);
 });
 
-test('the disclosure is one plain sentence: through JARVIS\'s server to AWS Bedrock, content not stored, usage figures kept', () => {
-  const english = disclosure(en);
-  assert.match(english, /pass through JARVIS's server to AWS Bedrock/);
-  assert.match(english, /content is not stored/);
-  assert.match(english, /only usage figures are kept/);
-  assert.equal(english.split('. ').length, 1, 'one sentence');
-  const chinese = disclosure(zh);
-  assert.match(chinese, /AWS Bedrock/);
-  assert.match(chinese, /內容不會被儲存/);
-  assert.match(chinese, /只會保留用量數字/);
-  assert.equal(chinese.split('。').filter(Boolean).length, 1, 'one sentence');
+test('the disclosure says exactly what happens, in two plain sentences', () => {
+  assert.equal(disclosure(en), 'With JARVIS AI, your requests go through JARVIS\'s server to AI models on AWS Bedrock. Their content is not stored; JARVIS keeps usage figures with your account ID and the time.');
+  assert.equal(disclosure(zh), '使用 JARVIS AI 時，你的請求會經 JARVIS 的伺服器傳送至 AWS Bedrock 上的 AI 模型。請求內容不會被儲存；JARVIS 會保留用量數字，連同你的帳戶識別碼及時間。');
+  // What is kept is named in full; no region and no model maker is.
+  for (const said of [disclosure(en), disclosure(zh)]) assert.doesNotMatch(said, /only usage|只會保留|Tokyo|Singapore|東京|新加坡|Qwen|DeepSeek|Nova/i);
+});
+
+test('an accounts build names no plan and manages none', () => {
+  const panel = read('../src/components/AccountPanel.tsx');
+  assert.match(panel, /\{!status\.accounts_only && <p style=\{styles\.hint\}>\{t\("planLabel"/);
+  assert.match(panel, /\{!status\.accounts_only && \(status\.tier === "pro" \|\| status\.tier === "team"\) && \(/);
+  assert.match(panel, /\{!status\.accounts_only && <p style=\{styles\.hint\}>\{t\("billingByok"\)\}/);
 });
 
 test('the Settings card: sign in when signed out, use it when signed in, the disclosure and the credit', () => {
@@ -173,7 +183,7 @@ test('the Settings card: sign in when signed out, use it when signed in, the dis
   assert.match(card, /refusalLine\(e, text\) \?\? saveErrorLine\(e, text\)/, 'its own refusals are worded in both languages');
   assert.doesNotMatch(card, /<select|access_token|Bearer/);
   // Written Chinese, never colloquial Cantonese.
-  for (const source of [card, read('../src/lib/jarvis-ai-service.ts')]) assert.doesNotMatch(source, /[嘅咗唔係冇啲喺嚟]/);
+  for (const source of [card, read('../src/lib/jarvis-ai-service.ts')]) assert.doesNotMatch(source, /[嘅咗唔冇啲喺嚟]/);
 });
 
 test('an accounts build without the paywall lets everyone in; every other build gates as before', () => {
