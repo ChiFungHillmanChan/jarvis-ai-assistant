@@ -15,7 +15,7 @@ const ROUTES: Record<string, string> = { GetCommand: 'get', QueryCommand: 'query
 DynamoDBDocumentClient.from = () => ({ send: (command: any) => (db as any)[ROUTES[command.constructor.name]](command.input) });
 Object.assign(process.env, { AI_CREDITS_TABLE: 'credits', AI_USAGE_TABLE: 'usage', AI_PERIOD_TABLE: 'period', AI_CONFIG_TABLE: 'config', ENV: 'test' });
 
-const { expireDue, handler, staleAbsorbedMax, staleCharge, sweepStale } = loadTs('lambda/ai-proxy/maintenance.ts');
+const { MAX_PAGES, PAGE, expireDue, handler, staleAbsorbedMax, staleCharge, sweepStale } = loadTs('lambda/ai-proxy/maintenance.ts');
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
 const { STALE_RESERVATION_MS } = loadTs('lambda/ai-proxy/credits.ts');
 const store = loadTs('lambda/ai-proxy/credit-store.ts');
@@ -24,6 +24,13 @@ const TABLES = { usage: 'usage', period: 'period' };
 const start = new Date('2026-12-02T04:00:00.000Z');
 const later = (ms: number) => new Date(start.getTime() + ms);
 const ledger = () => ({ db, table: 'credits', sleep: async () => {} });
+/** Makes every ledger write for the given users fail, as a database fault would. */
+const failWritesFor = (...userIds: string[]) => {
+  db.hooks.beforeWrite = (kind: string, input: any) => {
+    if (kind === 'Transact' && userIds.includes(input.TransactItems[0].Put.Item.userId)) throw new Error('Synthetic database failure');
+  };
+};
+const flagsOf = () => db.all('credits').filter((r: any) => r.pk === '#flag');
 const buy = (userId: string, lotId: string, at = start) => store.recordPurchase(ledger(), userId, { lotId, paymentIntentId: `pi_${lotId}`, hkdPaidCents: 5_000, rateE4: 78_000, purchasedAt: at.toISOString(), expiryMonths: 12 }, at);
 const hold = (userId: string, requestId: string, at: Date, over: Record<string, unknown> = {}) => store.reserveCredit(ledger(), userId, {
   requestId, periodKey: 'm2026-12', allowanceMicros: 0, lotMicros: 500_000, exact: true, workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', requestBytes: 3_000, maxTokens: 2048, appVersion: '0.6.0', ...over,
@@ -78,11 +85,49 @@ test('a hold the sweep cannot resolve is counted as failed and does not stop the
   db = tables();
   await buy('u1', 'cs_a'); await buy('u2', 'cs_b');
   await hold('u1', 'r1', start); await hold('u2', 'r2', start);
-  // u1's usage row cannot be written.
-  db.seed('usage', { userId: 'u1', sk: `${start.toISOString()}#r1` });
+  failWritesFor('u1');
   assert.deepEqual(await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, later(STALE_RESERVATION_MS)), { swept: 1, failed: 1 });
+  db.hooks.beforeWrite = null;
   assert.equal((await store.loadState(ledger(), 'u1')).reservations.length, 1, 'nothing was charged without its record');
   assert.equal((await store.loadState(ledger(), 'u2')).reservations.length, 0);
+  assert.deepEqual(db.all('usage').map((row: any) => row.userId), ['u2']);
+});
+
+test('a stale hold whose usage row exists already is released, not charged again, and flagged; the run does not fail for it', async () => {
+  db = tables();
+  await buy('u1', 'cs_a');
+  await hold('u1', 'r1', start);
+  const existing = { userId: 'u1', sk: `${start.toISOString()}#r1`, billedMicros: 4_321 };
+  db.seed('usage', existing);
+  const at = later(STALE_RESERVATION_MS);
+  assert.deepEqual(await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, at), { swept: 1, failed: 0 });
+  const state = await store.loadState(ledger(), 'u1');
+  assert.deepEqual([state.reservations, state.lots[0].remainingMicros], [[], 6_410_256]);
+  assert.deepEqual(db.all('usage'), [existing], 'no second usage row, and the first is untouched');
+  assert.equal(db.item('period', { userId: 'u1', periodKey: 'm2026-12' }), undefined, 'nothing was counted twice');
+  assert.deepEqual(flagsOf().map((r: any) => [r.kind, r.ref, r.details]), [['hold_already_recorded', 'r1', { requestId: 'r1', heldMicros: 500_000, createdAt: start.toISOString() }]]);
+  // The hold is gone for good: the next run has nothing to do, and the lot can expire when its time comes.
+  assert.deepEqual(await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, at), { swept: 0, failed: 0 });
+  assert.deepEqual(await expireDue(ledger(), new Date('2027-12-03T00:00:00.000Z')), { users: 1, failed: 0 });
+});
+
+test('holds that keep failing do not keep the holds after them waiting: the sweep reads on past a whole page of them, and still reports the failures', async () => {
+  db = tables();
+  // A full page of holds that cannot be resolved, then one that can. All are stale.
+  const bad = Array.from({ length: PAGE }, (_, i) => `bad${String(i).padStart(3, '0')}`);
+  for (const [i, userId] of bad.entries()) { await buy(userId, `cs_${userId}`); await hold(userId, `r_${userId}`, later(i)); }
+  await buy('good', 'cs_good');
+  await hold('good', 'r_good', later(PAGE));
+  failWritesFor(...bad);
+  const at = later(STALE_RESERVATION_MS + PAGE);
+  assert.deepEqual(await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, at), { swept: 1, failed: PAGE });
+  assert.equal((await store.loadState(ledger(), 'good')).reservations.length, 0);
+  assert.equal((await store.loadState(ledger(), 'bad000')).reservations.length, 1);
+  // The same at the next run, and once the fault is gone every hold is resolved.
+  assert.deepEqual(await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, at), { swept: 0, failed: PAGE });
+  db.hooks.beforeWrite = null;
+  assert.deepEqual(await sweepStale(ledger(), TABLES, DEFAULT_CONFIG, at), { swept: PAGE, failed: 0 });
+  assert.ok(MAX_PAGES * PAGE >= 2_000, 'one run reaches at least 2,000 holds');
 });
 
 test('the daily job zeroes every expired lot once; a lot held by a request in flight waits for the next run', async () => {
@@ -102,6 +147,49 @@ test('the daily job zeroes every expired lot once; a lot held by a request in fl
   await store.settleCredit(ledger(), 'u2', 'r1', 1_000, at, () => []);
   assert.deepEqual(await expireDue(ledger(), at), { users: 1, failed: 0 });
   assert.deepEqual((await store.loadState(ledger(), 'u2')).lots.map((lot: any) => [lot.remainingMicros, lot.expiredMicros]), [[0, 6_410_256 - 1_000]]);
+});
+
+test('a user whose lots cannot be expired is counted as failed and does not stop the others', async () => {
+  db = tables();
+  await buy('u1', 'cs_a'); await buy('u2', 'cs_b', later(1_000)); await buy('u3', 'cs_c', later(2_000));
+  const at = new Date('2027-12-03T00:00:00.000Z');
+  failWritesFor('u2');
+  assert.deepEqual(await expireDue(ledger(), at), { users: 2, failed: 1 });
+  db.hooks.beforeWrite = null;
+  assert.deepEqual([(await store.loadState(ledger(), 'u1')).lots[0].remainingMicros, (await store.loadState(ledger(), 'u2')).lots[0].remainingMicros, (await store.loadState(ledger(), 'u3')).lots[0].remainingMicros], [0, 6_410_256, 0]);
+  assert.deepEqual(await expireDue(ledger(), at), { users: 1, failed: 0 });
+});
+
+test('expired lots that stay in the index do not keep the lots after them waiting: a whole page held by requests in flight, or failing, is read past', async () => {
+  db = tables();
+  const at = new Date('2027-12-03T00:00:00.000Z');
+  const almost = new Date('2027-12-02T00:00:00.000Z');
+  // A full page of expired lots, each held by a request in flight, then one that is free.
+  const held = Array.from({ length: PAGE }, (_, i) => `held${String(i).padStart(3, '0')}`);
+  for (const [i, userId] of held.entries()) { await buy(userId, `cs_${userId}`, later(i)); await hold(userId, `r_${userId}`, almost); }
+  await buy('free', 'cs_free', later(PAGE));
+  assert.deepEqual(await expireDue(ledger(), at), { users: 1, failed: 0 });
+  assert.equal((await store.loadState(ledger(), 'free')).lots[0].remainingMicros, 0);
+  assert.equal((await store.loadState(ledger(), 'held000')).lots[0].remainingMicros, 6_410_256);
+
+  // A full page of users whose writes fail, then one whose writes work.
+  db = tables();
+  const bad = Array.from({ length: PAGE }, (_, i) => `bad${String(i).padStart(3, '0')}`);
+  for (const [i, userId] of bad.entries()) await buy(userId, `cs_${userId}`, later(i));
+  await buy('good', 'cs_good', later(PAGE));
+  failWritesFor(...bad);
+  assert.deepEqual(await expireDue(ledger(), at), { users: 1, failed: PAGE });
+  assert.equal((await store.loadState(ledger(), 'good')).lots[0].remainingMicros, 0);
+  db.hooks.beforeWrite = null;
+  assert.deepEqual(await expireDue(ledger(), at), { users: PAGE, failed: 0 });
+});
+
+test('a user with more expired lots than one page of the index is dealt with once per run', async () => {
+  db = tables();
+  for (let i = 0; i < PAGE + 5; i++) await buy('u1', `cs_${String(i).padStart(3, '0')}`, later(i));
+  await buy('u2', 'cs_other', later(PAGE + 5));
+  assert.deepEqual(await expireDue(ledger(), new Date('2027-12-03T00:00:00.000Z')), { users: 2, failed: 0 });
+  assert.equal((await store.loadState(ledger(), 'u1')).lots.filter((lot: any) => lot.remainingMicros === 0).length, PAGE + 5);
 });
 
 test('the scheduled handler runs the named job, logs counts only, and refuses an unknown job', async (t) => {
@@ -125,14 +213,33 @@ test('the scheduled handler runs the named job, logs counts only, and refuses an
   await assert.rejects(handler({ job: 'everything' }), /unknown credit maintenance job/);
 });
 
-test('a job that could not finish fails the invocation, so its alarm fires', async (t) => {
+test('a job that could not finish fails the invocation, so its alarm fires: the sweep and the expiry alike, after doing what they could', async (t) => {
   db = tables();
-  t.mock.method(console, 'log', () => {});
+  const log = t.mock.method(console, 'log', () => {});
+  const lines = () => log.mock.calls.map(call => JSON.parse(call.arguments[0] as string)).filter(line => line.event);
   await buy('u1', 'cs_a', new Date(Date.now() - 86_400_000));
+  await buy('u2', 'cs_b', new Date(Date.now() - 86_400_000));
   const createdAt = new Date(Date.now() - 2 * STALE_RESERVATION_MS);
   await hold('u1', 'r1', createdAt);
-  db.seed('usage', { userId: 'u1', sk: `${createdAt.toISOString()}#r1` });
+  await hold('u2', 'r2', createdAt);
+  failWritesFor('u1');
   await assert.rejects(handler({ job: 'sweep' }), /credit sweep incomplete/);
+  assert.deepEqual(lines(), [{ event: 'credit_sweep', swept: 1, failed: 1 }]);
+  assert.equal((await store.loadState(ledger(), 'u2')).reservations.length, 0, 'the hold that could be resolved was');
+
+  db = tables();
+  log.mock.resetCalls();
+  const longAgo = new Date(Date.now() - 400 * 86_400_000);
+  await buy('u1', 'cs_old', longAgo);
+  await buy('u2', 'cs_older', new Date(longAgo.getTime() - 1_000));
+  failWritesFor('u1');
+  await assert.rejects(handler({ job: 'expiry' }), /credit expiry incomplete/);
+  assert.deepEqual(lines(), [{ event: 'credit_expiry', users: 1, failed: 1 }]);
+  assert.equal((await store.loadState(ledger(), 'u2')).lots[0].remainingMicros, 0, 'the lot that could be expired was');
+  db.hooks.beforeWrite = null;
+  assert.equal((await store.loadState(ledger(), 'u1')).lots[0].remainingMicros, 6_410_256);
+  await handler({ job: 'expiry' });
+  assert.equal((await store.loadState(ledger(), 'u1')).lots[0].remainingMicros, 0);
 });
 
 test('what JARVIS may have absorbed on a stale hold is recorded: the request\'s maximum bill less the estimate charged, never below zero', () => {

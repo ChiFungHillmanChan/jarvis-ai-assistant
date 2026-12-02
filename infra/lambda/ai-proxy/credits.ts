@@ -149,7 +149,8 @@ export interface Notice {
 
 export type FlagKind =
   | 'dispute_opened' | 'dispute_lost' | 'dispute_status_unknown' | 'debt_recorded' | 'refund_exceeds_purchase'
-  | 'unfunded_spend' | 'stale_reservation' | 'payment_mismatch' | 'currency_mismatch' | 'refund_reversed';
+  | 'unfunded_spend' | 'stale_reservation' | 'payment_mismatch' | 'currency_mismatch' | 'refund_reversed'
+  | 'hold_already_recorded' | 'change_too_large';
 
 /** Something the founder must look at. Details are ids and amounts only. */
 export interface Flag { kind: FlagKind; ref: string; at: string; details: Record<string, string | number | null> }
@@ -587,6 +588,21 @@ export function planSweep(state: CreditState, requestId: string, estimatedMicros
   return { ...settled, reservation };
 }
 
+/**
+ * Resolves a stale hold whose request already has a usage row: the request was recorded, so it is not charged
+ * again. The hold is released whole and the founder is flagged, because no path is known to leave such a hold.
+ * Null when the reservation is gone or not yet stale.
+ */
+export function planReleaseRecorded(state: CreditState, requestId: string, now: Date): Mutation | null {
+  const reservation = state.reservations.find(r => r.requestId === requestId);
+  if (!reservation || !isStale(reservation, now)) return null;
+  const draft = new Draft(state);
+  draft.drop(requestId);
+  draft.payDebt(now, requestId);
+  draft.flags.push({ kind: 'hold_already_recorded', ref: requestId, at: now.toISOString(), details: { requestId, heldMicros: reservation.totalMicros, createdAt: reservation.createdAt } });
+  return draft.finish();
+}
+
 export interface Purchase {
   /** The Checkout session id. */
   lotId: string;
@@ -748,22 +764,25 @@ export function planDisputeClosed(state: CreditState, event: DisputeEvent & { ou
 }
 
 /**
- * Zeroes lots whose expiry has passed and writes one audit line and one notice per lot. A lot a request in
- * flight is holding is left for the next run: it cannot be spent by a new request either way.
+ * Zeroes one lot whose expiry has passed, the earliest first, and writes its audit line and its notice. One lot
+ * per call, so the write is the same small size however many lots have expired; the caller repeats it until
+ * this returns null. A lot a request in flight is holding is left for the next run: it cannot be spent by a new
+ * request either way.
  */
 export function planExpiry(state: CreditState, now: Date): Mutation | null {
   const draft = new Draft(state);
   const held = draft.held();
+  const [stored] = state.lots
+    .filter(lot => isExpired(lot, now) && lot.remainingMicros > 0 && (held.get(lot.lotId) ?? 0) === 0)
+    .sort((a, b) => time(a.expiresAt) - time(b.expiresAt) || (a.lotId < b.lotId ? -1 : 1));
+  if (!stored) return null;
   const at = now.toISOString();
-  for (const stored of state.lots) {
-    if (!isExpired(stored, now) || stored.remainingMicros === 0 || (held.get(stored.lotId) ?? 0) > 0) continue;
-    const lot = draft.edit(stored.lotId);
-    const expired = lot.remainingMicros;
-    const hkdCents = microsToHkdCents(expired, lot.rateE4);
-    lot.expiredMicros += expired;
-    lot.remainingMicros = 0;
-    draft.history.push({ kind: 'expiry', at, ref: lot.lotId, lotId: lot.lotId, usdMicros: expired, hkdCents, sourceId: lot.lotId });
-    draft.notices.push({ kind: 'expiry', at, ref: lot.lotId, lotId: lot.lotId, hkdCents, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
-  }
-  return draft.history.length > 0 ? draft.finish() : null;
+  const lot = draft.edit(stored.lotId);
+  const expired = lot.remainingMicros;
+  const hkdCents = microsToHkdCents(expired, lot.rateE4);
+  lot.expiredMicros += expired;
+  lot.remainingMicros = 0;
+  draft.history.push({ kind: 'expiry', at, ref: lot.lotId, lotId: lot.lotId, usdMicros: expired, hkdCents, sourceId: lot.lotId });
+  draft.notices.push({ kind: 'expiry', at, ref: lot.lotId, lotId: lot.lotId, hkdCents, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
+  return draft.finish();
 }

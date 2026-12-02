@@ -5,7 +5,7 @@ import type { AiConfig, Workload } from './config';
 import type { UsageRecord } from './converse';
 import { creditStore } from './credit-db';
 import { expireLots, expiredLots, reservationsBefore, sweepReservation } from './credit-store';
-import type { CreditStore } from './credit-store';
+import type { CreditStore, DuePage } from './credit-store';
 import { STALE_RESERVATION_MS } from './credits';
 import type { Reservation } from './credits';
 import { billedMicros, costMicros, maxBilledMicros, staleHoldUsage } from './pricing';
@@ -23,9 +23,9 @@ import { fundedWrites } from './store';
  * Logs carry counts only.
  */
 
-const PAGE = 100;
+export const PAGE = 100;
 /** A run stops after this many pages; the next run carries on. */
-const MAX_PAGES = 20;
+export const MAX_PAGES = 20;
 
 export interface Tables { usage: string; period: string }
 
@@ -53,46 +53,61 @@ export function staleAbsorbedMax(reservation: Reservation, config: AiConfig, cha
   return Math.max(0, maxBilledMicros(reservation.requestBytes, reservation.maxTokens, Object.values(config.prices), config.multiplierBps) - chargedMicros);
 }
 
+/**
+ * Resolves every stale hold. A hold that fails is counted and left for the next run, and the run carries on with
+ * the holds after it: each page of the index is read from where the last one ended, so holds that keep failing
+ * cannot keep the others waiting. Any failure makes the handler fail the run, so the alarm fires.
+ */
 export async function sweepStale(store: CreditStore, tables: Tables, config: AiConfig, now: Date): Promise<{ swept: number; failed: number }> {
   const before = new Date(now.getTime() - STALE_RESERVATION_MS);
   let swept = 0;
   let failed = 0;
+  let from: DuePage['next'] = null;
   for (let page = 0; page < MAX_PAGES; page++) {
-    const due = await reservationsBefore(store, before, PAGE);
-    let progress = 0;
-    for (const { userId, id } of due) {
+    const due = await reservationsBefore(store, before, PAGE, from);
+    for (const { userId, id } of due.items) {
       try {
-        const split = await sweepReservation(store, userId, id, now, reservation => {
+        const resolved = await sweepReservation(store, userId, id, now, reservation => {
           const record = staleCharge(userId, reservation, config);
           const absorbedMaxMicros = staleAbsorbedMax(reservation, config, record.billedMicros);
           return { billedMicros: record.billedMicros, absorbedMaxMicros, extra: charged => fundedWrites(tables, record, charged, config.hkdPerUsdE4, { absorbedMaxMicros }) };
         });
-        if (split) { swept++; progress++; }
+        if (resolved) swept++;
       } catch {
         // One hold that cannot be resolved must not keep the others waiting; the count fails the run below.
         failed++;
       }
     }
-    if (due.length < PAGE || progress === 0) break;
+    if (!due.next) break;
+    from = due.next;
   }
   return { swept, failed };
 }
 
+/**
+ * Zeroes every expired lot, user by user. A user whose lots cannot be written is counted and left for the next
+ * run, and the run carries on with the others; any failure makes the handler fail the run.
+ */
 export async function expireDue(store: CreditStore, now: Date): Promise<{ users: number; failed: number }> {
   let users = 0;
   let failed = 0;
+  const seen = new Set<string>();
+  let from: DuePage['next'] = null;
   for (let page = 0; page < MAX_PAGES; page++) {
-    const due = await expiredLots(store, now, PAGE);
-    let progress = 0;
-    for (const userId of new Set(due.map(lot => lot.userId))) {
+    const due = await expiredLots(store, now, PAGE, from);
+    for (const { userId } of due.items) {
+      // One call deals with all of a user's lots, so a user met again on a later page is done already.
+      if (seen.has(userId)) continue;
+      seen.add(userId);
       try {
-        if (await expireLots(store, userId, now)) { users++; progress++; }
+        if ((await expireLots(store, userId, now)) > 0) users++;
       } catch {
         failed++;
       }
     }
-    // A lot held by a request in flight stays in the index until that request settles: stop instead of spinning.
-    if (due.length < PAGE || progress === 0) break;
+    // A lot held by a request in flight stays in the index until that request settles; the next page starts after it.
+    if (!due.next) break;
+    from = due.next;
   }
   return { users, failed };
 }

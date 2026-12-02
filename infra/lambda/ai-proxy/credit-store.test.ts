@@ -4,9 +4,9 @@ import { loadTs } from '../../test-support/load-ts.cjs';
 import { createFakeDynamo } from '../../test-support/fake-dynamo.cjs';
 
 const {
-  CreditBusyError, DUE_INDEX, PENDING_TTL_DAYS, applyRefund, clearPending, closeDispute, expireLots, expiredLots, failRefund, findLot, holdPending,
-  loadState, mutate, openDispute, pendingFor, putFlag, readHistory, readNotices, readRefund, recordPurchase, releaseCredit, reservationsBefore,
-  reserveCredit, settleCredit, sweepReservation,
+  CreditBusyError, CreditTooLargeError, CreditWriteRejectedError, DUE_INDEX, MAX_TRANSACTION_ITEMS, PENDING_TTL_DAYS, applyRefund, clearPending, closeDispute,
+  expireLots, expiredLots, failRefund, findLot, holdPending, loadState, mutate, openDispute, pendingFor, putFlag, readHistory,
+  readNotices, readRefund, recordPurchase, releaseCredit, reservationsBefore, reserveCredit, settleCredit, sweepReservation,
 } = loadTs('lambda/ai-proxy/credit-store.ts');
 const { EMPTY_STATE, STALE_RESERVATION_MS, spendableMicros } = loadTs('lambda/ai-proxy/credits.ts');
 
@@ -18,9 +18,15 @@ const DAY = 86_400_000;
 function setup() {
   const db = createFakeDynamo({ [TABLE]: { key: ['pk', 'sk'], indexes: { [DUE_INDEX]: ['due', 'dueAt'] } }, usage: { key: ['userId', 'sk'] } });
   const flagged: any[] = [];
-  const store = { db, table: TABLE, onFlags: (flags: any[]) => flagged.push(...flags), sleep: async () => {} };
-  return { db, store, flagged };
+  const rejected: any[] = [];
+  const store = { db, table: TABLE, onFlags: (flags: any[]) => flagged.push(...flags), onRejected: (items: any[]) => rejected.push(items), sleep: async () => {} };
+  return { db, store, flagged, rejected };
 }
+const transacts = (db: any) => db.log.filter((entry: any) => entry.kind === 'Transact').length;
+/** Runs `change` on the table once, after the next plan was made from a read and just before its write is sent. */
+const behindThePlan = (db: any, change: () => void) => {
+  db.hooks.beforeWrite = (kind: string) => { if (kind === 'Transact') { db.hooks.beforeWrite = null; change(); } };
+};
 
 const purchase = (lotId: string, hkd: number, at = now) => ({ lotId, paymentIntentId: `pi_${lotId}`, hkdPaidCents: hkd * 100, rateE4: 78_000, purchasedAt: at.toISOString(), expiryMonths: 12 });
 const request = (over: Record<string, unknown> = {}) => ({ requestId: 'r1', periodKey: 'm2026-12', allowanceMicros: 0, lotMicros: 100_000, exact: true, workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', requestBytes: 900, maxTokens: 2048, appVersion: '0.6.0', ...over });
@@ -106,8 +112,11 @@ test('a settlement writes its usage rows with the debit or not at all, and settl
   const usage = (split: any) => [{ Put: { TableName: 'usage', Item: { userId: 'u1', sk: 'row', topupMicros: split.topupMicros }, ConditionExpression: 'attribute_not_exists(sk)' } }];
 
   // The usage write cannot succeed: nothing is debited and the hold stays, for the sweep to resolve.
+  // That is not a lost race, so it is not tried again and not reported as "busy".
   db.seed('usage', { userId: 'u1', sk: 'row' });
-  await assert.rejects(settleCredit(store, 'u1', 'r1', 200_000, now, usage), CreditBusyError);
+  const before = transacts(db);
+  await assert.rejects(settleCredit(store, 'u1', 'r1', 200_000, now, usage), (error: any) => error instanceof CreditWriteRejectedError && !(error instanceof CreditBusyError) && error.extraOnly === true);
+  assert.equal(transacts(db) - before, 1);
   let state = await loadState(store, 'u1');
   assert.deepEqual([state.lots[0].remainingMicros, state.reservations.length], [6_410_256, 1]);
 
@@ -212,13 +221,13 @@ test('the expiry job finds lots past their expiry in the index, zeroes them, and
   await recordPurchase(store, 'u2', purchase('cs_other', 100, later(DAY)), later(DAY));
   const justBefore = new Date('2027-12-02T03:59:59.999Z');
   const at = new Date('2027-12-02T04:00:00.000Z');
-  assert.deepEqual(await expiredLots(store, justBefore, 25), []);
-  assert.deepEqual(await expiredLots(store, at, 25), [{ userId: 'u1', id: 'cs_old' }]);
-  assert.equal(await expireLots(store, 'u1', at), true);
-  assert.equal(await expireLots(store, 'u1', at), false);
+  assert.deepEqual(await expiredLots(store, justBefore, 25), { items: [], next: null });
+  assert.deepEqual(await expiredLots(store, at, 25), { items: [{ userId: 'u1', id: 'cs_old' }], next: null });
+  assert.equal(await expireLots(store, 'u1', at), 1);
+  assert.equal(await expireLots(store, 'u1', at), 0);
   const row = db.item(TABLE, { pk: 'user#u1', sk: 'a#lot#cs_old' });
   assert.deepEqual([row.remainingMicros, row.expiredMicros, row.due, row.dueAt], [0, 6_410_256, undefined, undefined]);
-  assert.deepEqual(await expiredLots(store, at, 25), []);
+  assert.deepEqual((await expiredLots(store, at, 25)).items, []);
   assert.deepEqual(rowsOf(db, 'h#').map((entry: any) => entry.kind), ['purchase', 'expiry']);
   assert.deepEqual((await readNotices(store, 'u1', 10)).map((notice: any) => [notice.kind, notice.hkdCents]), [['expiry', 5_000]]);
   assert.equal((await loadState(store, 'u2')).lots[0].remainingMicros, 12_820_512);
@@ -233,17 +242,17 @@ test('the sweep finds a stale hold in the index, charges the estimate with its u
     extra: (split: any) => [{ Put: { TableName: 'usage', Item: { userId: 'u1', sk: reservation.requestId, estimated: true, topupMicros: split.topupMicros } } }],
   });
   const early = later(STALE_RESERVATION_MS - 1);
-  assert.deepEqual(await reservationsBefore(store, new Date(early.getTime() - STALE_RESERVATION_MS), 25), []);
+  assert.deepEqual((await reservationsBefore(store, new Date(early.getTime() - STALE_RESERVATION_MS), 25)).items, []);
   assert.equal(await sweepReservation(store, 'u1', 'r1', early, estimate), null);
   const at = later(STALE_RESERVATION_MS);
-  assert.deepEqual(await reservationsBefore(store, new Date(at.getTime() - STALE_RESERVATION_MS), 25), [{ userId: 'u1', id: 'r1' }]);
+  assert.deepEqual(await reservationsBefore(store, new Date(at.getTime() - STALE_RESERVATION_MS), 25), { items: [{ userId: 'u1', id: 'r1' }], next: null });
   assert.deepEqual(await sweepReservation(store, 'u1', 'r1', at, estimate), { allowanceMicros: 0, topupMicros: 900, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 900 }] });
   assert.equal(await sweepReservation(store, 'u1', 'r1', at, estimate), null);
   assert.deepEqual(db.item('usage', { userId: 'u1', sk: 'r1' }), { userId: 'u1', sk: 'r1', estimated: true, topupMicros: 900 });
   const state = await loadState(store, 'u1');
   assert.deepEqual([state.reservations.length, state.lots[0].remainingMicros], [0, 6_410_256 - 900]);
   assert.deepEqual(flagged.map(flag => [flag.kind, flag.details.estimatedMicros, flag.details.absorbedMaxMicros]), [['stale_reservation', 900, 12_558]]);
-  assert.deepEqual(await reservationsBefore(store, at, 25), []);
+  assert.deepEqual((await reservationsBefore(store, at, 25)).items, []);
 });
 
 test('history is read newest first in pages, and a cursor can only ever read the caller’s own lines', async () => {
@@ -285,8 +294,14 @@ test('a plan that needs more than one transaction can hold is refused whole', as
   const { store } = setup();
   const lots = Array.from({ length: 101 }, (_, i) => ({ lotId: `cs_${i}` }));
   const mutation = { debtMicros: 0, disputes: [], lots, createdLot: null, reserve: null, release: [], history: [], notices: [], flags: [], refund: null, dispute: null };
-  await assert.rejects(mutate(store, 'u1', () => ({ mutation, result: true })), /exceeds one transaction/);
+  // 1 account row and 101 lots: 102 writes. Refused before anything is sent, with an error that says so.
+  assert.equal(MAX_TRANSACTION_ITEMS, 100);
+  await assert.rejects(mutate(store, 'u1', () => ({ mutation, result: true })), (error: any) => error instanceof CreditTooLargeError && error.writes === 102 && /102 writes; one transaction holds 100/.test(error.message));
+  assert.equal(transacts(store.db), 0);
   assert.deepEqual(await loadState(store, 'u1'), EMPTY_STATE);
+  // Exactly 100 writes still go through.
+  const fits = { ...mutation, lots: Array.from({ length: 99 }, (_, i) => ({ lotId: `cs_${i}`, remainingMicros: 0 })) };
+  assert.equal(await mutate(store, 'u1', () => ({ mutation: fits, result: true })), true);
 });
 
 test('every row the ledger writes holds ids, amounts and times only', async () => {
@@ -333,4 +348,161 @@ test('a refund that fails after it was applied is recorded once: one notice, one
   const mark = db.log.filter((entry: any) => entry.kind === 'Transact').flatMap((entry: any) => entry.input.TransactItems).filter((item: any) => item.Put?.Item.failedAt);
   assert.ok(mark.length >= 1);
   for (const item of mark) assert.equal(item.Put.ConditionExpression, 'attribute_exists(pk) AND attribute_not_exists(failedAt)');
+});
+
+// ---- Which cancelled writes are tried again (review M-a) ----
+
+const cancelled = (...codes: (string | null)[]) => Object.assign(new Error('Transaction cancelled'), { name: 'TransactionCanceledException', CancellationReasons: codes.map(Code => (Code === null ? {} : { Code })) });
+
+test('a lost race is tried again from a fresh read: the account version check failed, or DynamoDB reports a conflict between transactions', async () => {
+  const { db, store, rejected } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  // Another writer changes the account between this writer's read and its write.
+  behindThePlan(db, () => db.seed(TABLE, { ...db.item(TABLE, { pk: 'user#u1', sk: 'a#acct' }), version: 7 }));
+  let before = transacts(db);
+  assert.equal((await reserveCredit(store, 'u1', request(), now)).ok, true);
+  assert.equal(transacts(db) - before, 2);
+  assert.equal((await loadState(store, 'u1')).version, 8);
+  // A conflict with a transaction running at the same moment, on any row of the write.
+  db.hooks.failNext = cancelled('None', 'TransactionConflict');
+  before = transacts(db);
+  await releaseCredit(store, 'u1', 'r1', later(1_000));
+  assert.equal(transacts(db) - before, 2);
+  assert.equal((await loadState(store, 'u1')).reservations.length, 0);
+  assert.deepEqual(rejected, []);
+});
+
+test('a write cancelled for any other reason is an error at once: not tried again, not reported as busy, and logged as kinds and codes only', async () => {
+  // A purchase writes four rows: the account, the lot, the payment pointer and the ledger line.
+  for (const [codes, expected] of [
+    [['None', 'ThrottlingError', 'None', 'None'], [{ index: 1, op: 'Put', table: TABLE, code: 'ThrottlingError', extra: false }]],
+    [['ProvisionedThroughputExceeded', 'None', 'None', 'None'], [{ index: 0, op: 'Put', table: TABLE, code: 'ProvisionedThroughputExceeded', extra: false }]],
+    [['None', 'ValidationError', 'None', 'None'], [{ index: 1, op: 'Put', table: TABLE, code: 'ValidationError', extra: false }]],
+    [['None', 'ConditionalCheckFailed', 'None', 'None'], [{ index: 1, op: 'Put', table: TABLE, code: 'ConditionalCheckFailed', extra: false }]],
+  ] as const) {
+    const { db, store, rejected } = setup();
+    db.hooks.failNext = cancelled(...codes);
+    await assert.rejects(recordPurchase(store, 'u1', purchase('cs_a', 50), now), (error: any) => error instanceof CreditWriteRejectedError && error.name === 'CreditWriteRejectedError' && error.message === 'credit_write_rejected' && !(error instanceof CreditBusyError), codes.join());
+    assert.equal(transacts(db), 1, codes.join());
+    assert.deepEqual(rejected, [expected]);
+    assert.deepEqual(await loadState(store, 'u1'), EMPTY_STATE);
+    // Nothing about the user or the money is in what is logged.
+    assert.ok(!/u1|cs_a|pi_|5000|6410256/.test(JSON.stringify(rejected)));
+  }
+  // DynamoDB gave no reasons: nothing shows a lost race, so it is not tried again, and every write is named.
+  const { db, store, rejected } = setup();
+  db.hooks.failNext = Object.assign(new Error('Transaction cancelled'), { name: 'TransactionCanceledException' });
+  await assert.rejects(recordPurchase(store, 'u1', purchase('cs_a', 50), now), CreditWriteRejectedError);
+  assert.equal(transacts(db), 1);
+  assert.deepEqual(rejected[0].map((item: any) => item.code), ['Unknown', 'Unknown', 'Unknown', 'Unknown']);
+  db.hooks.failNext = cancelled(null, null, null, null);
+  await assert.rejects(recordPurchase(store, 'u1', purchase('cs_a', 50), now), CreditWriteRejectedError);
+});
+
+test('busy means only that the race kept being lost: after 24 attempts the change is given up, unwritten', async () => {
+  const { db, store, rejected } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  let version = 1;
+  db.hooks.beforeWrite = (kind: string) => { if (kind === 'Transact') db.seed(TABLE, { ...db.item(TABLE, { pk: 'user#u1', sk: 'a#acct' }), version: ++version }); };
+  const before = transacts(db);
+  await assert.rejects(reserveCredit(store, 'u1', request(), now), (error: any) => error instanceof CreditBusyError && error.message === 'credit_busy');
+  db.hooks.beforeWrite = null;
+  assert.equal(transacts(db) - before, 24);
+  assert.deepEqual([(await loadState(store, 'u1')).reservations, rejected], [[], []]);
+});
+
+test('an event is held for its lot only when the lot is really absent; any other cancelled write is an error, so Stripe sends the event again', async () => {
+  const { db, store } = setup();
+  const pending = { kind: 'refund', id: 're_1', hkdCents: 5_000 };
+  db.hooks.failNext = cancelled('TransactionConflict', 'None');
+  await assert.rejects(holdPending(store, 'pi_cs_a', pending, now), { name: 'TransactionCanceledException' });
+  db.hooks.failNext = cancelled('None', 'ThrottlingError');
+  await assert.rejects(holdPending(store, 'pi_cs_a', pending, now), { name: 'TransactionCanceledException' });
+  assert.deepEqual(db.all(TABLE), []);
+  assert.equal(await holdPending(store, 'pi_cs_a', pending, now), true);
+});
+
+// ---- The size of one transaction (review M-i) ----
+
+test('expiry writes one lot per transaction, so any number of expired lots fits', async () => {
+  const { db, store } = setup();
+  for (let i = 0; i < 60; i++) await recordPurchase(store, 'u1', purchase(`cs_${String(i).padStart(2, '0')}`, 50, later(i * 1_000)), later(i * 1_000));
+  await recordPurchase(store, 'u1', purchase('cs_live', 50, later(200 * DAY)), later(200 * DAY));
+  const at = new Date('2027-12-03T00:00:00.000Z');
+  const before = transacts(db);
+  assert.equal(await expireLots(store, 'u1', at), 60);
+  const sent = db.log.filter((entry: any) => entry.kind === 'Transact').slice(before);
+  assert.equal(sent.length, 60);
+  // The account, the lot, its ledger line and its notice.
+  assert.deepEqual([...new Set(sent.map((entry: any) => entry.input.TransactItems.length))], [4]);
+  const state = await loadState(store, 'u1');
+  assert.deepEqual([state.lots.filter((lot: any) => lot.remainingMicros === 0 && lot.expiredMicros === 6_410_256).length, state.lots.find((lot: any) => lot.lotId === 'cs_live').remainingMicros], [60, 6_410_256]);
+  assert.equal(rowsOf(db, 'h#').filter((entry: any) => entry.kind === 'expiry').length, 60);
+  assert.equal(rowsOf(db, 'n#').length, 60);
+  assert.equal(await expireLots(store, 'u1', at), 0);
+  // A failure part of the way leaves the lots already zeroed as they are.
+  const other = setup();
+  for (let i = 0; i < 3; i++) await recordPurchase(other.store, 'u1', purchase(`cs_${i}`, 50, later(i * 1_000)), later(i * 1_000));
+  let writes = 0;
+  other.db.hooks.beforeWrite = (kind: string) => { if (kind === 'Transact' && ++writes === 2) throw new Error('Synthetic database failure'); };
+  await assert.rejects(expireLots(other.store, 'u1', at), /Synthetic/);
+  other.db.hooks.beforeWrite = null;
+  assert.deepEqual((await loadState(other.store, 'u1')).lots.map((lot: any) => lot.remainingMicros), [0, 6_410_256, 6_410_256]);
+  assert.equal(await expireLots(other.store, 'u1', at), 2);
+});
+
+test('a refund that would take credit from more lots than one transaction can write is refused whole, with an error that names the size', async () => {
+  const { db, store } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_spent', 50), now);
+  for (let i = 0; i < 60; i++) await recordPurchase(store, 'u1', purchase(`cs_${String(i).padStart(2, '0')}`, 50, later((i + 1) * 1_000)), later((i + 1) * 1_000));
+  // The refunded lot is spent, and every other lot has US$0.10 left: the refund would need 60 of them.
+  for (const row of rowsOf(db, 'a#lot#')) db.seed(TABLE, { ...row, remainingMicros: row.lotId === 'cs_spent' ? 0 : 100_000 });
+  const before = [transacts(db), JSON.stringify(db.all(TABLE))];
+  // 1 account + 61 lots + 62 ledger lines + 1 notice + 1 flag + 1 record = 127.
+  await assert.rejects(applyRefund(store, 'u1', { refundId: 're_big', kind: 'refund', lotId: 'cs_spent', hkdCents: 5_000 }, later(100_000)), (error: any) => error instanceof CreditTooLargeError && error.writes === 127);
+  assert.deepEqual([transacts(db), JSON.stringify(db.all(TABLE))], before, 'nothing was sent and nothing changed');
+});
+
+// ---- A stale hold whose usage row exists already (review, unconfirmed concern) ----
+
+test('a stale hold whose request already has a usage row is released without a second row and without a charge, and flagged', async () => {
+  const { db, store, flagged } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  await reserveCredit(store, 'u1', request({ lotMicros: 500_000 }), now);
+  const existing = { userId: 'u1', sk: 'r1', billedMicros: 123 };
+  db.seed('usage', existing);
+  const estimate = (reservation: any) => ({
+    billedMicros: 900, absorbedMaxMicros: 12_558,
+    extra: (split: any) => [{ Put: { TableName: 'usage', Item: { userId: 'u1', sk: reservation.requestId, estimated: true, topupMicros: split.topupMicros }, ConditionExpression: 'attribute_not_exists(sk)' } }],
+  });
+  const at = later(STALE_RESERVATION_MS);
+  assert.equal(await sweepReservation(store, 'u1', 'r1', at, estimate), 'released');
+  const state = await loadState(store, 'u1');
+  assert.deepEqual([state.reservations, state.lots[0].remainingMicros, state.debtMicros], [[], 6_410_256, 0]);
+  assert.deepEqual(db.all('usage'), [existing]);
+  assert.deepEqual(flagged, [{ kind: 'hold_already_recorded', ref: 'r1', at: at.toISOString(), details: { requestId: 'r1', heldMicros: 500_000, createdAt: now.toISOString() } }]);
+  assert.deepEqual((await reservationsBefore(store, at, 25)).items, [], 'the hold has left the index, so its lot can expire');
+  assert.equal(await sweepReservation(store, 'u1', 'r1', at, estimate), null);
+  assert.equal(flagged.length, 1);
+  // Any other refusal is not taken for "already recorded": the hold stays and the error surfaces.
+  await reserveCredit(store, 'u1', request({ requestId: 'r2', lotMicros: 500_000 }), now);
+  db.hooks.failNext = cancelled('None', 'ConditionalCheckFailed', 'None', 'None', 'ConditionalCheckFailed');
+  await assert.rejects(sweepReservation(store, 'u1', 'r2', at, estimate), CreditWriteRejectedError);
+  db.hooks.failNext = new Error('Synthetic database failure');
+  await assert.rejects(sweepReservation(store, 'u1', 'r2', at, estimate), /Synthetic/);
+  assert.equal((await loadState(store, 'u1')).reservations.length, 1);
+});
+
+// ---- Reading the due index in pages (review M-k) ----
+
+test('the due index is read in pages, each from where the last ended, so rows that stay in it do not hide the rows after them', async () => {
+  const { store } = setup();
+  for (let i = 0; i < 5; i++) await recordPurchase(store, `u${i}`, purchase(`cs_${i}`, 50, later(i * 1_000)), later(i * 1_000));
+  const at = new Date('2027-12-03T00:00:00.000Z');
+  const first = await expiredLots(store, at, 2);
+  assert.deepEqual(first.items.map((lot: any) => lot.id), ['cs_0', 'cs_1']);
+  const second = await expiredLots(store, at, 2, first.next);
+  assert.deepEqual(second.items.map((lot: any) => lot.id), ['cs_2', 'cs_3']);
+  const third = await expiredLots(store, at, 2, second.next);
+  assert.deepEqual([third.items.map((lot: any) => lot.id), third.next], [['cs_4'], null]);
 });

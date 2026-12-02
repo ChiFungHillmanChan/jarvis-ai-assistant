@@ -1,5 +1,6 @@
 import {
-  planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRelease, planReserve, planSettle, planSweep,
+  planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRelease, planReleaseRecorded,
+  planReserve, planSettle, planSweep,
 } from './credits';
 import type {
   CreditState, Deduction, DisputeEvent, DisputeRecord, DisputeStatus, Flag, HistoryEntry, Lot, Mutation, Notice, Purchase,
@@ -44,6 +45,8 @@ export interface CreditStore {
   table: string;
   /** Called after a write that raised flags, with ids and amounts only. */
   onFlags?: (flags: Flag[]) => void;
+  /** Called when DynamoDB refused a write for a reason that is not a lost race. No ids, amounts or content. */
+  onRejected?: (items: RejectedItem[]) => void;
   /** Waits between attempts; replaced in tests. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -61,12 +64,67 @@ const paymentPk = (paymentIntentId: string): string => `pi#${paymentIntentId}`;
 const lotSk = (lotId: string): string => `a#lot#${lotId}`;
 const reservationSk = (requestId: string): string => `a#res#${requestId}`;
 
+/** Too many writers kept changing the user's rows first. The change was not made; trying again later may work. */
 export class CreditBusyError extends Error {
   constructor() { super('credit_busy'); this.name = 'CreditBusyError'; }
 }
 
-const isCanceled = (error: unknown): boolean =>
-  typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'TransactionCanceledException';
+/** One write of a refused transaction: its place, what it was, and DynamoDB's reason code. */
+export interface RejectedItem { index: number; op: string; table: string; code: string; extra: boolean }
+
+/**
+ * DynamoDB refused a change for a reason that trying again from a fresh read would not cure: a condition other
+ * than the account version failed, or the write was throttled or invalid. Nothing was written.
+ */
+export class CreditWriteRejectedError extends Error {
+  readonly items: RejectedItem[];
+  constructor(items: RejectedItem[]) {
+    super('credit_write_rejected');
+    this.name = 'CreditWriteRejectedError';
+    this.items = items;
+  }
+  /** True when every refused write is one the caller added, refused by its own condition. */
+  get extraOnly(): boolean {
+    return this.items.length > 0 && this.items.every(item => item.extra && item.code === 'ConditionalCheckFailed');
+  }
+}
+
+/** DynamoDB's limit on the writes of one transaction. */
+export const MAX_TRANSACTION_ITEMS = 100;
+
+/**
+ * A change needs more writes than one DynamoDB transaction can hold (100). It can never be written as planned,
+ * so it is refused at once instead of being tried again.
+ */
+export class CreditTooLargeError extends Error {
+  readonly writes: number;
+  constructor(writes: number) {
+    super(`credit change needs ${writes} writes; one transaction holds ${MAX_TRANSACTION_ITEMS}`);
+    this.name = 'CreditTooLargeError';
+    this.writes = writes;
+  }
+}
+
+const errorName = (error: unknown): unknown => (typeof error === 'object' && error !== null ? (error as { name?: unknown }).name : undefined);
+const isCanceled = (error: unknown): boolean => errorName(error) === 'TransactionCanceledException';
+const isConditionFailed = (error: unknown): boolean => errorName(error) === 'ConditionalCheckFailedException';
+
+/**
+ * Why DynamoDB cancelled a transaction: one code per write, in the order the writes were sent ('None' for a
+ * write that was not the cause). Null when the error is not a cancelled transaction; empty when no reasons came.
+ */
+function cancellationCodes(error: unknown): string[] | null {
+  if (!isCanceled(error)) return null;
+  const reasons = (error as { CancellationReasons?: unknown }).CancellationReasons;
+  return Array.isArray(reasons) ? reasons.map(reason => String((reason as { Code?: unknown } | null)?.Code ?? 'None')) : [];
+}
+
+/**
+ * True when a cancelled change is worth making again from a fresh read: the account row's version check failed
+ * (the account row is always the first write), so another writer changed the user's rows first, or DynamoDB
+ * reports a conflict with another transaction running at the same moment. Any other reason would fail again.
+ */
+const lostRace = (codes: string[]): boolean => codes[0] === 'ConditionalCheckFailed' || codes.includes('TransactionConflict');
 
 function lotFromRow(row: Row): Lot {
   return {
@@ -171,6 +229,10 @@ export interface Planned<T> {
  * Reads the user's state, asks `plan` what to write, and writes it in one transaction. When another writer
  * changed the user's rows in between, the transaction is cancelled and the whole step runs again from a new read,
  * so `plan` must give the same answer for work that is already done (every planner in credits.ts does).
+ *
+ * Only a lost race is tried again. A transaction cancelled for any other reason throws CreditWriteRejectedError
+ * at once, and a change too large for one transaction throws CreditTooLargeError before anything is sent.
+ * CreditBusyError means only that the races kept being lost.
  */
 export async function mutate<T>(store: CreditStore, userId: string, plan: (state: CreditState) => Planned<T> | Promise<Planned<T>>): Promise<T> {
   const sleep = store.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
@@ -180,18 +242,33 @@ export async function mutate<T>(store: CreditStore, userId: string, plan: (state
     const state = await loadState(store, userId);
     const planned = await plan(state);
     if (!planned.mutation) return planned.result;
-    const items = [...mutationItems(store.table, userId, state.version, planned.mutation), ...(planned.extra ?? [])];
-    if (items.length > 100) throw new Error('credit mutation exceeds one transaction');
+    const own = mutationItems(store.table, userId, state.version, planned.mutation);
+    const items = [...own, ...(planned.extra ?? [])];
+    if (items.length > MAX_TRANSACTION_ITEMS) throw new CreditTooLargeError(items.length);
     try {
       await store.db.transact({ TransactItems: items });
     } catch (error) {
-      if (isCanceled(error)) continue;
-      throw error;
+      const codes = cancellationCodes(error);
+      if (codes === null) throw error;
+      if (lostRace(codes)) continue;
+      const rejected = rejectedItems(items, codes, own.length);
+      store.onRejected?.(rejected);
+      throw new CreditWriteRejectedError(rejected);
     }
     if (planned.mutation.flags.length > 0) store.onFlags?.(planned.mutation.flags);
     return planned.result;
   }
   throw new CreditBusyError();
+}
+
+/** The writes DynamoDB named as the cause; when it gave no reasons at all, every write, marked Unknown. Kinds, tables and codes only. */
+function rejectedItems(items: TransactItem[], codes: string[], ownCount: number): RejectedItem[] {
+  return items
+    .map((item, index) => {
+      const [op, input] = Object.entries(item)[0] as [string, Row];
+      return { index, op, table: String(input.TableName), code: codes[index] ?? 'Unknown', extra: index >= ownCount };
+    })
+    .filter(item => item.code !== 'None');
 }
 
 const readRow = async (store: CreditStore, pk: string, sk: string): Promise<Row | undefined> =>
@@ -230,18 +307,30 @@ export function releaseCredit(store: CreditStore, userId: string, requestId: str
 /**
  * Resolves a stale hold. `estimate` gives the amount to charge and the writes that record it, from the hold's
  * own metadata. Null when the hold is gone or not stale.
+ *
+ * When those writes are refused by their own condition, the request's usage row exists already. The request is
+ * then not charged again: the hold is released without them, the founder is flagged, and the answer is
+ * 'released'. Without this such a hold could never be resolved, and its lot could never expire.
  */
-export function sweepReservation(
+export async function sweepReservation(
   store: CreditStore, userId: string, requestId: string, now: Date,
   estimate: (reservation: Reservation) => { billedMicros: number; absorbedMaxMicros: number; extra: (split: Split) => TransactItem[] },
-): Promise<Split | null> {
-  return mutate<Split | null>(store, userId, state => {
-    const reservation = state.reservations.find(r => r.requestId === requestId);
-    if (!reservation) return { mutation: null, result: null };
-    const { billedMicros, absorbedMaxMicros, extra } = estimate(reservation);
-    const planned = planSweep(state, requestId, billedMicros, absorbedMaxMicros, now);
-    if (!planned) return { mutation: null, result: null };
-    return { mutation: planned.mutation, result: planned.split, extra: extra(planned.split) };
+): Promise<Split | 'released' | null> {
+  try {
+    return await mutate<Split | null>(store, userId, state => {
+      const reservation = state.reservations.find(r => r.requestId === requestId);
+      if (!reservation) return { mutation: null, result: null };
+      const { billedMicros, absorbedMaxMicros, extra } = estimate(reservation);
+      const planned = planSweep(state, requestId, billedMicros, absorbedMaxMicros, now);
+      if (!planned) return { mutation: null, result: null };
+      return { mutation: planned.mutation, result: planned.split, extra: extra(planned.split) };
+    });
+  } catch (error) {
+    if (!(error instanceof CreditWriteRejectedError) || !error.extraOnly) throw error;
+  }
+  return mutate<'released' | null>(store, userId, state => {
+    const mutation = planReleaseRecorded(state, requestId, now);
+    return { mutation, result: mutation ? 'released' : null };
   });
 }
 
@@ -297,12 +386,24 @@ export function closeDispute(store: CreditStore, userId: string, event: DisputeE
   });
 }
 
-/** Zeroes the user's expired lots. False when none needed it. */
-export function expireLots(store: CreditStore, userId: string, now: Date): Promise<boolean> {
-  return mutate<boolean>(store, userId, state => {
-    const mutation = planExpiry(state, now);
-    return { mutation, result: mutation !== null };
-  });
+/** A run stops after this many of one user's lots; the next run carries on. */
+const MAX_EXPIRY_PASSES = 500;
+
+/**
+ * Zeroes the user's expired lots and returns how many. Each lot is its own transaction, so any number of
+ * expired lots fits; a failure part of the way leaves the lots already done as they are.
+ */
+export async function expireLots(store: CreditStore, userId: string, now: Date): Promise<number> {
+  let expired = 0;
+  while (expired < MAX_EXPIRY_PASSES) {
+    const done = await mutate<boolean>(store, userId, state => {
+      const mutation = planExpiry(state, now);
+      return { mutation, result: mutation !== null };
+    });
+    if (!done) break;
+    expired++;
+  }
+  return expired;
 }
 
 /** The user and lot a payment belongs to, or null when JARVIS has no lot for it. */
@@ -329,7 +430,8 @@ export async function holdPending(store: CreditStore, paymentIntentId: string, p
     ] });
     return true;
   } catch (error) {
-    if (isCanceled(error)) return false;
+    // Only the lot's presence means "apply it directly". Anything else is an error, and Stripe sends the event again.
+    if (cancellationCodes(error)?.[0] === 'ConditionalCheckFailed') return false;
     throw error;
   }
 }
@@ -396,9 +498,15 @@ export async function readRefund(store: CreditStore, userId: string, refundId: s
 }
 
 export interface Due { userId: string; id: string }
+/** One page of the due index. `next` is where the following page starts; null when this was the last. */
+export interface DuePage { items: Due[]; next: Row | null }
 
-/** Rows of one kind in the due index up to a time: lots by expiry, holds by creation. Read from the index, so each is checked again before it is acted on. */
-async function due(store: CreditStore, kind: 'lot' | 'res', upTo: string, limit: number): Promise<Due[]> {
+/**
+ * Rows of one kind in the due index up to a time: lots by expiry, holds by creation. Read from the index, so
+ * each is checked again before it is acted on. A row that cannot be dealt with stays in the index, so a caller
+ * that must get past it reads on from `next` instead of reading the first page again.
+ */
+async function due(store: CreditStore, kind: 'lot' | 'res', upTo: string, limit: number, from: Row | null): Promise<DuePage> {
   const page = await store.db.query({
     TableName: store.table,
     IndexName: DUE_INDEX,
@@ -406,12 +514,16 @@ async function due(store: CreditStore, kind: 'lot' | 'res', upTo: string, limit:
     ExpressionAttributeNames: { '#due': 'due', '#at': 'dueAt' },
     ExpressionAttributeValues: { ':kind': kind, ':upTo': upTo },
     Limit: limit,
+    ...(from ? { ExclusiveStartKey: from } : {}),
   });
   const prefix = kind === 'lot' ? 'a#lot#' : 'a#res#';
-  return (page.Items ?? []).map(row => ({ userId: String(row.pk).slice('user#'.length), id: String(row.sk).slice(prefix.length) }));
+  return {
+    items: (page.Items ?? []).map(row => ({ userId: String(row.pk).slice('user#'.length), id: String(row.sk).slice(prefix.length) })),
+    next: page.LastEvaluatedKey ?? null,
+  };
 }
 
 /** Lots with credit left whose expiry has passed. */
-export const expiredLots = (store: CreditStore, now: Date, limit: number): Promise<Due[]> => due(store, 'lot', now.toISOString(), limit);
+export const expiredLots = (store: CreditStore, now: Date, limit: number, from: Row | null = null): Promise<DuePage> => due(store, 'lot', now.toISOString(), limit, from);
 /** Holds created at or before the given time. */
-export const reservationsBefore = (store: CreditStore, before: Date, limit: number): Promise<Due[]> => due(store, 'res', before.toISOString(), limit);
+export const reservationsBefore = (store: CreditStore, before: Date, limit: number, from: Row | null = null): Promise<DuePage> => due(store, 'res', before.toISOString(), limit, from);

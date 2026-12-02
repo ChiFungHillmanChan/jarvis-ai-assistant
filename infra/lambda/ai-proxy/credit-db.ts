@@ -1,6 +1,6 @@
 import { DeleteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import type { CreditStore, Db } from './credit-store';
-import { writeCreditFlagMetric } from './log';
+import { writeCreditFlagMetric, writeCreditRejectedLog } from './log';
 
 /** The credit ledger's calls on a DynamoDB document client. */
 export function creditDb(client: { send(command: any): Promise<any> }): Db {
@@ -13,7 +13,10 @@ export function creditDb(client: { send(command: any): Promise<any> }): Db {
   };
 }
 
-/** The ledger on the given table; every flag it raises also becomes a metric, which the founder's alarm watches. */
+/**
+ * The ledger on the given table. Every flag it raises also becomes a metric, which the founder's alarm watches,
+ * and every write DynamoDB refused for a reason other than a lost race is logged.
+ */
 export function creditStore(client: { send(command: any): Promise<any> }, table: string, env: string): CreditStore {
-  return { db: creditDb(client), table, onFlags: flags => { for (const flag of flags) writeCreditFlagMetric(flag, env); } };
+  return { db: creditDb(client), table, onFlags: flags => { for (const flag of flags) writeCreditFlagMetric(flag, env); }, onRejected: writeCreditRejectedLog };
 }

@@ -4,8 +4,8 @@ import { loadTs } from '../../test-support/load-ts.cjs';
 
 const {
   EMPTY_STATE, STALE_RESERVATION_MS, addMonths, admit, balanceMicros, formatHkd, formatRate, hkdCentsToMicros, isExpired, lotStatus,
-  microsToHkdCents, planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRelease, planReserve, planSettle,
-  planSweep, spendOrder, spendableMicros,
+  microsToHkdCents, planDisputeClosed, planDisputeOpened, planExpiry, planPurchase, planRefund, planRefundFailed, planRelease,
+  planReleaseRecorded, planReserve, planSettle, planSweep, spendOrder, spendableMicros,
   beyondHold, holdBesideAllowance, lotRateE4, refundStep, refundTakeable, shortOfHold,
 } = loadTs('lambda/ai-proxy/credits.ts');
 
@@ -99,6 +99,22 @@ test('the daily job zeroes an expired lot once and writes one audit line and one
   const after = apply(state, mutation);
   assert.equal(lotOf(after, 'cs_new').remainingMicros, 12_820_512, 'the other lot is untouched');
   assert.equal(planExpiry(after, at), null, 'a second run writes nothing');
+});
+
+test('expiry zeroes one lot per call, the earliest expiry first, so each write stays small however many lots have expired', () => {
+  let state = buy(EMPTY_STATE, 'cs_second', 50, later(1_000));
+  state = buy(state, 'cs_first', 50, now);
+  state = buy(state, 'cs_third', 100, later(2_000));
+  state = buy(state, 'cs_live', 50, later(40 * 86_400_000));
+  const at = new Date('2027-12-03T00:00:00.000Z');
+  const order: string[] = [];
+  for (let mutation = planExpiry(state, at); mutation; mutation = planExpiry(state, at)) {
+    assert.deepEqual([mutation.lots.length, mutation.history.length, mutation.notices.length], [1, 1, 1]);
+    order.push(mutation.lots[0].lotId);
+    state = apply(state, mutation);
+  }
+  assert.deepEqual(order, ['cs_first', 'cs_second', 'cs_third']);
+  assert.deepEqual(state.lots.map((lot: any) => [lot.lotId, lot.remainingMicros, lot.expiredMicros]), [['cs_second', 0, 6_410_256], ['cs_first', 0, 6_410_256], ['cs_third', 0, 12_820_512], ['cs_live', 6_410_256, 0]]);
 });
 
 test('an expired lot that a request in flight still holds is left for the next run', () => {
@@ -778,6 +794,20 @@ test('a stale reservation is resolved by the sweep with an estimate and flagged;
   assert.equal(planSweep(after, 'r1', 1_000, 15_000, at), null);
 });
 
+test('a stale hold whose request is already recorded is released whole, uncharged and flagged; a fresh or unknown one is left alone', () => {
+  let state = buy(EMPTY_STATE, 'cs_a', 50);
+  state = apply(state, planReserve(state, request({ lotMicros: 500_000 }), now).mutation);
+  assert.equal(planReleaseRecorded(state, 'r1', later(STALE_RESERVATION_MS - 1)), null);
+  assert.equal(planReleaseRecorded(state, 'nope', later(STALE_RESERVATION_MS)), null);
+  const at = later(STALE_RESERVATION_MS);
+  const mutation = planReleaseRecorded(state, 'r1', at);
+  assert.deepEqual([mutation.release, mutation.lots, mutation.history, mutation.notices, mutation.debtMicros], [['r1'], [], [], [], 0]);
+  assert.deepEqual(mutation.flags, [{ kind: 'hold_already_recorded', ref: 'r1', at: at.toISOString(), details: { requestId: 'r1', heldMicros: 500_000, createdAt: now.toISOString() } }]);
+  const after = apply(state, mutation);
+  assert.deepEqual([after.reservations, after.lots[0].remainingMicros], [[], 6_410_256]);
+  assert.equal(planReleaseRecorded(after, 'r1', at), null);
+});
+
 test('no planner changes the state it was given', () => {
   const state = buy(buy(EMPTY_STATE, 'cs_a', 50), 'cs_b', 50, later(1_000));
   const held = apply(state, planReserve(state, request({ lotMicros: 7_000_000 }), later(2_000)).mutation);
@@ -788,6 +818,8 @@ test('no planner changes the state it was given', () => {
   planDisputeOpened(held, { disputeId: 'dp_1', lotId: 'cs_a', hkdCents: 5_000 }, null, later(3_000));
   planDisputeClosed(held, { disputeId: 'dp_1', lotId: 'cs_a', hkdCents: 5_000, outcome: 'lost' }, null, false, later(3_000));
   planExpiry(held, new Date('2029-01-01T00:00:00.000Z'));
+  planReleaseRecorded(held, 'r1', new Date('2029-01-01T00:00:00.000Z'));
+  planSweep(held, 'r1', 1_000, 15_000, new Date('2029-01-01T00:00:00.000Z'));
   planPurchase(held, { lotId: 'cs_c', paymentIntentId: null, hkdPaidCents: 5_000, rateE4: RATE, purchasedAt: now.toISOString(), expiryMonths: 12 }, now);
   assert.equal(JSON.stringify(held), frozen);
 });

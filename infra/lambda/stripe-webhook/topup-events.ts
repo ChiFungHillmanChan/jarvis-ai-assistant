@@ -1,6 +1,7 @@
 import type Stripe from 'stripe';
 import {
-  applyRefund, clearPending, closeDispute, failRefund, findLot, holdPending, openDispute, pendingFor, putFlag, recordPurchase,
+  CreditTooLargeError, applyRefund, clearPending, closeDispute, failRefund, findLot, holdPending, openDispute, pendingFor, putFlag,
+  recordPurchase,
 } from '../ai-proxy/credit-store';
 import type { CreditStore, Pending } from '../ai-proxy/credit-store';
 import { lotRateE4, refundStep } from '../ai-proxy/credits';
@@ -17,17 +18,29 @@ import { credits, topUpConfig, topUpPrices } from '../stripe-checkout/topup-conf
  * with the others: the ledger applies a session, a refund id and a dispute id at most once.
  *
  * A failure throws, so the webhook answers non-2xx and Stripe sends the event again. Something that will never
- * succeed (a paid session that matches no pack) is recorded as a flag for the founder and acknowledged.
+ * succeed (a paid session that matches no pack, a change too large for one database transaction) is recorded as
+ * a flag for the founder and acknowledged.
  */
 
 const flag = (kind: FlagKind, ref: string, at: Date, details: Flag['details']): Flag => ({ kind, ref, at: at.toISOString(), details });
 
-/** Applies an event to the lot it belongs to. */
+/**
+ * Applies an event to the lot it belongs to.
+ *
+ * A refund or lost dispute that would have to take credit from more lots than one database transaction can
+ * write (about 45) can never be applied as it is, however often Stripe sends it. Nothing is changed, the
+ * founder is flagged and the event is acknowledged: the founder settles it by hand.
+ */
 async function apply(store: CreditStore, target: { userId: string; lotId: string }, pending: Pending, now: Date): Promise<void> {
   const { userId, lotId } = target;
-  if (pending.kind === 'refund') await applyRefund(store, userId, { refundId: pending.id, kind: 'refund', lotId, hkdCents: pending.hkdCents }, now);
-  else if (pending.kind === 'dispute_opened') await openDispute(store, userId, { disputeId: pending.id, lotId, hkdCents: pending.hkdCents }, now);
-  else await closeDispute(store, userId, { disputeId: pending.id, lotId, hkdCents: pending.hkdCents, outcome: pending.outcome }, now);
+  try {
+    if (pending.kind === 'refund') await applyRefund(store, userId, { refundId: pending.id, kind: 'refund', lotId, hkdCents: pending.hkdCents }, now);
+    else if (pending.kind === 'dispute_opened') await openDispute(store, userId, { disputeId: pending.id, lotId, hkdCents: pending.hkdCents }, now);
+    else await closeDispute(store, userId, { disputeId: pending.id, lotId, hkdCents: pending.hkdCents, outcome: pending.outcome }, now);
+  } catch (error) {
+    if (!(error instanceof CreditTooLargeError)) throw error;
+    await putFlag(store, userId, flag('change_too_large', pending.id, now, { kind: pending.kind, id: pending.id, lotId, hkdCents: pending.hkdCents, writes: error.writes }));
+  }
 }
 
 /**

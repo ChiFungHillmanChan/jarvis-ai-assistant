@@ -352,6 +352,30 @@ test('a ledger failure answers non-2xx so Stripe retries, and the retry finishes
   assert.deepEqual(rows(h, 'pending#', 'pi#pi_cs_a'), []);
 });
 
+// ---- A change too large for one database transaction (review M-i) ----
+
+test('a refund that would have to take credit from more lots than one transaction can write changes nothing, is flagged for the founder and is acknowledged', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  // The refunded lot is spent, and the user has sixty other lots with US$0.10 left on each.
+  const spent = h.ledger.item(TABLE, { pk: 'user#user_fixture', sk: 'a#lot#cs_a' });
+  h.ledger.seed(TABLE, { ...spent, remainingMicros: 0 });
+  for (let i = 0; i < 60; i++) {
+    const lotId = `cs_x${String(i).padStart(2, '0')}`;
+    h.ledger.seed(TABLE, { ...spent, sk: `a#lot#${lotId}`, lotId, paymentIntentId: `pi_${lotId}`, remainingMicros: 100_000 });
+  }
+  const before = JSON.stringify(h.ledger.all(TABLE));
+  assert.equal((await send(h, 'refund.created', refund('re_big', 'cs_a', 5_000))).statusCode, 200);
+  const after = h.ledger.all(TABLE);
+  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref, row.userId, row.details]), [['change_too_large', 're_big', 'user_fixture', { kind: 'refund', id: 're_big', lotId: 'cs_a', hkdCents: 5_000, writes: 127 }]]);
+  assert.equal(JSON.stringify(after.filter((row: any) => row.pk !== '#flag')), before, 'no lot, debt, record or notice changed');
+  // A lost dispute of that size is refused the same way: the user stays suspended until the founder has dealt with it.
+  await send(h, 'charge.dispute.created', dispute('dp_big', 'cs_a', 5_000, 'needs_response'));
+  assert.equal((await send(h, 'charge.dispute.closed', dispute('dp_big', 'cs_a', 5_000, 'lost'))).statusCode, 200);
+  assert.deepEqual((await state(h)).disputes, ['dp_big']);
+  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref]).sort(), [['change_too_large', 'dp_big'], ['change_too_large', 're_big'], ['dispute_opened', 'dp_big']]);
+});
+
 test('top-up events write no user data to the log, and subscription events are still handled as before', async () => {
   const h = setup();
   session(h, 'cs_a', 50); await paid(h, 'cs_a');

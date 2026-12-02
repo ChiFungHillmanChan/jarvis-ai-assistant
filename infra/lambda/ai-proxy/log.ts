@@ -74,3 +74,12 @@ export function writeCreditFlagMetric(flag: { kind: string; ref: string }, env: 
     ref: flag.ref,
   }));
 }
+
+/**
+ * A change to the credit ledger that DynamoDB refused for a reason other than a lost race. For each refused
+ * write: its place in the transaction, its kind, its table and DynamoDB's reason code. No user id, no row key,
+ * no amount and no content.
+ */
+export function writeCreditRejectedLog(items: { index: number; op: string; table: string; code: string }[]): void {
+  console.log(JSON.stringify({ event: 'credit_write_rejected', items: items.map(({ index, op, table, code }) => ({ index, op, table, code })) }));
+}
