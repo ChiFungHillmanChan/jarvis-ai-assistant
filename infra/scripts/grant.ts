@@ -6,14 +6,16 @@
 //   Options: --env sandbox|dev|prod (default sandbox), --profile <aws profile> (default jarvis-deploy)
 //
 // Run from infra/ with Node 24, after `npm ci` in lambda/me (the AWS SDK is loaded from there).
-// A write is always shown first and happens only after typing "yes". A grant row holds the Cognito
-// user id and grant facts only: the email is used to find the user and is never stored.
+// A write is always shown first, with the state of the Cognito account, and happens only after typing
+// "yes" (for --env prod: the word "prod"). Any other answer, or a closed stdin, writes nothing and exits 1.
+// A disabled account is never given a grant. A grant row holds the Cognito user id and grant facts only:
+// the email is used to find the user and is never stored.
 
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
-import { createInterface } from 'node:readline/promises';
+import { createInterface } from 'node:readline';
 
 export const USAGE = `Usage:
   node scripts/grant.ts list   <email-or-userId>
@@ -22,7 +24,8 @@ export const USAGE = `Usage:
 Options:
   --env sandbox|dev|prod   default sandbox
   --profile <aws profile>  default jarvis-deploy
---usd is billed US dollars, above 0 and at most 100, with up to 6 decimals. --days is 1 to 366.`;
+--usd is billed US dollars, above 0 and at most 100, with up to 6 decimals. --days is 1 to 366.
+A write asks for the word yes first; with --env prod it asks for the word prod.`;
 
 const ENVS = ['sandbox', 'dev', 'prod'];
 const TYPES = ['trial', 'complimentary_pro'];
@@ -112,7 +115,16 @@ export function grantItem(userId: string, grant: { type: string; creditMicros: n
   };
 }
 
-export interface FoundUser { userId: string; email: string | null; username?: string }
+export interface FoundUser {
+  userId: string;
+  email: string | null;
+  username?: string;
+  /** Cognito UserStatus, e.g. CONFIRMED or EXTERNAL_PROVIDER. */
+  status: string | null;
+  enabled: boolean;
+  /** Provider names from the account's identities attribute, e.g. Google. */
+  providers: string[];
+}
 
 /** Everything the commands touch. The real one talks to AWS; tests pass a fake. */
 export interface Io {
@@ -122,8 +134,8 @@ export interface Io {
   get(input: Record<string, unknown>): Promise<GrantRow | undefined>;
   put(input: Record<string, unknown>): Promise<void>;
   update(input: Record<string, unknown>): Promise<void>;
-  /** True only when the person typed yes. */
-  confirm(question: string): Promise<boolean>;
+  /** The line the person typed at the question, or null when stdin closed before an answer. */
+  ask(question: string): Promise<string | null>;
   print(line: string): void;
   now(): Date;
   id(): string;
@@ -142,6 +154,22 @@ function stateOf(grant: GrantRow, now: Date): string {
 const describe = (grant: GrantRow, now: Date): string =>
   `  ${grant.grantId}  ${stateOf(grant, now)}  ${grant.type}  ${usd(grant.creditMicros)}  ${grant.validFrom} to ${grant.validUntil}  made by ${grant.createdBy ?? 'unknown'}${grant.revokedAt ? `  revoked ${grant.revokedAt}` : ''}`;
 
+/** An account that signs in only through an outside provider (Google) has the status EXTERNAL_PROVIDER. */
+function account(user: FoundUser): string {
+  const external = user.status === 'EXTERNAL_PROVIDER';
+  const providers = user.providers.length > 0 ? ` (${external ? '' : 'linked sign-in: '}${user.providers.join(', ')})` : '';
+  return `status ${user.status ?? 'unknown'}, enabled ${user.enabled ? 'yes' : 'NO'}, external-provider identity ${external ? 'yes' : 'no'}${providers}`;
+}
+
+/** A write happens only on the exact word: yes, or the env's own name for prod so a prod write is never a reflex. */
+async function confirmed(io: Io, env: string, question: string): Promise<boolean> {
+  const word = env === 'prod' ? 'prod' : 'yes';
+  const answer = await io.ask(`${question} Type ${word} to continue: `);
+  if (answer !== null && answer.trim() === word) return true;
+  io.print('Nothing was written.');
+  return false;
+}
+
 async function resolveUser(target: string, io: Io): Promise<FoundUser | null> {
   const found = await io.users(target.includes('@') ? `email = "${target}"` : `sub = "${target}"`);
   if (found.length === 1) return found[0];
@@ -149,7 +177,7 @@ async function resolveUser(target: string, io: Io): Promise<FoundUser | null> {
     io.print(`No user matches ${target} in this env's user pool.`);
   } else {
     io.print(`More than one user matches ${target}. Run again with one of these user ids:`);
-    for (const user of found) io.print(`  ${user.userId}  ${user.username ?? ''}`);
+    for (const user of found) io.print(`  ${user.userId}  ${user.username ?? ''}  ${account(user)}`);
   }
   return null;
 }
@@ -166,6 +194,7 @@ export async function run(args: Args, io: Io): Promise<number> {
   if (!user) return 1;
   const now = io.now();
   io.print(`User ${user.userId}${user.email ? ` (${user.email})` : ''}, env ${args.env}, table ${table}`);
+  io.print(`Cognito account: ${account(user)}`);
 
   if (args.command === 'revoke') {
     const key = { userId: user.userId, grantId: args.grantId };
@@ -174,7 +203,7 @@ export async function run(args: Args, io: Io): Promise<number> {
     if (grant.revokedAt) { io.print(`Grant ${args.grantId} was already revoked at ${grant.revokedAt}.`); return 1; }
     io.print('This grant will be marked revoked (the row is kept, so the user never gets another automatic trial):');
     io.print(describe(grant, now));
-    if (!(await io.confirm(`Revoke ${args.grantId} in ${table}?`))) { io.print('Nothing was written.'); return 1; }
+    if (!(await confirmed(io, args.env, `Revoke ${args.grantId} in ${table}?`))) return 1;
     await io.update({
       TableName: table,
       Key: key,
@@ -194,6 +223,10 @@ export async function run(args: Args, io: Io): Promise<number> {
     return 0;
   }
 
+  if (!user.enabled) {
+    io.print('This Cognito account is disabled, so it cannot sign in and is not given a grant. Nothing was written.');
+    return 1;
+  }
   const item = grantItem(user.userId, args, now, io.id());
   for (const grant of grants.filter(g => stateOf(g, now) === 'active')) {
     io.print(`Note: this user has an active grant, and the newest grant wins, so the new one will take over from it:`);
@@ -201,10 +234,33 @@ export async function run(args: Args, io: Io): Promise<number> {
   }
   io.print(`This row will be written to ${table} (${usd(item.creditMicros)} of billed usage, ${args.days} days):`);
   io.print(JSON.stringify(item, null, 2));
-  if (!(await io.confirm(`Write this grant to ${table}?`))) { io.print('Nothing was written.'); return 1; }
+  if (!(await confirmed(io, args.env, `Write this grant to ${table}?`))) return 1;
   await io.put({ TableName: table, Item: item, ConditionExpression: 'attribute_not_exists(userId)' });
   io.print(`Created ${item.grantId}.`);
   return 0;
+}
+
+/**
+ * Shows the prompt and resolves with the line typed, or with null when the input closes first (stdin closed,
+ * or piped from something that ended). Without this a closed stdin would end the process silently with exit 0.
+ */
+export function askLine(input: NodeJS.ReadableStream, output: NodeJS.WritableStream, prompt: string): Promise<string | null> {
+  return new Promise(resolve => {
+    const rl = createInterface({ input, output });
+    let answer: string | null = null;
+    rl.once('close', () => resolve(answer));
+    rl.question(prompt, line => { answer = line; rl.close(); });
+  });
+}
+
+/** Provider names of a Cognito identities attribute (a JSON array); none when it is absent or unreadable. */
+function providersOf(identities: string | undefined): string[] {
+  try {
+    const list: unknown = JSON.parse(identities ?? '[]');
+    return Array.isArray(list) ? list.map(entry => String((entry as { providerName?: unknown } | null)?.providerName ?? 'unknown')) : [];
+  } catch {
+    return ['unreadable'];
+  }
 }
 
 /** The real client. Uses only the named profile: credentials in environment variables are ignored. */
@@ -237,7 +293,11 @@ function awsIo(args: Common): Io {
     async users(filter) {
       const out = await cognito.send(new cognitoSdk.ListUsersCommand({ UserPoolId: poolId ?? await userPoolId(), Filter: filter, Limit: 10 }));
       const attribute = (user: { Attributes?: { Name?: string; Value?: string }[] }, name: string) => user.Attributes?.find(a => a.Name === name)?.Value;
-      return (out.Users ?? []).map((user: any) => ({ userId: attribute(user, 'sub') ?? '', email: attribute(user, 'email') ?? null, username: user.Username }));
+      return (out.Users ?? []).map((user: any) => ({
+        userId: attribute(user, 'sub') ?? '', email: attribute(user, 'email') ?? null, username: user.Username,
+        // Anything but an explicit true counts as disabled.
+        status: user.UserStatus ?? null, enabled: user.Enabled === true, providers: providersOf(attribute(user, 'identities')),
+      }));
     },
     async query(input) {
       const items: GrantRow[] = [];
@@ -252,10 +312,7 @@ function awsIo(args: Common): Io {
     get: async input => (await ddb.send(new GetCommand(input))).Item,
     put: async input => { await ddb.send(new PutCommand(input)); },
     update: async input => { await ddb.send(new UpdateCommand(input)); },
-    async confirm(question) {
-      const rl = createInterface({ input: process.stdin, output: process.stdout });
-      try { return (await rl.question(`${question} Type yes to continue: `)).trim() === 'yes'; } finally { rl.close(); }
-    },
+    ask: question => askLine(process.stdin, process.stdout, question),
     print: line => console.log(line),
     now: () => new Date(),
     id: () => randomBytes(2).toString('hex'),

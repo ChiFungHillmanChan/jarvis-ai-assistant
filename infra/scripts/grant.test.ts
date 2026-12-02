@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadTs } from '../test-support/load-ts.cjs';
-import { parseArgs, grantItem, run } from './grant.ts';
+import { PassThrough } from 'node:stream';
+import { parseArgs, grantItem, run, askLine } from './grant.ts';
 
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
 const { activeGrant, resolvePlan } = loadTs('lambda/ai-proxy/entitlement.ts');
@@ -71,16 +72,19 @@ test('a created grant is exactly the row the proxy reads, marked as made by the 
 
 // ---- the commands, against a fake client ----
 
+const USER = { userId: SUB, email: EMAIL, username: SUB, status: 'CONFIRMED', enabled: true, providers: [] as string[] };
+
 function fake(over: Record<string, any> = {}) {
   const calls: any = { users: [], query: [], get: [], put: [], update: [], asked: [], out: [] };
   const rows: any[] = over.rows ?? [];
   const io: any = {
-    users: async (filter: string) => { calls.users.push(filter); return over.users ?? [{ userId: SUB, email: EMAIL }]; },
+    users: async (filter: string) => { calls.users.push(filter); return over.users ?? [USER]; },
     query: async (input: any) => { calls.query.push(input); return rows.filter(r => r.userId === input.ExpressionAttributeValues[':u']); },
     get: async (input: any) => { calls.get.push(input); return rows.find(r => r.userId === input.Key.userId && r.grantId === input.Key.grantId); },
     put: async (input: any) => { calls.put.push(input); },
     update: async (input: any) => { calls.update.push(input); },
-    confirm: async (question: string) => { calls.asked.push(question); return over.answer ?? true; },
+    // What the person types at the question; null means stdin was closed before an answer.
+    ask: async (question: string) => { calls.asked.push(question); return 'answer' in over ? over.answer : 'yes'; },
     print: (line: string) => { calls.out.push(line); },
     now: () => NOW,
     id: () => 'ab12',
@@ -105,20 +109,106 @@ test('create resolves the email to the Cognito user id, shows the row, and write
   assert.ok(!JSON.stringify(calls.put).includes(EMAIL));
 });
 
-test('anything but a yes writes nothing', async () => {
+test('anything but the exact word yes writes nothing, exits non-zero and says so', async () => {
   for (const line of [`create ${EMAIL} --type trial --usd 1 --days 30`, `revoke ${EMAIL} g1`]) {
-    const { io, calls, text } = fake({ answer: false, rows: [{ userId: SUB, grantId: 'g1', type: 'trial', creditMicros: 1, validFrom: 'a', validUntil: 'b', createdAt: 'a' }] });
-    assert.equal(await run(args(line), io), 1, line);
-    assert.equal(calls.asked.length, 1, line);
-    assert.equal(writes(calls), 0, line);
-    assert.ok(text().includes('Nothing was written'), line);
+    // null is a closed stdin: no answer was ever given.
+    for (const answer of [null, '', 'y', 'Y', 'YES', 'Yes', 'no', 'yes please', 'prod', 'sandbox']) {
+      const { io, calls, text } = fake({ answer, rows: [{ userId: SUB, grantId: 'g1', type: 'trial', creditMicros: 1, validFrom: 'a', validUntil: 'b', createdAt: 'a' }] });
+      assert.equal(await run(args(line), io), 1, `${line} / ${answer}`);
+      assert.equal(calls.asked.length, 1, line);
+      assert.match(calls.asked[0], /Type yes to continue/);
+      assert.equal(writes(calls), 0, `${line} / ${answer}`);
+      assert.ok(text().includes('Nothing was written'), `${line} / ${answer}`);
+    }
+    const typed = fake({ answer: ' yes ', rows: [{ userId: SUB, grantId: 'g1', type: 'trial', creditMicros: 1, validFrom: 'a', validUntil: 'b', createdAt: 'a' }] });
+    assert.equal(await run(args(line), typed.io), 0, 'spaces around the word are ignored');
+    assert.equal(writes(typed.calls), 1);
   }
 });
 
+test('a write to prod needs the word prod typed, not yes', async () => {
+  const row = { userId: SUB, grantId: 'g1', type: 'trial', creditMicros: 1, validFrom: 'a', validUntil: 'b', createdAt: 'a' };
+  for (const line of [`create ${EMAIL} --type trial --usd 1 --days 30 --env prod`, `revoke ${EMAIL} g1 --env prod`]) {
+    for (const answer of ['yes', 'y', 'PROD', 'Prod', '', null]) {
+      const { io, calls, text } = fake({ answer, rows: [row] });
+      assert.equal(await run(args(line), io), 1, `${line} / ${answer}`);
+      assert.equal(writes(calls), 0, `${line} / ${answer}`);
+      assert.match(calls.asked[0], /jarvis-prod-ai-grants.*Type prod to continue/);
+      assert.ok(text().includes('Nothing was written'));
+    }
+    const { io, calls } = fake({ answer: 'prod', rows: [row] });
+    assert.equal(await run(args(line), io), 0, line);
+    assert.equal(writes(calls), 1, line);
+  }
+  // dev and sandbox keep the word yes.
+  const dev = fake();
+  assert.equal(await run(args(`create ${EMAIL} --type trial --usd 1 --days 30 --env dev`), dev.io), 0);
+  assert.match(dev.calls.asked[0], /Type yes to continue/);
+});
+
+test('the real prompt returns the typed line, and null when stdin closes without an answer', async () => {
+  const typed = new PassThrough(); const shown = new PassThrough();
+  const answer = askLine(typed, shown, 'Write? Type yes to continue: ');
+  typed.write('yes\n');
+  assert.equal(await answer, 'yes');
+  assert.equal(shown.read().toString(), 'Write? Type yes to continue: ');
+
+  // Piped from an empty file or run with stdin closed: the answer is null, never an implied yes and never a hang.
+  const closed = new PassThrough();
+  const none = askLine(closed, new PassThrough(), 'Write? ');
+  closed.end();
+  assert.equal(await none, null);
+  const partial = new PassThrough();
+  const cut = askLine(partial, new PassThrough(), 'Write? ');
+  partial.end('ye');
+  assert.notEqual(await cut, 'yes');
+});
+
+test('the Cognito account is shown before the question: status, enabled, and whether it is an external-provider identity', async () => {
+  const native = fake();
+  await run(args(`create ${EMAIL} --type trial --usd 1 --days 30`), native.io);
+  assert.ok(native.text().includes('Cognito account: status CONFIRMED, enabled yes, external-provider identity no'), native.text());
+
+  const google = fake({ users: [{ ...USER, username: 'Google_1234', status: 'EXTERNAL_PROVIDER', providers: ['Google'] }] });
+  await run(args(`create ${EMAIL} --type trial --usd 1 --days 30`), google.io);
+  assert.ok(google.text().includes('Cognito account: status EXTERNAL_PROVIDER, enabled yes, external-provider identity yes (Google)'), google.text());
+  // A password account with a linked provider is not itself an external identity, but the link is shown.
+  const linked = fake({ users: [{ ...USER, providers: ['Google'] }] });
+  await run(args(`list ${EMAIL}`), linked.io);
+  assert.ok(linked.text().includes('external-provider identity no (linked sign-in: Google)'), linked.text());
+  // It is printed before anything is asked.
+  const out = native.calls.out;
+  assert.ok(out.findIndex((l: string) => l.includes('Cognito account:')) < out.findIndex((l: string) => l.includes('This row will be written')));
+
+  // When an email matches two accounts, each is listed with the same facts so the right user id can be chosen.
+  const two = fake({ users: [USER, { ...USER, userId: '2b4e28ba-2fa1-4d2b-a5e7-2c0d6f8b9a02', username: 'Google_1234', status: 'EXTERNAL_PROVIDER', providers: ['Google'] }] });
+  assert.equal(await run(args(`create ${EMAIL} --type trial --usd 1 --days 30`), two.io), 1);
+  assert.ok(two.text().includes('2b4e28ba-2fa1-4d2b-a5e7-2c0d6f8b9a02  Google_1234  status EXTERNAL_PROVIDER, enabled yes, external-provider identity yes (Google)'), two.text());
+});
+
+test('a disabled account is never given a grant: create refuses without asking, while list and revoke still work', async () => {
+  const row = { userId: SUB, grantId: 'g1', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-12-01T00:00:00.000Z', validUntil: '2026-12-31T00:00:00.000Z', createdAt: '2026-12-01T00:00:00.000Z' };
+  const disabled = [{ ...USER, enabled: false }];
+  const create = fake({ users: disabled });
+  assert.equal(await run(args(`create ${EMAIL} --type trial --usd 1 --days 30`), create.io), 1);
+  assert.equal(create.calls.asked.length + writes(create.calls), 0);
+  assert.ok(create.text().includes('enabled NO'));
+  assert.ok(create.text().includes('disabled') && create.text().includes('Nothing was written'), create.text());
+
+  const list = fake({ users: disabled, rows: [row] });
+  assert.equal(await run(args(`list ${EMAIL}`), list.io), 0);
+  const revoke = fake({ users: disabled, rows: [row] });
+  assert.equal(await run(args(`revoke ${EMAIL} g1`), revoke.io), 0);
+  assert.equal(revoke.calls.update.length, 1);
+});
+
 test('--env picks the table of that env', async () => {
-  const { io, calls } = fake();
+  const { io, calls } = fake({ answer: 'prod' });
   await run(args(`create ${EMAIL} --type trial --usd 1 --days 30 --env prod`), io);
   assert.equal(calls.put[0].TableName, 'jarvis-prod-ai-grants');
+  const dev = fake();
+  await run(args(`create ${EMAIL} --type trial --usd 1 --days 30 --env dev`), dev.io);
+  assert.equal(dev.calls.put[0].TableName, 'jarvis-dev-ai-grants');
 });
 
 test('a user id is checked against Cognito too, so a typo cannot create a grant for nobody', async () => {
@@ -126,7 +216,7 @@ test('a user id is checked against Cognito too, so a typo cannot create a grant 
   await run(args(`list ${SUB}`), found.io);
   assert.deepEqual(found.calls.users, [`sub = "${SUB}"`]);
 
-  for (const users of [[], [{ userId: SUB, email: EMAIL }, { userId: '2b4e28ba-2fa1-4d2b-a5e7-2c0d6f8b9a02', email: EMAIL }]]) {
+  for (const users of [[], [USER, { ...USER, userId: '2b4e28ba-2fa1-4d2b-a5e7-2c0d6f8b9a02' }]]) {
     const { io, calls, text } = fake({ users });
     assert.equal(await run(args(`create ${EMAIL} --type trial --usd 1 --days 30`), io), 1);
     assert.equal(calls.asked.length, 0, 'no question is asked');
@@ -214,5 +304,5 @@ test('create can never overwrite an existing grant, and revoke keeps the row, so
   const r = fake({ rows: [row] });
   await run(args(`revoke ${EMAIL} g1`), r.io);
   assert.deepEqual([r.calls.update.length, r.calls.put.length], [1, 0]);
-  assert.deepEqual(Object.keys(r.io).sort(), ['confirm', 'get', 'id', 'now', 'print', 'put', 'query', 'update', 'users']);
+  assert.deepEqual(Object.keys(r.io).sort(), ['ask', 'get', 'id', 'now', 'print', 'put', 'query', 'update', 'users']);
 });
