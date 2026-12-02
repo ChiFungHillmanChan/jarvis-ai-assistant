@@ -1,12 +1,12 @@
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { AdminGetUserCommand, CognitoIdentityProviderClient } from '@aws-sdk/client-cognito-identity-provider';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { clientInfo, meBody } from './body';
 import { readTrialDays } from '../stripe-checkout/trial';
 import { effectiveConfig } from '../ai-proxy/config';
-import { jarvisAiStatus, resolvePlan } from '../ai-proxy/entitlement';
-import type { Grant, JarvisAiStatus } from '../ai-proxy/entitlement';
+import { autoTrialPut, ensureTrial, jarvisAiStatus, resolvePlan } from '../ai-proxy/entitlement';
+import type { Grant, GrantItem, JarvisAiStatus } from '../ai-proxy/entitlement';
 
 const cognito = new CognitoIdentityProviderClient({});
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -20,7 +20,7 @@ async function emailFor(username: string): Promise<string | null> {
 }
 
 /** Same read as the proxy's loadUser, so /me and the proxy agree on the grants. */
-async function grantsFor(userId: string): Promise<Grant[]> {
+async function grantsFor(userId: string, consistent = false): Promise<Grant[]> {
   const items: Grant[] = [];
   let startKey: Record<string, unknown> | undefined;
   do {
@@ -29,11 +29,23 @@ async function grantsFor(userId: string): Promise<Grant[]> {
       KeyConditionExpression: 'userId = :u',
       ExpressionAttributeValues: { ':u': userId },
       ExclusiveStartKey: startKey,
+      ConsistentRead: consistent,
     }));
     items.push(...((page.Items ?? []) as Grant[]));
     startKey = page.LastEvaluatedKey;
   } while (startKey);
   return items;
+}
+
+/** Same conditional write as the proxy's: false when the trial row already exists. */
+async function createTrial(item: GrantItem): Promise<boolean> {
+  try {
+    await ddb.send(new PutCommand(autoTrialPut(process.env.AI_GRANTS_TABLE!, item)));
+    return true;
+  } catch (error) {
+    if ((error as { name?: unknown } | null)?.name === 'ConditionalCheckFailedException') return false;
+    throw error;
+  }
 }
 
 /** Record that the user was seen. The write may create the user-meta row; meBody treats a row with no tier as free. */
@@ -76,8 +88,12 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
   let jarvisAi: JarvisAiStatus | null = null;
   try {
     if (!reads) throw new Error('ai reads failed');
-    const [grants, configRow] = reads;
+    const [stored, configRow] = reads;
     const { config } = effectiveConfig(configRow.Item);
+    // Only where the stack runs the AI proxy: elsewhere a trial would run out before anyone could use it.
+    const grants = process.env.AI_AUTO_TRIAL === 'on'
+      ? await ensureTrial(sub, row.Item, stored, config, now, { reload: () => grantsFor(sub, true), create: createTrial })
+      : stored;
     // The period key comes only from resolvePlan, so /me and the proxy always count the same month.
     const plan = resolvePlan(row.Item, grants, config, now);
     const used = plan.periodKey

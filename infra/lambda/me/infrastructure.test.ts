@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { paymentTemplate } from '../../test-support/payment-template.cjs';
+import { appStackIds, meFunctionEnvironment } from '../../test-support/app-stacks.cjs';
 
 const ofType = (template: any, type: string): any[] =>
   Object.values(template.Resources).filter((r: any) => r.Type === type);
@@ -40,4 +41,36 @@ test('the access-request function exists and may write user-meta', () => {
   const actions = policy.Properties.PolicyDocument.Statement.flatMap((s: any) => (Array.isArray(s.Action) ? s.Action : [s.Action]));
   assert.ok(actions.includes('dynamodb:UpdateItem'));
   assert.ok(actions.includes('dynamodb:GetItem'));
+});
+
+const meFunction = (template: any) => ofType(template, 'AWS::Lambda::Function').find((f: any) => f.Properties.FunctionName === 'jarvis-sandbox-me');
+const grantsWrites = (template: any): string[] => {
+  const role = meFunction(template).Properties.Role['Fn::GetAtt'][0];
+  return ofType(template, 'AWS::IAM::Policy')
+    .filter((p: any) => p.Properties.Roles.some((r: any) => r.Ref === role))
+    .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
+    .filter((s: any) => JSON.stringify(s.Resource).includes('fixture-ai-grants'))
+    .flatMap((s: any) => (Array.isArray(s.Action) ? s.Action : [s.Action]))
+    .filter((a: string) => !/^dynamodb:(BatchGet|Get|Query|Scan|ConditionCheck|Describe)/.test(a));
+};
+
+test('with automatic trials on, the me function may put a grant and nothing else on the grants table', () => {
+  const template = paymentTemplate({}, { aiAutoTrial: true });
+  assert.equal(meFunction(template).Properties.Environment.Variables.AI_AUTO_TRIAL, 'on');
+  assert.deepEqual(grantsWrites(template), ['dynamodb:PutItem']);
+});
+
+test('without automatic trials the me function cannot write the grants table', () => {
+  const template = paymentTemplate();
+  assert.equal(meFunction(template).Properties.Environment.Variables.AI_AUTO_TRIAL, undefined);
+  assert.deepEqual(grantsWrites(template), []);
+});
+
+test('automatic trials are on only in the env that runs the AI proxy', () => {
+  assert.ok(appStackIds('sandbox').includes('Jarvis-sandbox-AiProxy'));
+  assert.equal(meFunctionEnvironment('sandbox').AI_AUTO_TRIAL, 'on');
+  for (const env of ['dev', 'prod']) {
+    assert.ok(!appStackIds(env).some((id: string) => id.endsWith('-AiProxy')), env);
+    assert.equal(meFunctionEnvironment(env).AI_AUTO_TRIAL, undefined, env);
+  }
 });

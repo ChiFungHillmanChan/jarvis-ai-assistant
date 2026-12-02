@@ -5,7 +5,8 @@ import { effectiveConfig } from './config';
 import type { AiConfig, CatalogEntry, Workload } from './config';
 import { MAX_IN_FLIGHT } from './converse';
 import type { BedrockInput, Deps, UsageRecord } from './converse';
-import type { Grant } from './entitlement';
+import { autoTrialPut } from './entitlement';
+import type { Grant, GrantItem } from './entitlement';
 import { writeDailyAlarmMetric, writeGlobalCeilingMetric, writeLog } from './log';
 
 /** A leased in-flight slot outlives the 300 s Lambda timeout, so an expired lease can never still be running. */
@@ -55,6 +56,35 @@ export async function acquireLease(send: Send, table: string, userId: string, no
   }
   // A parallel request may have just won the reset and refreshed the lease, so try the normal acquire once more.
   return take();
+}
+
+/** Every grant row of one user. Grants are never deleted, so an empty result means the user never had one. */
+export async function queryGrants(send: Send, table: string, userId: string, consistent: boolean): Promise<Grant[]> {
+  const items: Grant[] = [];
+  let startKey: Record<string, unknown> | undefined;
+  do {
+    const page = await send(new QueryCommand({
+      TableName: table,
+      KeyConditionExpression: 'userId = :u',
+      ExpressionAttributeValues: { ':u': userId },
+      ExclusiveStartKey: startKey,
+      ConsistentRead: consistent,
+    }));
+    items.push(...((page.Items ?? []) as Grant[]));
+    startKey = page.LastEvaluatedKey;
+  } while (startKey);
+  return items;
+}
+
+/** Writes the automatic trial. False when the row already exists: a parallel request won, or the user had their trial before. */
+export async function putTrial(send: Send, table: string, item: GrantItem): Promise<boolean> {
+  try {
+    await send(new PutCommand(autoTrialPut(table, item)));
+    return true;
+  } catch (error) {
+    if (isConditionFailed(error)) return false;
+    throw error;
+  }
 }
 
 export function cachedConfig(
@@ -142,25 +172,13 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
     async loadUser(userId) {
       const [meta, grants] = await Promise.all([
         ddb.send(new GetCommand({ TableName: userMetaTable, Key: { userId } })),
-        (async () => {
-          const items: Grant[] = [];
-          let startKey: Record<string, unknown> | undefined;
-          do {
-            const page = await ddb.send(new QueryCommand({
-              TableName: grantsTable,
-              KeyConditionExpression: 'userId = :u',
-              ExpressionAttributeValues: { ':u': userId },
-              ExclusiveStartKey: startKey,
-            }));
-            items.push(...((page.Items ?? []) as Grant[]));
-            startKey = page.LastEvaluatedKey;
-          } while (startKey);
-          return items;
-        })(),
+        queryGrants(send, grantsTable, userId, false),
       ]);
       return { meta: meta.Item, grants };
     },
     loadConfig: config,
+    loadGrants: userId => queryGrants(send, grantsTable, userId, true),
+    createTrial: item => putTrial(send, grantsTable, item),
     async periodUsed(userId, periodKey) {
       const out = await ddb.send(new GetCommand({ TableName: periodTable, Key: { userId, periodKey } }));
       return (out.Item?.billedMicros as number | undefined) ?? 0;

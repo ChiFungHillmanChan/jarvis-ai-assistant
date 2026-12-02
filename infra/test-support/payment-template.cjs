@@ -7,7 +7,7 @@ const ts = require('typescript');
 const cdk = require('aws-cdk-lib');
 const { Template } = require('aws-cdk-lib/assertions');
 
-exports.paymentTemplate = function paymentTemplate(extraContext = {}) {
+exports.paymentTemplate = function paymentTemplate(extraContext = {}, extraProps = {}) {
   const file = path.resolve(__dirname, '../lib/payment-stack.ts');
   const source = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -28,6 +28,7 @@ exports.paymentTemplate = function paymentTemplate(extraContext = {}) {
     userPool: cdk.aws_cognito.UserPool.fromUserPoolId(base, 'Pool', 'ap-southeast-1_fixture'),
     userPoolClient: cdk.aws_cognito.UserPoolClient.fromUserPoolClientId(base, 'Client', 'fixture-client'),
     aiTables: Object.fromEntries(['usage', 'period', 'grants', 'config'].map(k => [k, cdk.aws_dynamodb.Table.fromTableName(base, k, `fixture-ai-${k}`)])),
+    ...extraProps,
   });
   return Template.fromStack(stack).toJSON();
 };

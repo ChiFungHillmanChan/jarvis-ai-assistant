@@ -18,6 +18,8 @@ export interface PaymentStackProps extends cdk.StackProps {
   userPool: cognito.IUserPool;
   userPoolClient: cognito.IUserPoolClient;
   aiTables: AiTables;
+  /** True only where the AI proxy runs: /me then gives a signed-in user with no grant their one automatic trial. */
+  aiAutoTrial?: boolean;
 }
 
 export class PaymentStack extends cdk.Stack {
@@ -146,6 +148,12 @@ export class PaymentStack extends cdk.Stack {
     // Write as well as read: every /me call records lastSeenAt on the user's row.
     props.userMetaTable.grantReadWriteData(meFn);
     props.aiTables.grants.grantReadData(meFn);
+    if (props.aiAutoTrial) {
+      meFn.addEnvironment('AI_AUTO_TRIAL', 'on');
+      // The one write is the conditional put of the trial row; the read grant above carries no encrypt permission.
+      props.aiTables.grants.grant(meFn, 'dynamodb:PutItem');
+      props.aiTables.grants.encryptionKey?.grant(meFn, 'kms:Encrypt', 'kms:GenerateDataKey*');
+    }
     props.aiTables.period.grantReadData(meFn);
     props.aiTables.config.grantReadData(meFn);
 

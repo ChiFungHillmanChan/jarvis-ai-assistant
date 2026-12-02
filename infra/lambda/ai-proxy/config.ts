@@ -12,6 +12,10 @@ export interface AiConfig {
   includedMicros: number;
   defaultCapMicros: number;
   trialCreditMicros: number;
+  /** Billed credit of the one automatic trial a signed-in user with no grant gets. 0 turns automatic trials off. */
+  autoTrialCreditMicros: number;
+  /** Days the automatic trial is valid for, from the moment it is created. */
+  autoTrialDays: number;
   globalPause: boolean;
   /** False: a Stripe subscription alone never gives JARVIS AI; only an admin grant does. */
   subscriptionAccess: boolean;
@@ -28,6 +32,7 @@ export const DEFAULT_CONFIG: AiConfig = aiConfig.defaults;
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
+const MAX_AUTO_TRIAL_DAYS = 366;
 
 function parsePrice(value: unknown): ModelPrice | null {
   if (!isObject(value) || !positive(value.inputMicrosPerMTok) || !positive(value.outputMicrosPerMTok)) return null;
@@ -48,6 +53,11 @@ export function parseConfig(value: unknown): AiConfig | null {
   // A row written before this field existed gets the shipped ceiling, never no ceiling.
   const globalDailyCapMicros = value.globalDailyCapMicros === undefined ? DEFAULT_CONFIG.globalDailyCapMicros : value.globalDailyCapMicros;
   if (!positive(globalDailyCapMicros)) return null;
+  // A row written before automatic trials existed gets the shipped trial; 0 is the explicit way to turn them off.
+  const autoTrialCreditMicros = value.autoTrialCreditMicros === undefined ? DEFAULT_CONFIG.autoTrialCreditMicros : value.autoTrialCreditMicros;
+  if (!Number.isSafeInteger(autoTrialCreditMicros) || (autoTrialCreditMicros as number) < 0) return null;
+  const autoTrialDays = value.autoTrialDays === undefined ? DEFAULT_CONFIG.autoTrialDays : value.autoTrialDays;
+  if (!positive(autoTrialDays) || autoTrialDays > MAX_AUTO_TRIAL_DAYS) return null;
   if (typeof pricesCheckedOn !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(pricesCheckedOn)) return null;
 
   if (!isObject(value.models) || !isObject(value.prices)) return null;
@@ -74,6 +84,8 @@ export function parseConfig(value: unknown): AiConfig | null {
     includedMicros,
     defaultCapMicros,
     trialCreditMicros,
+    autoTrialCreditMicros: autoTrialCreditMicros as number,
+    autoTrialDays,
     globalPause,
     subscriptionAccess,
     globalDailyCapMicros,

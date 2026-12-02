@@ -50,12 +50,16 @@ new ObservabilityStack(app, `Jarvis-${env}-Observability`, {
   syncBucketName: data.syncBucketName,
 });
 
+// Sandbox only: the Bedrock budget and kill switch exist only there, so dev/prod get a proxy in a later PR together with their own.
+const aiProxyEnabled = env === 'sandbox';
+
 const payment = new PaymentStack(app, `Jarvis-${env}-Payment`, {
   ...stackProps,
   envName: env,
   userMetaTable: data.userMetaTable,
   userPool: auth.userPool,
   userPoolClient: auth.userPoolClient,
+  aiAutoTrial: aiProxyEnabled,
   aiTables: data.aiTables,
 });
 
@@ -78,7 +82,6 @@ if (env !== 'sandbox') {
   registry.addDependency(payment);
 }
 
-// Sandbox only: the Bedrock budget and kill switch exist only there, so dev/prod get a proxy in a later PR together with their own.
-if (env === 'sandbox') {
+if (aiProxyEnabled) {
   new AiProxyStack(app, `Jarvis-${env}-AiProxy`, { ...stackProps, envName: env, kmsKey: auth.dataKey, userPool: auth.userPool, userPoolClient: auth.userPoolClient, userMetaTable: data.userMetaTable, aiTables: data.aiTables, billingAlertEmail: ctx.billingAlertEmail });
 }

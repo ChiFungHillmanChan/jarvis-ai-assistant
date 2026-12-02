@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
-const { resolvePlan, activeGrant, hkMonth, denial, jarvisAiStatus } = loadTs('lambda/ai-proxy/entitlement.ts');
+const { resolvePlan, activeGrant, hkMonth, denial, jarvisAiStatus, autoTrialGrant, autoTrialPut, ensureTrial, AUTO_TRIAL_GRANT_ID } = loadTs('lambda/ai-proxy/entitlement.ts');
 
 const now = new Date('2026-11-15T04:00:00Z');
 const grant = (over = {}) => ({ grantId: 'g1', type: 'trial', creditMicros: 20_000_000, validFrom: '2026-11-01T00:00:00Z', validUntil: '2026-12-31T00:00:00Z', createdAt: '2026-11-01T00:00:00Z', ...over });
@@ -32,14 +32,22 @@ test('past_due, team and unknown tiers are not entitled', () => {
     assert.deepEqual(resolvePlan(meta, [], SUBS, now), NONE);
 });
 
-test('an active grant gives its monthly credit as a hard stop', () => {
-  assert.deepEqual(resolvePlan(undefined, [grant()], DEFAULT_CONFIG, now), { entitled: true, source: 'grant', state: 'grant_trial', periodKey: 'm2026-11', periodEndsAt: '2026-11-30T16:00:00.000Z', includedMicros: 20_000_000, capMicros: 20_000_000, hardStop: true, meterToStripe: false });
-  assert.equal(resolvePlan(undefined, [grant({ type: 'complimentary_pro' })], DEFAULT_CONFIG, now).state, 'complimentary');
+test('a complimentary grant gives its monthly credit as a hard stop', () => {
+  assert.deepEqual(resolvePlan(undefined, [grant({ type: 'complimentary_pro' })], DEFAULT_CONFIG, now), { entitled: true, source: 'grant', state: 'complimentary', periodKey: 'm2026-11', periodEndsAt: '2026-11-30T16:00:00.000Z', includedMicros: 20_000_000, capMicros: 20_000_000, hardStop: true, meterToStripe: false });
+});
+
+test('a trial grant is one credit for its whole life: it never refills at the start of a month', () => {
+  const plan = resolvePlan(undefined, [grant()], DEFAULT_CONFIG, now);
+  assert.deepEqual(plan, { entitled: true, source: 'grant', state: 'grant_trial', periodKey: 'gg1', periodEndsAt: '2026-12-31T00:00:00.000Z', includedMicros: 20_000_000, capMicros: 20_000_000, hardStop: true, meterToStripe: false });
+  // The same grant in the next Hong Kong month counts against the same period row.
+  assert.equal(resolvePlan(undefined, [grant()], DEFAULT_CONFIG, new Date('2026-12-15T04:00:00Z')).periodKey, plan.periodKey);
+  // Two trial grants never share a counter.
+  assert.equal(resolvePlan(undefined, [grant({ grantId: 'g2' })], DEFAULT_CONFIG, now).periodKey, 'gg2');
 });
 
 test('a grant wins over an active subscription', () => {
   const p = resolvePlan(pro, [grant()], SUBS, now);
-  assert.deepEqual([p.source, p.periodKey, p.meterToStripe, p.hardStop], ['grant', 'm2026-11', false, true]);
+  assert.deepEqual([p.source, p.periodKey, p.meterToStripe, p.hardStop], ['grant', 'gg1', false, true]);
 });
 
 test('aiCapMicros overrides the cap for Pro and grants; grants stay a hard stop', () => {
@@ -96,7 +104,8 @@ test('denial codes and their order', () => {
   assert.equal(denial(NONE, 0, true), 'not_entitled');
   assert.equal(denial(g, 0, true), 'paused');
   assert.equal(denial(g, 19_999_999, false), null);
-  assert.equal(denial(g, 20_000_000, false), 'cap_reached');
+  assert.equal(denial(g, 20_000_000, false), 'trial_credit_used');
+  assert.equal(denial(resolvePlan(undefined, [grant({ type: 'complimentary_pro' })], DEFAULT_CONFIG, now), 20_000_000, false), 'cap_reached');
   assert.equal(denial(resolvePlan({ ...pro, subscriptionStatus: 'trialing' }, [], SUBS, now), 20_000_000, false), 'trial_credit_used');
   assert.equal(denial(resolvePlan(pro, [], SUBS, now), 60_000_000, false), 'cap_reached');
 });
@@ -105,4 +114,120 @@ test('jarvisAiStatus reports usage, pause and the pending access request', () =>
   const s = jarvisAiStatus(resolvePlan(undefined, [grant()], DEFAULT_CONFIG, now), 1_234, true, { aiAccessRequestedAt: '2026-11-14T00:00:00.000Z' });
   assert.deepEqual([s.usedMicros, s.paused, s.accessRequestedAt, s.state], [1_234, true, '2026-11-14T00:00:00.000Z', 'grant_trial']);
   assert.equal(jarvisAiStatus(NONE, 999, false, undefined).usedMicros, 0);
+});
+
+// ---- automatic trial ----
+
+const day = 86_400_000;
+
+test('the automatic trial is US$1 of billed usage for 30 days, marked as made by the server', () => {
+  assert.deepEqual(autoTrialGrant('u1', DEFAULT_CONFIG, now), {
+    userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000,
+    validFrom: '2026-11-15T04:00:00.000Z', validUntil: '2026-12-15T04:00:00.000Z', createdAt: '2026-11-15T04:00:00.000Z', createdBy: 'auto-trial',
+  });
+  assert.equal(AUTO_TRIAL_GRANT_ID, 'auto-trial');
+  const custom = autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialCreditMicros: 250_000, autoTrialDays: 7 }, now);
+  assert.deepEqual([custom.creditMicros, custom.validUntil], [250_000, '2026-11-22T04:00:00.000Z']);
+});
+
+test('a credit of 0 turns automatic trials off', () =>
+  assert.equal(autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 }, now), null));
+
+test('the trial write is conditional on the row not existing, so it can succeed once per user', () => {
+  const item = autoTrialGrant('u1', DEFAULT_CONFIG, now);
+  assert.deepEqual(autoTrialPut('grants', item), { TableName: 'grants', Item: item, ConditionExpression: 'attribute_not_exists(userId)' });
+});
+
+/** A grants table with DynamoDB's conditional-put behaviour: a second put of the same key is refused. */
+function fakeGrants(rows: any[] = []) {
+  const calls = { reload: 0, create: 0 };
+  const io = {
+    reload: async () => { calls.reload++; await null; return rows.filter(r => r.userId === 'u1').map(r => ({ ...r })); },
+    create: async (item: any) => {
+      calls.create++;
+      await null;
+      if (rows.some(r => r.userId === item.userId && r.grantId === item.grantId)) return false;
+      rows.push({ ...item });
+      return true;
+    },
+  };
+  return { rows, calls, io };
+}
+const stored = (over = {}) => ({ userId: 'u1', ...grant(over) });
+
+test('a user with no grant of any kind gets one trial, and the trial entitles them', async () => {
+  const t = fakeGrants();
+  const grants = await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io);
+  assert.deepEqual(grants, [autoTrialGrant('u1', DEFAULT_CONFIG, now)]);
+  assert.deepEqual(t.rows, grants);
+  const plan = resolvePlan(undefined, grants, DEFAULT_CONFIG, now);
+  assert.deepEqual(plan, { entitled: true, source: 'grant', state: 'grant_trial', periodKey: 'gauto-trial', periodEndsAt: '2026-12-15T04:00:00.000Z', includedMicros: 1_000_000, capMicros: 1_000_000, hardStop: true, meterToStripe: false });
+  assert.equal(denial(plan, 999_999, false), null);
+  assert.equal(denial(plan, 1_000_000, false), 'trial_credit_used');
+});
+
+test('two first requests at the same moment create one trial, and both see it', async () => {
+  const t = fakeGrants();
+  const [a, b] = await Promise.all([
+    ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io),
+    ensureTrial('u1', undefined, [], DEFAULT_CONFIG, new Date(now.getTime() + 5), t.io),
+  ]);
+  assert.equal(t.calls.create, 2, 'both tried');
+  assert.equal(t.rows.length, 1, 'one row');
+  assert.deepEqual(a, t.rows);
+  assert.deepEqual(b, t.rows);
+});
+
+test('any earlier grant, even revoked or expired, means no automatic trial ever', async () => {
+  for (const earlier of [stored(), stored({ revokedAt: '2026-11-02T00:00:00Z' }), stored({ validUntil: '2026-11-02T00:00:00Z' }), stored({ type: 'complimentary_pro' }),
+    { ...autoTrialGrant('u1', DEFAULT_CONFIG, new Date(now.getTime() - 40 * day)) }]) {
+    const t = fakeGrants([earlier]);
+    const grants = await ensureTrial('u1', undefined, [earlier], DEFAULT_CONFIG, now, t.io);
+    assert.deepEqual(grants, [earlier]);
+    assert.deepEqual(t.calls, { reload: 0, create: 0 }, JSON.stringify(earlier));
+  }
+});
+
+test('an expired automatic trial is not entitled and is never replaced', async () => {
+  const expired = autoTrialGrant('u1', DEFAULT_CONFIG, new Date(now.getTime() - 31 * day));
+  const t = fakeGrants([expired]);
+  // Even a caller that wrongly believes there are no grants cannot create a second one.
+  const grants = await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io);
+  assert.deepEqual(grants, [expired]);
+  assert.equal(t.rows.length, 1);
+  assert.equal(denial(resolvePlan(undefined, grants, DEFAULT_CONFIG, now), 0, false), 'not_entitled');
+});
+
+test('a grant the first read missed is found by the strongly consistent re-read, and no trial is written', async () => {
+  const founder = stored({ type: 'complimentary_pro', grantId: 'g-founder' });
+  const t = fakeGrants([founder]);
+  assert.deepEqual(await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io), [founder]);
+  assert.deepEqual(t.calls, { reload: 1, create: 0 });
+});
+
+test('no trial is created while trials are off, the service is paused, the user is suspended or a subscription already entitles them', async () => {
+  const cases: [any, any][] = [
+    [undefined, { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 }],
+    [undefined, { ...DEFAULT_CONFIG, globalPause: true }],
+    [{ aiSuspended: true }, DEFAULT_CONFIG],
+    // Once subscriptions give access, a subscriber keeps their allowance: a trial grant would outrank it.
+    [pro, SUBS],
+  ];
+  for (const [meta, config] of cases) {
+    const t = fakeGrants();
+    assert.deepEqual(await ensureTrial('u1', meta, [], config, now, t.io), []);
+    assert.deepEqual(t.calls, { reload: 0, create: 0 });
+  }
+});
+
+test('a trial row holds grant facts only: no email, name or content', () => {
+  assert.deepEqual(Object.keys(autoTrialGrant('u1', DEFAULT_CONFIG, now)).sort(), ['createdAt', 'createdBy', 'creditMicros', 'grantId', 'type', 'userId', 'validFrom', 'validUntil']);
+});
+
+test('GET /me reports an automatic trial like any other grant', async () => {
+  const grants = await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, fakeGrants().io);
+  assert.deepEqual(jarvisAiStatus(resolvePlan(undefined, grants, DEFAULT_CONFIG, now), 250_000, false, undefined), {
+    entitled: true, source: 'grant', state: 'grant_trial', periodKey: 'gauto-trial', periodEndsAt: '2026-12-15T04:00:00.000Z',
+    usedMicros: 250_000, includedMicros: 1_000_000, capMicros: 1_000_000, hardStop: true, paused: false, accessRequestedAt: null,
+  });
 });

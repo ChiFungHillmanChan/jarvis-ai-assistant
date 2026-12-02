@@ -7,7 +7,8 @@ const { converse, ERROR_STATUS, RATE_PER_MINUTE, MAX_IN_FLIGHT, DAILY_ALERT_MICR
 const { userHash, writeLog, writeDailyAlarmMetric, writeGlobalCeilingMetric } = loadTs('lambda/ai-proxy/log.ts');
 
 const now = new Date('2026-11-15T04:00:00Z');
-const grant = (over = {}) => ({ grantId: 'g1', type: 'trial', creditMicros: 20_000_000, validFrom: '2026-11-01T00:00:00Z', validUntil: '2026-12-31T00:00:00Z', createdAt: '2026-11-01T00:00:00Z', ...over });
+// A monthly grant by default; trial grants are counted over their whole life and are covered separately below.
+const grant = (over = {}) => ({ grantId: 'g1', type: 'complimentary_pro', creditMicros: 20_000_000, validFrom: '2026-11-01T00:00:00Z', validUntil: '2026-12-31T00:00:00Z', createdAt: '2026-11-01T00:00:00Z', ...over });
 const ID = '1b4e28ba-2fa1-4d2b-a5e7-2c0d6f8b9a01';
 const body = (over = {}) => JSON.stringify({ workload: 'chat', messages: [{ role: 'user', content: [{ text: 'hi' }] }], requestId: ID, ...over });
 
@@ -22,11 +23,13 @@ const named = (name: string, message = 'x') => Object.assign(new Error(message),
 const BILLED = 1090;
 
 function fakeDeps(over: Record<string, any> = {}, limitsOver: Record<string, any> = {}) {
-  const calls: any = { opened: [], meter: [], released: 0, logs: [], alarms: [], hit: [], acquire: 0, claim: 0, daily: [], globalReads: [], global: [], ceilingAlarms: [] };
+  const calls: any = { trialReads: 0, trials: [], opened: [], meter: [], released: 0, logs: [], alarms: [], hit: [], acquire: 0, claim: 0, daily: [], globalReads: [], global: [], ceilingAlarms: [] };
   const deps: any = {
     now: () => now,
     loadUser: async () => ({ meta: undefined, grants: [grant()] }),
     loadConfig: async () => DEFAULT_CONFIG,
+    loadGrants: async () => { calls.trialReads++; return []; },
+    createTrial: async (item: any) => { calls.trials.push(item); return true; },
     periodUsed: async () => 1_000_000,
     limits: {
       hit: async (...args: any[]) => { calls.hit.push(args); return true; },
@@ -64,6 +67,10 @@ function fakeSink(over: Record<string, any> = {}) {
 }
 
 const caller = { userId: 'u1', appVersion: '0.6.0' };
+const NO_TRIALS = { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 };
+/** The automatic trial as the server writes it, created on 1 November. */
+const TRIAL = { userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-11-01T00:00:00.000Z', validUntil: '2026-12-01T00:00:00.000Z', createdAt: '2026-11-01T00:00:00.000Z', createdBy: 'auto-trial' };
+const NEW_USER = { loadUser: async () => ({ meta: undefined, grants: [] }), periodUsed: async () => 0 };
 
 test('constants match the spec', () => {
   assert.deepEqual(ERROR_STATUS, { unauthenticated: 401, bad_request: 400, not_entitled: 402, cap_reached: 402, trial_credit_used: 402, suspended: 403, duplicate_request: 409, rate_limited: 429, paused: 503, model_unavailable: 502, upstream_error: 502 });
@@ -90,14 +97,21 @@ test('a granted user streams and is metered from Bedrock usage', async () => {
 
 test('denials return their status and never call Bedrock', async () => {
   const cases: [Record<string, any>, number, Record<string, unknown>][] = [
-    [{ loadUser: async () => ({ meta: undefined, grants: [] }) }, 402, { error: 'not_entitled' }],
+    [{ loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => NO_TRIALS }, 402, { error: 'not_entitled' }],
     [{ loadUser: async () => ({ meta: { aiSuspended: true }, grants: [grant()] }) }, 403, { error: 'suspended' }],
     [{ loadConfig: async () => ({ ...DEFAULT_CONFIG, globalPause: true }) }, 503, { error: 'paused' }],
     [{ periodUsed: async () => 20_000_000 }, 402, { error: 'cap_reached', capMicros: 20_000_000, periodEndsAt: '2026-11-30T16:00:00.000Z' }],
     [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'trialing' }, grants: [] }), loadConfig: async () => ({ ...DEFAULT_CONFIG, subscriptionAccess: true }), periodUsed: async () => 20_000_000 }, 402, { error: 'trial_credit_used' }],
-    // With the shipped config a paid or trialing subscription alone is not access.
-    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'active' }, grants: [] }) }, 402, { error: 'not_entitled' }],
-    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'trialing' }, grants: [] }) }, 402, { error: 'not_entitled' }],
+    // A paid or trialing subscription alone is not access while subscriptionAccess is off.
+    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'active' }, grants: [] }), loadConfig: async () => NO_TRIALS }, 402, { error: 'not_entitled' }],
+    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'trialing' }, grants: [] }), loadConfig: async () => NO_TRIALS }, 402, { error: 'not_entitled' }],
+    // A trial that is used up or has expired is refused, and no second trial is written.
+    [{ loadUser: async () => ({ meta: undefined, grants: [TRIAL] }), periodUsed: async () => 1_000_000 }, 402, { error: 'trial_credit_used' }],
+    [{ loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, validUntil: '2026-11-15T04:00:00.000Z' }] }) }, 402, { error: 'not_entitled' }],
+    [{ loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, revokedAt: '2026-11-10T00:00:00.000Z' }] }) }, 402, { error: 'not_entitled' }],
+    // A suspended or paused new user is refused without a trial being written.
+    [{ loadUser: async () => ({ meta: { aiSuspended: true }, grants: [] }) }, 403, { error: 'suspended' }],
+    [{ loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => ({ ...DEFAULT_CONFIG, globalPause: true }) }, 402, { error: 'not_entitled' }],
   ];
   for (const [over, status, expected] of cases) {
     const { deps, calls } = fakeDeps(over); const { out, sink } = fakeSink();
@@ -109,6 +123,7 @@ test('denials return their status and never call Bedrock', async () => {
     assert.equal(calls.meter.length, 0);
     assert.equal(calls.hit.length, 0);
     assert.equal(calls.globalReads.length, 0, 'denials come before the global ceiling');
+    assert.equal(calls.trials.length, 0, 'no trial is written');
     assert.equal(calls.logs.length, 1);
     assert.equal(calls.logs[0].status, 'denied');
     assert.equal(calls.logs[0].code, expected.error);
@@ -461,6 +476,11 @@ test('logs never contain content, even from thrown errors', async (t) => {
     ['openStream', { openStream: async () => { throw named('ValidationException', 'SECRET-ECHO'); } }],
     ['midstream', { openStream: async () => thenFail([text('SECRET-REPLY')]) }],
     ['meter', { meter: async () => { throw new Error('SECRET-METER'); } }],
+    // The automatic-trial paths: created, lost to a parallel request, and failing.
+    ['trial', { ...NEW_USER, openStream: async () => from([text('SECRET-REPLY'), stop('end_turn'), usage(10, 5)]) }],
+    ['trial-lost', { ...NEW_USER, createTrial: async () => false, loadGrants: async () => [] }],
+    ['trial-error', { ...NEW_USER, createTrial: async () => { throw new Error('SECRET-TRIAL'); } }],
+    ['trial-read-error', { ...NEW_USER, loadGrants: async () => { throw new Error('SECRET-GRANTS'); } }],
   ];
   for (const [label, over] of runs) {
     const { deps, calls } = fakeDeps(over); const { sink } = fakeSink();
@@ -496,4 +516,69 @@ test('the log module emits only closed shapes', (t) => {
   assert.deepEqual(Object.keys(ceiling).sort(), ['Env', 'GlobalDailyCeilingReached', '_aws']);
   assert.equal(ceiling.Env, 'sandbox');
   assert.equal(ceiling.GlobalDailyCeilingReached, 1);
+});
+
+// ---- automatic trial ----
+
+test('a signed-in user with no grant gets the automatic trial on their first request and is served', async () => {
+  const { deps, calls } = fakeDeps(NEW_USER); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(calls.trialReads, 1, 'one strongly consistent re-read before writing');
+  assert.deepEqual(calls.trials, [{ userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: now.toISOString(), validUntil: '2026-12-15T04:00:00.000Z', createdAt: now.toISOString(), createdBy: 'auto-trial' }]);
+  assert.equal(out.status, 200);
+  assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 } });
+  assert.equal(calls.meter[0].periodKey, 'gauto-trial');
+});
+
+test('a user who already has the trial is served from it without another write', async () => {
+  const { deps, calls } = fakeDeps({ loadUser: async () => ({ meta: undefined, grants: [TRIAL] }), periodUsed: async () => 999_999 }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  assert.deepEqual([calls.trialReads, calls.trials.length], [0, 0]);
+  assert.deepEqual(out.events.at(-1).period, { key: 'gauto-trial', usedMicros: 999_999 + BILLED, capMicros: 1_000_000 });
+});
+
+test('two first requests at the same moment write one trial and both are served from it', async () => {
+  const rows: any[] = [];
+  const shared = {
+    ...NEW_USER,
+    loadGrants: async () => rows.map(r => ({ ...r })),
+    // DynamoDB refuses the second conditional put of the same key.
+    createTrial: async (item: any) => { await null; if (rows.length > 0) return false; rows.push(item); return true; },
+  };
+  const a = fakeDeps(shared); const b = fakeDeps(shared);
+  const sa = fakeSink(); const sb = fakeSink();
+  await Promise.all([converse(a.deps, caller, body(), sa.sink), converse(b.deps, caller, body({ requestId: '2b4e28ba-2fa1-4d2b-a5e7-2c0d6f8b9a02' }), sb.sink)]);
+  assert.equal(rows.length, 1);
+  for (const { out } of [sa, sb]) {
+    assert.equal(out.status, 200);
+    assert.deepEqual(out.events.at(-1).period, { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 });
+  }
+});
+
+test('a trial user is still stopped by the global daily ceiling and by the kill switch', async () => {
+  const ceiling = fakeDeps(NEW_USER, { globalDaily: async () => DEFAULT_CONFIG.globalDailyCapMicros }); const c = fakeSink();
+  await converse(ceiling.deps, caller, body(), c.sink);
+  assert.deepEqual([c.out.status, c.out.body], [503, { error: 'paused' }]);
+  assert.equal(ceiling.calls.opened.length, 0);
+
+  // The budget kill switch attaches a Deny on bedrock:InvokeModel*, which Bedrock reports as AccessDeniedException.
+  const killed = fakeDeps({ ...NEW_USER, openStream: async () => { throw named('AccessDeniedException'); } }); const k = fakeSink();
+  await converse(killed.deps, caller, body(), k.sink);
+  assert.deepEqual([k.out.status, k.out.body], [502, { error: 'model_unavailable' }]);
+  assert.equal(killed.calls.meter.length, 0);
+});
+
+test('a failing trial write refuses the request and never reaches Bedrock', async () => {
+  const { deps, calls } = fakeDeps({ ...NEW_USER, createTrial: async () => { throw new Error('ddb unavailable'); } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [502, { error: 'upstream_error' }]);
+  assert.equal(calls.opened.length, 0);
+});
+
+test('a bad request never creates a trial', async () => {
+  const { deps, calls } = fakeDeps(NEW_USER); const { out, sink } = fakeSink();
+  await converse(deps, caller, '{', sink);
+  assert.equal(out.status, 400);
+  assert.deepEqual([calls.trialReads, calls.trials.length], [0, 0]);
 });

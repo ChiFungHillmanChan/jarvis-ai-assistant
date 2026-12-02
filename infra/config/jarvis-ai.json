@@ -8,6 +8,8 @@
     "includedMicros": 20000000,
     "defaultCapMicros": 60000000,
     "trialCreditMicros": 20000000,
+    "autoTrialCreditMicros": 1000000,
+    "autoTrialDays": 30,
     "globalPause": false,
     "subscriptionAccess": false,
     "globalDailyCapMicros": 10000000,

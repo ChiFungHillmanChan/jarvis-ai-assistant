@@ -76,3 +76,17 @@ test('a row built from the shipped defaults with the two runbook overrides is va
   assert.equal(config.globalDailyCapMicros, 5_000_000);
   assert.deepEqual(config.models, DEFAULT_CONFIG.models);
 });
+
+test('automatic trials ship at US$1 for 30 days; a stored row may turn them off with 0 and takes the defaults when it omits them', () => {
+  assert.deepEqual([DEFAULT_CONFIG.autoTrialCreditMicros, DEFAULT_CONFIG.autoTrialDays], [1_000_000, 30]);
+  const { autoTrialCreditMicros, autoTrialDays, ...missing } = DEFAULT_CONFIG;
+  assert.deepEqual(effectiveConfig({ config: 'current', body: JSON.stringify(missing) }), { config: DEFAULT_CONFIG, invalid: false });
+  assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 }).autoTrialCreditMicros, 0);
+  assert.deepEqual(parseConfig({ ...DEFAULT_CONFIG, autoTrialCreditMicros: 500_000, autoTrialDays: 7 }), { ...DEFAULT_CONFIG, autoTrialCreditMicros: 500_000, autoTrialDays: 7 });
+  for (const odd of [-1, 1.5, 2 ** 53, '1000000', null, true, {}]) {
+    assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialCreditMicros: odd }), null, `credit ${JSON.stringify(odd)}`);
+    assert.equal(effectiveConfig({ config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, autoTrialCreditMicros: odd }) }).config.globalPause, true);
+  }
+  for (const odd of [0, -1, 1.5, 367, '30', null, true, {}]) assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialDays: odd }), null, `days ${JSON.stringify(odd)}`);
+  assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialDays: 366 }).autoTrialDays, 366);
+});

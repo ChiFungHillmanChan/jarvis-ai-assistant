@@ -1,7 +1,7 @@
 import { CATALOG } from './config';
 import type { AiConfig, CatalogEntry, Workload } from './config';
-import { denial, resolvePlan } from './entitlement';
-import type { Grant } from './entitlement';
+import { denial, ensureTrial, resolvePlan } from './entitlement';
+import type { Grant, GrantItem } from './entitlement';
 import { userHash } from './log';
 import type { RequestLog } from './log';
 import { billedMicros, costMicros, estimateUsage } from './pricing';
@@ -72,6 +72,10 @@ export interface Deps {
   now(): Date;
   loadUser(userId: string): Promise<{ meta: Record<string, unknown> | undefined; grants: Grant[] }>;
   loadConfig(): Promise<AiConfig>;
+  /** Every grant of the user, read with strong consistency. Used only before writing an automatic trial. */
+  loadGrants(userId: string): Promise<Grant[]>;
+  /** Conditional write of the automatic trial; false when the row already exists. */
+  createTrial(item: GrantItem): Promise<boolean>;
   periodUsed(userId: string, periodKey: string): Promise<number>;
   limits: Limits;
   openStream(entry: CatalogEntry, input: BedrockInput): Promise<AsyncIterable<Record<string, any>>>;
@@ -112,8 +116,12 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
     if (!request) return refuse('bad_request', {}, 'error');
     entry.workload = request.workload;
 
-    const [{ meta, grants }, config] = await Promise.all([deps.loadUser(caller.userId), deps.loadConfig()]);
+    const [{ meta, grants: stored }, config] = await Promise.all([deps.loadUser(caller.userId), deps.loadConfig()]);
     const now = deps.now();
+    const grants = await ensureTrial(caller.userId, meta, stored, config, now, {
+      reload: () => deps.loadGrants(caller.userId),
+      create: deps.createTrial,
+    });
     const plan = resolvePlan(meta, grants, config, now);
     const used = plan.periodKey ? await deps.periodUsed(caller.userId, plan.periodKey) : 0;
     const denied = denial(plan, used, config.globalPause);

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
-const { acquireLease, cachedConfig, usageItem, readGlobalDaily, addGlobalDailyTotal } = loadTs('lambda/ai-proxy/store.ts');
+const { acquireLease, cachedConfig, usageItem, readGlobalDaily, addGlobalDailyTotal, queryGrants, putTrial } = loadTs('lambda/ai-proxy/store.ts');
 
 const ccf = () => Object.assign(new Error('c'), { name: 'ConditionalCheckFailedException' });
 const NOW = new Date(1_800_000_000_000);
@@ -129,4 +129,26 @@ test('adding to the global daily total is one atomic ADD on the Hong Kong day co
     ReturnValues: 'UPDATED_NEW',
   });
   await assert.rejects(addGlobalDailyTotal(async () => { throw new Error('boom'); }, 'lim', 1, at), /boom/);
+});
+
+test('grants are read page by page, strongly consistent only when asked', async () => {
+  const sent: any[] = [];
+  const send = async (c: any) => { sent.push(c.input); return sent.length === 1 ? { Items: [{ grantId: 'a' }], LastEvaluatedKey: { userId: 'u1', grantId: 'a' } } : { Items: [{ grantId: 'b' }] }; };
+  assert.deepEqual(await queryGrants(send, 'grants', 'u1', true), [{ grantId: 'a' }, { grantId: 'b' }]);
+  assert.deepEqual(sent, [
+    { TableName: 'grants', KeyConditionExpression: 'userId = :u', ExpressionAttributeValues: { ':u': 'u1' }, ExclusiveStartKey: undefined, ConsistentRead: true },
+    { TableName: 'grants', KeyConditionExpression: 'userId = :u', ExpressionAttributeValues: { ':u': 'u1' }, ExclusiveStartKey: { userId: 'u1', grantId: 'a' }, ConsistentRead: true },
+  ]);
+  sent.length = 0;
+  await queryGrants(async (c: any) => { sent.push(c.input); return {}; }, 'grants', 'u1', false);
+  assert.equal(sent[0].ConsistentRead, false);
+});
+
+test('the trial is one conditional put: true when written, false when the row exists, other errors rethrown', async () => {
+  const item = { userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: 'a', validUntil: 'b', createdAt: 'a', createdBy: 'auto-trial' };
+  const sent: any[] = [];
+  assert.equal(await putTrial(async (c: any) => { sent.push([c.constructor.name, c.input]); return {}; }, 'grants', item), true);
+  assert.deepEqual(sent, [['PutCommand', { TableName: 'grants', Item: item, ConditionExpression: 'attribute_not_exists(userId)' }]]);
+  assert.equal(await putTrial(async () => { throw ccf(); }, 'grants', item), false);
+  await assert.rejects(putTrial(async () => { throw new Error('boom'); }, 'grants', item), /boom/);
 });

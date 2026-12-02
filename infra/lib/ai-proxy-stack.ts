@@ -88,7 +88,8 @@ export class AiProxyStack extends cdk.Stack {
       iam.Grant.addToPrincipal({ grantee: proxyFn, actions, resourceArns: [table.tableArn] });
     allow(props.aiTables.config, 'dynamodb:GetItem');
     allow(props.userMetaTable, 'dynamodb:GetItem');
-    allow(props.aiTables.grants, 'dynamodb:Query');
+    // PutItem is the conditional write of the automatic trial; grants are otherwise written only by the founder's CLI.
+    allow(props.aiTables.grants, 'dynamodb:Query', 'dynamodb:PutItem');
     allow(props.aiTables.period, 'dynamodb:GetItem', 'dynamodb:UpdateItem');
     allow(props.aiTables.usage, 'dynamodb:PutItem');
     allow(limitsTable, 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem');

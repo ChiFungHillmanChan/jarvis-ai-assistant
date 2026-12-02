@@ -31,7 +31,8 @@ function load(file, cache, cdkLib) {
   return loaded.exports;
 }
 
-exports.appStackIds = function appStackIds(envName) {
+// Constructs the app for one env and hands it to `read` before the temporary output directory is removed.
+function withApp(envName, read) {
   const context = { ...JSON.parse(fs.readFileSync(path.join(root, 'cdk.json'), 'utf8')).context, env: envName, 'aws:cdk:bundling-stacks': [] };
   const outdir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-app-stacks-test-'));
   let app;
@@ -44,8 +45,20 @@ exports.appStackIds = function appStackIds(envName) {
   const cdkLib = new Proxy(cdk, { get: (target, key) => (key === 'App' ? FixtureApp : target[key]) });
   try {
     load(path.join(root, 'bin/jarvis.ts'), new Map(), cdkLib);
-    return app.node.children.filter((child) => cdk.Stack.isStack(child)).map((stack) => stack.node.id);
+    return read(app);
   } finally {
     fs.rmSync(outdir, { recursive: true, force: true });
   }
+}
+
+exports.appStackIds = function appStackIds(envName) {
+  return withApp(envName, (app) => app.node.children.filter((child) => cdk.Stack.isStack(child)).map((stack) => stack.node.id));
+};
+
+/** Environment variable names of the /me function as bin/jarvis.ts wires it for one env. */
+exports.meFunctionEnvironment = function meFunctionEnvironment(envName) {
+  return withApp(envName, (app) => {
+    const fn = app.node.findChild(`Jarvis-${envName}-Payment`).node.findChild('MeFn');
+    return cdk.Stack.of(fn).resolve(fn.node.defaultChild.environment).variables;
+  });
 };

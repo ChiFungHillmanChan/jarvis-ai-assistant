@@ -149,7 +149,8 @@ test('the proxy role gets exactly the DynamoDB actions store.ts calls, on table 
   const expected: Record<string, string[]> = {
     TblConfig: ['dynamodb:GetItem'],
     TblUsers: ['dynamodb:GetItem'],
-    TblGrants: ['dynamodb:Query'],
+    // PutItem is the conditional write of the automatic trial, the only grant the request path may create.
+    TblGrants: ['dynamodb:PutItem', 'dynamodb:Query'],
     TblPeriod: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
     TblUsage: ['dynamodb:PutItem'],
     AiLimitsTable: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],

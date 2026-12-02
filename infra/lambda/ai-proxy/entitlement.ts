@@ -7,6 +7,8 @@ export interface Grant {
   validFrom: string;
   validUntil: string;
   createdAt: string;
+  /** Who made the grant: 'auto-trial' for the server, anything else for a person. */
+  createdBy?: string;
   revokedAt?: string;
 }
 
@@ -59,10 +61,14 @@ export function resolvePlan(meta: Record<string, unknown> | undefined, grants: G
 
   const grant = activeGrant(grants, now);
   if (grant) {
+    // A trial is one credit for the grant's whole life, so it is counted per grant and never refills.
+    // Every other grant is a monthly allowance counted per Hong Kong month.
+    const trial = grant.type === 'trial';
     const month = hkMonth(now);
     return {
-      entitled: true, source: 'grant', state: grant.type === 'trial' ? 'grant_trial' : 'complimentary',
-      periodKey: month.key, periodEndsAt: month.endsAt,
+      entitled: true, source: 'grant', state: trial ? 'grant_trial' : 'complimentary',
+      periodKey: trial ? `g${grant.grantId}` : month.key,
+      periodEndsAt: trial ? new Date(Date.parse(grant.validUntil)).toISOString() : month.endsAt,
       includedMicros: grant.creditMicros, capMicros: override ?? grant.creditMicros, hardStop: true, meterToStripe: false,
     };
   }
@@ -95,8 +101,53 @@ export function denial(plan: Plan, usedMicros: number, paused: boolean): Denial 
   if (plan.state === 'suspended') return 'suspended';
   if (!plan.entitled) return 'not_entitled';
   if (paused) return 'paused';
-  if (usedMicros >= plan.capMicros) return plan.state === 'trial' ? 'trial_credit_used' : 'cap_reached';
+  if (usedMicros >= plan.capMicros) return plan.state === 'trial' || plan.state === 'grant_trial' ? 'trial_credit_used' : 'cap_reached';
   return null;
+}
+
+export const AUTO_TRIAL_GRANT_ID = 'auto-trial';
+
+/** A row of the grants table. It holds grant facts only: never an email, a name or any content. */
+export type GrantItem = Grant & { userId: string };
+
+/** The one automatic trial a user can ever have, or null when automatic trials are off. */
+export function autoTrialGrant(userId: string, config: AiConfig, now: Date): GrantItem | null {
+  if (!(config.autoTrialCreditMicros > 0)) return null;
+  const at = now.toISOString();
+  return {
+    userId, grantId: AUTO_TRIAL_GRANT_ID, type: 'trial', creditMicros: config.autoTrialCreditMicros,
+    validFrom: at, validUntil: new Date(now.getTime() + config.autoTrialDays * 86_400_000).toISOString(), createdAt: at, createdBy: AUTO_TRIAL_GRANT_ID,
+  };
+}
+
+/** PutCommand input for the trial. The grant id is fixed, so the condition lets the write succeed once per user, ever. */
+export function autoTrialPut(table: string, item: GrantItem): { TableName: string; Item: GrantItem; ConditionExpression: string } {
+  return { TableName: table, Item: item, ConditionExpression: 'attribute_not_exists(userId)' };
+}
+
+export interface TrialIo {
+  /** Every grant of the user, read with strong consistency. */
+  reload(): Promise<Grant[]>;
+  /** Writes the trial row; false when the conditional write found the row already there. */
+  create(item: GrantItem): Promise<boolean>;
+}
+
+/**
+ * Gives a signed-in user who has no grant of any kind (none ever, revoked and expired ones included) their one
+ * automatic trial, and returns the grants to resolve the plan from. Nothing is written while trials are off,
+ * the service is paused (which includes an invalid config row), the user is suspended, or a subscription
+ * already gives them access.
+ */
+export async function ensureTrial(userId: string, meta: Record<string, unknown> | undefined, grants: Grant[], config: AiConfig, now: Date, io: TrialIo): Promise<Grant[]> {
+  // Only for a user who has no access at all: a suspended user gets nothing, and a subscriber keeps their allowance.
+  if (grants.length > 0 || config.globalPause || resolvePlan(meta, grants, config, now).state !== 'none') return grants;
+  const item = autoTrialGrant(userId, config, now);
+  if (!item) return grants;
+  // The first read may be eventually consistent: a grant written a moment ago must not be missed.
+  const fresh = await io.reload();
+  if (fresh.length > 0) return fresh;
+  // Losing the conditional write means a parallel request created the trial: use that row.
+  return (await io.create(item)) ? [item] : io.reload();
 }
 
 export interface JarvisAiStatus {
