@@ -32,7 +32,8 @@ npm run build
 # Bootstrap once per account/region
 npm run bootstrap
 
-# Deploy sandbox first to test (multi-stack app: name the stack)
+# Deploy sandbox first to test (multi-stack app: name the stack).
+# Every cdk command needs the three Stripe ids first: see "Stripe id 與合成" below.
 npx cdk deploy --context env=sandbox --profile jarvis-deploy Jarvis-sandbox-Payment
 ```
 
@@ -116,11 +117,13 @@ This bucket only serves the binaries (and an optional mirror of the manifest).
 
 ```bash
 cd infra && npm ci && (cd lambda/registry && npm ci) && npm run build
-npx cdk diff --profile jarvis-deploy --method template --context env=dev --exclusively Jarvis-dev-Registry
-caffeinate -i npm run deploy:dev -- --exclusively Jarvis-dev-Registry
+npx cdk diff --profile jarvis-deploy --method template --context env=dev --context allowMissingStripeIds=true --exclusively Jarvis-dev-Registry
+caffeinate -i npm run deploy:dev -- --context allowMissingStripeIds=true --exclusively Jarvis-dev-Registry
 ```
 
-**不可省略 `--exclusively`**：省略時，CDK 會先以本機的 checkout 部署 Registry 所依賴的 Auth、Data 及 Payment stack；prod 的 Payment stack 如部署時缺少三個 Stripe id，checkout 會回傳 503。`deploy:dev` 是現有部署腳本（`jarvis-deploy` profile；`jarvis` profile 無權使用 CloudFormation）。`cdk diff` 會連接 AWS，因此必須明確指定 profile，以免使用預設憑證；`--method template` 只比較範本，stack 未存在時不會留下 `REVIEW_IN_PROGRESS` 的空 stack。`caffeinate -i` 令 Mac 在部署期間不會因閒置而進入睡眠。GitHub 的設定及次序（environment 須在部署此 stack 之前建立，然後才是簽署用的 secret 及變數）見 `registry/README.md` 的「首次設定」。
+每個 cdk 指令都會合成 Payment stack，所以即使只部署 Registry，亦須提供三個 Stripe id，或明確表示該環境沒有（見下文「Stripe id 與合成」）。dev 現時沒有 Stripe id，所以上面兩行加上 `--context allowMissingStripeIds=true`；prod 必須先匯出三個 id，不可使用這個選項。
+
+**不可省略 `--exclusively`**：省略時，CDK 會先以本機的 checkout 部署 Registry 所依賴的 Auth、Data 及 Payment stack，Payment stack 會以這次指令所給的 Stripe id 覆蓋現有的值。`deploy:dev` 是現有部署腳本（`jarvis-deploy` profile；`jarvis` profile 無權使用 CloudFormation）。`cdk diff` 會連接 AWS，因此必須明確指定 profile，以免使用預設憑證；`--method template` 只比較範本，stack 未存在時不會留下 `REVIEW_IN_PROGRESS` 的空 stack。`caffeinate -i` 令 Mac 在部署期間不會因閒置而進入睡眠。GitHub 的設定及次序（environment 須在部署此 stack 之前建立，然後才是簽署用的 secret 及變數）見 `registry/README.md` 的「首次設定」。
 
 只在本機合成範本、不應連接 AWS 時（例如驗證此 stack），使用以下形式。它清除所有 AWS 憑證來源，並關閉 CDK CLI 的遙測及通告下載；否則 CLI 會以預設 profile 向 STS 查詢帳戶（`sts:GetCallerIdentity`），並向 AWS 營運的端點傳送遙測及下載通告：
 
@@ -129,7 +132,7 @@ mkdir -p /tmp/no-aws && : > /tmp/no-aws/config && : > /tmp/no-aws/credentials
 env -u AWS_PROFILE -u AWS_DEFAULT_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
   AWS_CONFIG_FILE=/tmp/no-aws/config AWS_SHARED_CREDENTIALS_FILE=/tmp/no-aws/credentials \
   AWS_EC2_METADATA_DISABLED=true CDK_DISABLE_CLI_TELEMETRY=true \
-  npx cdk synth --no-notices --context env=dev
+  npx cdk synth --no-notices --context env=dev --context allowMissingStripeIds=true
 ```
 
 ## 付款設定與 sandbox 驗證（2026-09-23；live 未啟用）
@@ -159,7 +162,7 @@ Checkout、Webhook、Portal 及 `/me` Lambda 均為 `Active`／`Successful`，�
 
 `17:42–18:02 UTC` 的 Webhook Lambda 紀錄共 10 次完成執行，最長 1,904.41 ms，沒有 `ERROR`、timeout 或 `Billing operation failed` 紀錄；Lambda `Errors` 指標三個資料點總和為 0。目前沒有逐次 HTTP 回應碼日誌，因此這些數字不能代表每個 Webhook 都回傳 200；本次付款成功同步的證據是 Stripe 付款狀態、DynamoDB 對應資料及 App 自動更新三者一致。
 
-- Checkout 與 webhook 共用 `STRIPE_PRO_PRICE_ID`、`STRIPE_TEAM_PRICE_ID`。CDK 接受 `stripeProPriceId`、`stripeTeamPriceId` context，亦接受同名環境變數。只有明確 `ENV=sandbox` 可回退至既有測試 ID；`dev`／`prod` 缺少有效設定會拒絕建立 Checkout。切換 Stripe 帳戶必須更新兩個價格 ID、Secrets Manager 的 API key／webhook secret，以及帳戶對應的 customer 資料；不能把舊帳戶 customer ID 原樣用於新帳戶。
+- Checkout 與 webhook 共用 `STRIPE_PRO_PRICE_ID`、`STRIPE_TEAM_PRICE_ID`。CDK 接受 `stripeProPriceId`、`stripeTeamPriceId` context，亦接受同名環境變數；缺少時合成會停止（見下文「Stripe id 與合成」）。只有明確 `ENV=sandbox` 可回退至既有測試 ID；`dev`／`prod` 缺少有效設定會拒絕建立 Checkout。切換 Stripe 帳戶必須更新兩個價格 ID、Secrets Manager 的 API key／webhook secret，以及帳戶對應的 customer 資料；不能把舊帳戶 customer ID 原樣用於新帳戶。
 - `STRIPE_PORTAL_CONFIGURATION_ID`（CDK context：`stripePortalConfigurationId`）指定 JARVIS 專用 Portal 設定，避免共用帳戶的其他產品出現在方案管理中。只有 sandbox 可省略並使用帳戶預設；其他環境缺少此值會拒絕開啟 Portal。Portal 中可升降級的產品、取消方式及按比例收費規則須由擁有人在 Stripe 設定，本輪沒有替使用者決定。
 - `TRIAL_DAYS`（CDK context：`trialDays`，預設 28，只接受 1 至 730 的整數）是首次訂閱者的免費試用日數；更改只需重新部署 Payment stack，毋須發佈 App。`/me` 以同一設定顯示試用日數。
 - Stripe restricted key 另需 **Promotion Codes: Read**，App 內「我有優惠碼」才可查核優惠碼。
@@ -175,9 +178,37 @@ Checkout、Webhook、Portal 及 `/me` Lambda 均為 `Active`／`Successful`，�
 
 Stripe 投遞紀錄補充：並行通知曾收到 HTTP 409 `billing_busy`；`invoice.paid` 及後續訂閱更新為 HTTP 200。手動重送同一 `checkout.session.completed` 及 `customer.subscription.created` 事件均回傳 HTTP 200。唯讀核對仍只有一筆測試訂閱，期末取消設定不變。歷史錯誤比例包含這些重試，不應把 Lambda Errors=0 說成所有通知首次都成功。正式 DMG、live 付款及其他異常流程仍需驗收。
 
+### Stripe id 與合成
+
+Payment stack 的三個 Stripe id 不在程式碼庫內，每次合成時由指令提供：
+
+| CDK context | 環境變數 | 格式 |
+| --- | --- | --- |
+| `stripeProPriceId` | `STRIPE_PRO_PRICE_ID` | `price_` 開頭 |
+| `stripeTeamPriceId` | `STRIPE_TEAM_PRICE_ID` | `price_` 開頭 |
+| `stripePortalConfigurationId` | `STRIPE_PORTAL_CONFIGURATION_ID` | `bpc_` 開頭 |
+
+`bin/jarvis.ts` 每次執行都會建立該環境的全部 stack，所以**任何 cdk 指令（`synth`、`diff`、`deploy`，包括以 `--exclusively` 指定其他 stack，以及 `npm run deploy:*`、`scripts/resume.sh`）都必須提供這三個值**。缺少任何一個，或值的格式不對，合成會立即停止並列出欠缺的名稱，不會產生範本，亦不會連接 CloudFormation。以往缺少時會以空字串部署，令 checkout、webhook 及 portal 現有的 id 被清空。
+
+部署前，先以唯讀指令讀出該環境現正使用的值並匯出（把 `ENV_NAME` 改為 `sandbox`、`dev` 或 `prod`）：
+
+```bash
+ENV_NAME=sandbox
+live() { aws lambda get-function-configuration --profile jarvis-deploy --region ap-southeast-1 --function-name "jarvis-$ENV_NAME-$1" --query "Environment.Variables.$2" --output text; }
+export STRIPE_PRO_PRICE_ID="$(live stripe-checkout STRIPE_PRO_PRICE_ID)"
+export STRIPE_TEAM_PRICE_ID="$(live stripe-checkout STRIPE_TEAM_PRICE_ID)"
+export STRIPE_PORTAL_CONFIGURATION_ID="$(live stripe-portal STRIPE_PORTAL_CONFIGURATION_ID)"
+```
+
+讀到的值是空的，或變數不存在（aws 會輸出 `None`）時，合成同樣會停止。更換 Stripe 帳戶時才改用新帳戶的 id，並以 `--context` 或環境變數提供。
+
+只有尚未設定 Stripe id 的環境可以明確略過檢查：加上 `--context allowMissingStripeIds=true`，三個值會以空字串部署。dev 現時屬於這種情況。sandbox 及 prod 已有 id，不應使用這個選項。只在本機合成範本、不作部署時，亦可使用它。
+
+`scripts/resume.sh` 不帶任何 Stripe context，所以執行前必須先匯出上述三個環境變數，否則第 1 步會在合成時停止，其後各步都不會執行。它的最後一步（強制 Lambda 冷啟動）會先讀出函式現有的全部環境變數，只更改 `SECRET_VERSION` 後寫回，不再以固定的清單取代整組變數。
+
 ## JARVIS AI 用戶端合約（`POST /v1/converse` 及 `GET /me` 的 `jarvisAi`）
 
-本節是桌面程式所依據的合約，內容與 `lambda/ai-proxy/` 及 `lambda/me/` 的程式碼一致。金額一律是整數微美元（micros，1,000,000 = US$1），而且是**已收費金額**（AWS 成本 × 2），不是成本。
+本節是桌面程式所依據的合約，內容與 `lambda/ai-proxy/` 及 `lambda/me/` 的程式碼一致。金額一律是整數微美元（micros，1,000,000 = US$1），而且是**已收費金額**（AWS 成本 × 收費倍數，現時是 2），不是成本。
 
 ### 與 `origin/feat/jarvis-ai-credits`（PR #24）相比，合約有以下改變
 
@@ -187,7 +218,8 @@ Stripe 投遞紀錄補充：並行通知曾收到 HTTP 409 `billing_busy`；`inv
 2. **自動試用**：已登入而從未有任何授權的用戶，第一次呼叫 `POST /v1/converse` 或 `GET /me` 時，伺服器會自動建立一筆試用授權（預設 US$1 已收費用量、30 日）。以往這類用戶會得到 402 `not_entitled`，以及 `jarvisAi.entitled: false`。
 3. **試用授權的計算期**：試用授權（`state: "grant_trial"`）的用量按整筆授權的有效期計算，不再按香港曆月計算。所以 `jarvisAi.periodKey` 及 `done.period.key` 的值是 `g<grantId>`（自動試用是 `gauto-trial`），不再是 `mYYYY-MM`；`jarvisAi.periodEndsAt` 是試用到期時間，不再是月底。請把 period key 當作不透明字串。`complimentary` 授權仍按月計算。
 4. **試用額度用完時的代碼**：試用授權用完時回應 402 `{"error":"trial_credit_used"}`（沒有其他欄位）。以往是 402 `cap_reached`（附 `capMicros`、`periodEndsAt`）。`complimentary` 授權用完時仍是 `cap_reached`。
-5. **收費倍數**：`billedMicros` 由成本 × 1.5 改為成本 × 2。欄位不變，只是數值較大。
+5. **收費倍數**：`billedMicros` 由成本 × 1.5 改為成本 × 2。欄位不變，只是數值較大。倍數是設定值（`multiplierBps`），不是常數，營運上可以更改；用戶端不應自行以成本推算收費，一律以伺服器回傳的 `billedMicros`、`usedMicros` 及 `capMicros` 為準。
+6. **自動試用的每日名額**：每個香港日最多建立 5 筆自動試用（`autoTrialMaxPerDay`）。名額用完後才第一次到來的新用戶不會得到試用，回應是原有的 402 `not_entitled`，`/me` 顯示 `state: "none"`；翌日（香港時間）再呼叫時，如有名額便會得到試用。用戶端不能由回應分辨這個情況與其他沒有使用權的情況。
 
 ### 網址及驗證
 
@@ -230,6 +262,11 @@ HTTP 200，`content-type: text/event-stream`。每個事件是一行 `data: <JSO
 
 串流以 `done` 或 `error` 其中一個結束。連線中斷時兩者都收不到，用戶端應當作失敗處理。模型的推理內容不會送出。備用模型（DeepSeek）連同工具使用時，所有事件會在回覆完成後一次過送出。
 
+用戶端須留意：
+
+- **`done.modelId` 可以每次不同。** 主模型開啟串流時出現任何錯誤（不限於節流或無法使用），伺服器都會改用備用模型，所以同一個 `workload` 的兩次請求可以由不同模型回答。用戶端不應假設 `modelId` 固定，亦不應以它作判斷。
+- **`done.period.usedMicros` 只供參考。** 它是請求開始時讀到的用量加上這次的收費。同一用戶有多個請求同時進行時，這個數字不包括其他請求的收費，所以會偏低；多個請求同時通過上限檢查時，實際用量亦可以超過 `capMicros`。準確的用量以 `GET /me` 的 `jarvisAi.usedMicros` 為準。
+
 ### 拒絕的回應
 
 串流開始前被拒絕時，回應是 `content-type: application/json` 的 `{"error": "<代碼>"}`。只有 `cap_reached` 另有 `capMicros` 及 `periodEndsAt` 兩個欄位。檢查次序由上至下：
@@ -241,7 +278,7 @@ HTTP 200，`content-type: text/event-stream`。每個事件是一行 `data: <JSO
 | 503 | `upstream_error` | 暫時取不到 Cognito 的簽署金鑰。可以重試，不應因此登出用戶 |
 | 400 | `bad_request` | 請求內容不符合上文的規則 |
 | 403 | `suspended` | 帳戶的 AI 使用權被停用 |
-| 402 | `not_entitled` | 沒有有效授權：試用已過期或被撤銷、自動試用已關閉，或新用戶在全域暫停期間到來 |
+| 402 | `not_entitled` | 沒有有效授權：試用已過期或被撤銷、自動試用已關閉、當日的自動試用名額已滿，或新用戶在全域暫停期間到來 |
 | 503 | `paused` | 全域暫停（包括設定列無效） |
 | 402 | `trial_credit_used` | 試用授權的額度已用完 |
 | 402 | `cap_reached` | `complimentary` 授權（或日後的訂閱）在本期的用量已達上限。附 `capMicros`、`periodEndsAt` |
@@ -249,9 +286,11 @@ HTTP 200，`content-type: text/event-stream`。每個事件是一行 `data: <JSO
 | 429 | `rate_limited` | 超過每分鐘上限、同時進行中的請求已有 8 個，或 Bedrock 節流 |
 | 409 | `duplicate_request` | `requestId` 在 24 小時內用過 |
 | 502 | `model_unavailable` | 主模型及備用模型都無法使用（包括預算 kill switch 已啟動） |
-| 502 | `upstream_error` | 串流開始前的其他失敗。極少數情況下是 500 |
+| 502 | `upstream_error` | 串流開始前的其他失敗，包括 Bedrock 不接受這個請求的內容。極少數情況下是 500 |
 
 Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429，內容不是上述格式。
+
+**不要自動重試 502。** Bedrock 不接受請求內容時（例如訊息次序或工具定義不合 Bedrock Converse 的規則，而這些規則不在上文的檢查之內），主模型及備用模型都會拒絕，伺服器在兩個模型都試過之後才回應 502 `upstream_error`。同一內容再送一次，結果相同，而且每次都佔用每分鐘上限。502 應顯示為錯誤，由用戶決定是否再試；再試時須用新的 `requestId`。
 
 ### 限制
 
@@ -298,11 +337,16 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 
 試用用完後，`/me` 仍顯示 `entitled: true`、`state: "grant_trial"`，而 `usedMicros >= capMicros`；請求會得到 402 `trial_credit_used`。試用過期或被撤銷後，`/me` 顯示 `entitled: false`、`state: "none"`，請求會得到 402 `not_entitled`；用戶不會再獲得第二次試用。
 
+**`/me` 不能分辨「試用已過期」與「從未有使用權」。** 兩者都是 `entitled: false`、`state: "none"`、`periodKey: null`，回應內沒有過往授權的資料。用戶端如要顯示「試用已結束」，須自行記住曾經見過 `state: "grant_trial"`；只憑一次 `/me` 的回應無法得知。當日自動試用名額已滿，或自動試用已關閉時的新用戶，看到的亦是同一個 `"none"`。
+
 ### 自動試用的規則（伺服器端）
 
 - 條件：已登入、從未有任何授權（已撤銷及已過期的也算有）、沒有被停用、沒有全域暫停，而且自動試用沒有關閉。
 - 授權列的 `grantId` 固定是 `auto-trial`，以「列不存在才寫入」的條件寫入，所以每名用戶一生只會成功一次；同時到達的請求只會建立一筆。列內記有 `createdBy: "auto-trial"`。
-- 額度及有效期在設定列（見下文「JARVIS AI 營運」）的 `autoTrialCreditMicros`（預設 1000000）及 `autoTrialDays`（預設 30，最多 366）。`autoTrialCreditMicros` 設為 0 即關閉自動試用。設定列沒有這兩個欄位時使用預設值。
+- 額度、有效期及每日名額在設定列（見下文「JARVIS AI 營運」）的 `autoTrialCreditMicros`（預設 1000000，最多 20000000）、`autoTrialDays`（預設 30，最多 366）及 `autoTrialMaxPerDay`（預設 5，最多 1000）。`autoTrialCreditMicros` 或 `autoTrialMaxPerDay` 設為 0 即關閉自動試用。
+- 預設值只在**設定列不存在**時使用。設定列一旦存在，必須三個欄位齊備才有自動試用；缺少任何一個，自動試用即視為關閉（其他服務照常）。任何一個欄位超出範圍時，整個設定列無效，等同全域暫停。
+- 每日名額：每個香港日（00:00 起計）最多建立 `autoTrialMaxPerDay` 筆自動試用，所有用戶合計。伺服器在寫入試用之前，先對授權表內保留的計數列（`userId` 為 `#auto-trial-day`、`grantId` 為香港日期，內容是當日已計算的用戶 id）作一次條件式更新。已有任何授權列的用戶不會佔用名額；同一用戶同時到達的多個請求只佔一個名額。名額已滿時不寫入試用列，用戶得到 402 `not_entitled`。計數列不會自動刪除，每日一列。
+- 建立試用及因名額已滿而拒絕時，各記錄一行日誌（`auto_trial_created`、`auto_trial_refused`），內容只有用戶 id 的雜湊及香港日期，沒有電郵或任何內容。
 - `/me` 的自動試用只在有 AI 代理的環境（現時只有 sandbox）開啟。
 - 任何能登入的人都會得到試用：user pool 開放自行註冊，伺服器沒有測試者名單。全域每日上限及月度預算是總額的限制。
 
@@ -316,7 +360,7 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 # 選項：--env sandbox|dev|prod（預設 sandbox）、--profile <aws profile>（預設 jarvis-deploy）
 ```
 
-指令先在該環境的 user pool 找出用戶，顯示將要寫入的內容，輸入 `yes` 後才寫入。`--usd` 是已收費金額（大於 0、最多 100）；`--days` 是 1 至 366。`trial` 是整個有效期內的一筆額度；`complimentary_pro` 是每個香港曆月的額度。用戶同時有多於一筆有效授權時，以最新建立的一筆為準。撤銷只標記 `revokedAt`，不會刪除該列。
+指令先在該環境的 user pool 找出用戶，顯示該 Cognito 帳戶的狀態（`UserStatus`、是否啟用、是否外部供應商身份）及將要寫入的內容，輸入 `yes` 後才寫入；`--env prod` 須輸入 `prod`。輸入其他內容，或 stdin 已關閉（例如以管道執行），不會寫入，指令顯示「Nothing was written.」並以非零狀態結束。已停用的帳戶不能建立授權（仍可列出及撤銷）。`--usd` 是已收費金額（大於 0、最多 100）；`--days` 是 1 至 366。`trial` 是整個有效期內的一筆額度；`complimentary_pro` 是每個香港曆月的額度。用戶同時有多於一筆有效授權時，以最新建立的一筆為準。撤銷只標記 `revokedAt`，不會刪除該列。
 
 ## JARVIS AI 營運（kill switch、全域暫停、安全服務）
 
@@ -340,7 +384,7 @@ aws budgets execute-budget-action --profile jarvis-deploy \
 
 若本月花費仍高於 150%，reset 後 action 可能立即再次觸發；先處理花費來源，或接受它再次封鎖。不要為了繞過它而移除 policy 或預算。
 
-**為所有人暫停 AI，或調整全域每日上限。** 兩者都在 DynamoDB 表 `jarvis-<env>-ai-config`，鍵為 `{"config": "current"}` 的那一列，設定以 JSON 字串存放在 `body` 欄位內：`globalPause`（`true` 即暫停，請求回 503 `paused`）及 `globalDailyCapMicros`（當日香港時間所有用戶合計的 billed 微美元上限，整數；shipped default 為 10000000，即 US$10）。同一列亦有 `autoTrialCreditMicros` 及 `autoTrialDays`（自動試用的額度與日數，前者設為 0 即關閉自動試用）以及 `multiplierBps`（收費倍數，20000 即 2 倍）；設定列一旦存在，列內的值會蓋過 `config/jarvis-ai.json` 的預設值。proxy 最多快取 30 秒，`/me` 每次重讀，毋須部署；改動最遲約 30 秒生效。
+**為所有人暫停 AI，或調整全域每日上限。** 兩者都在 DynamoDB 表 `jarvis-<env>-ai-config`，鍵為 `{"config": "current"}` 的那一列，設定以 JSON 字串存放在 `body` 欄位內：`globalPause`（`true` 即暫停，請求回 503 `paused`）及 `globalDailyCapMicros`（當日香港時間所有用戶合計的 billed 微美元上限，整數；shipped default 為 10000000，即 US$10）。同一列亦有 `autoTrialCreditMicros`、`autoTrialDays` 及 `autoTrialMaxPerDay`（自動試用的額度、日數及每日名額）以及 `multiplierBps`（收費倍數，20000 即 2 倍）；設定列一旦存在，列內的值會蓋過 `config/jarvis-ai.json` 的預設值，而且列內缺少任何一個自動試用欄位即代表自動試用關閉。proxy 最多快取 30 秒，`/me` 每次重讀，毋須部署；改動最遲約 30 秒生效。
 
 ```bash
 # 1. 在 infra/ 內把現有的列存成 ai-config-item.json；內容為 null 代表尚未建立，第 2 步會改用 defaults
@@ -348,17 +392,29 @@ aws dynamodb get-item --profile jarvis-deploy --region ap-southeast-1 \
   --table-name jarvis-<env>-ai-config --key '{"config":{"S":"current"}}' \
   --query Item --output json > ai-config-item.json
 
-# 2. 以現有列的 body 為底（列不存在時用 config/jarvis-ai.json 的完整 defaults），只修改 globalPause / globalDailyCapMicros，
+# 2. 以現有列的 body 為底（列不存在時用 config/jarvis-ai.json 的完整 defaults），只修改指定的欄位，
 #    其餘欄位原樣保留，結果寫回 ai-config-item.json。指令前不加變數即不作任何修改。
 #    暫停：在指令前加 PAUSE=true；恢復：加 PAUSE=false；改上限：加 CAP=<微美元整數>（例如 CAP=5000000 即 US$5）
-node -e 'const fs=require("fs");const row=JSON.parse(fs.readFileSync("ai-config-item.json","utf8"));const d=row?JSON.parse(row.body.S):require("./config/jarvis-ai.json").defaults;if(process.env.PAUSE&&!["true","false"].includes(process.env.PAUSE))throw new Error("PAUSE must be true or false");if(process.env.PAUSE)d.globalPause=process.env.PAUSE==="true";if(process.env.CAP)d.globalDailyCapMicros=Number(process.env.CAP);if(!Number.isSafeInteger(d.globalDailyCapMicros)||d.globalDailyCapMicros<=0)throw new Error("CAP must be a positive integer");fs.writeFileSync("ai-config-item.json",JSON.stringify({config:{S:"current"},body:{S:JSON.stringify(d)}}))'
+#    關閉自動試用：加 TRIALS=off（把 autoTrialCreditMicros 設為 0）；重新開啟：加 TRIALS=on（三個自動試用欄位改回 defaults 的值）
+node -e 'const fs=require("fs");const row=JSON.parse(fs.readFileSync("ai-config-item.json","utf8"));const defaults=require("./config/jarvis-ai.json").defaults;const d=row?JSON.parse(row.body.S):{...defaults};if(process.env.PAUSE&&!["true","false"].includes(process.env.PAUSE))throw new Error("PAUSE must be true or false");if(process.env.PAUSE)d.globalPause=process.env.PAUSE==="true";if(process.env.CAP)d.globalDailyCapMicros=Number(process.env.CAP);if(!Number.isSafeInteger(d.globalDailyCapMicros)||d.globalDailyCapMicros<=0)throw new Error("CAP must be a positive integer");if(process.env.TRIALS&&!["on","off"].includes(process.env.TRIALS))throw new Error("TRIALS must be on or off");if(process.env.TRIALS==="off")d.autoTrialCreditMicros=0;if(process.env.TRIALS==="on")for(const k of ["autoTrialCreditMicros","autoTrialDays","autoTrialMaxPerDay"])d[k]=defaults[k];fs.writeFileSync("ai-config-item.json",JSON.stringify({config:{S:"current"},body:{S:JSON.stringify(d)}}))'
 
 # 3. 整列寫入
 aws dynamodb put-item --profile jarvis-deploy --region ap-southeast-1 \
   --table-name jarvis-<env>-ai-config --item file://ai-config-item.json
 ```
 
-`body` 必須是完整、有效的設定，不可只寫 `globalPause` 或 `globalDailyCapMicros` 兩個欄位；內容無效時 proxy 會失效關閉（fail closed），等同全域暫停。列不存在時 proxy 使用 `config/jarvis-ai.json` 的 defaults，所以只有要暫停或改上限時才需建立這一列。`ai-config-item.json` 寫入後即可刪除，不要提交。
+`body` 必須是完整、有效的設定，不可只寫 `globalPause` 或 `globalDailyCapMicros` 兩個欄位；內容無效時 proxy 會失效關閉（fail closed），等同全域暫停。列不存在時 proxy 使用 `config/jarvis-ai.json` 的 defaults，所以只有要暫停、改上限或更改自動試用時才需建立這一列。`ai-config-item.json` 寫入後即可刪除，不要提交。
+
+**關閉自動試用，改為逐個測試者人手授權。** 自動試用開啟時，任何能登入的人都可以得到試用（每日最多 `autoTrialMaxPerDay` 人）。要完全關閉：依上面三個步驟，在第 2 步的指令前加 `TRIALS=off`（即把設定列的 `autoTrialCreditMicros` 設為 0），寫入後最遲約 30 秒生效。其後新用戶得到 402 `not_entitled`，已建立的試用不受影響。然後為每位測試者人手建立授權（測試者須先登入一次，令 user pool 內有該帳戶）：
+
+```bash
+cd infra && (cd lambda/me && npm ci)
+node scripts/grant.ts create tester@example.com --type trial --usd 1 --days 30    # 顯示帳戶狀態及將寫入的列，輸入 yes 才寫入
+node scripts/grant.ts list   tester@example.com                                   # 核對
+node scripts/grant.ts revoke tester@example.com <grantId>                         # 收回
+```
+
+如只想減慢而不是關閉，可把設定列的 `autoTrialMaxPerDay` 改小（例如 1）。已得到自動試用的用戶再獲人手授權時，以最新建立的一筆為準。
 
 **GuardDuty 與 IAM Access Analyzer 不在 CDK 內，須用 CLI 在 `ap-southeast-1` 與 `ap-northeast-1` 各啟用一次**（每個 region 各自獨立；GuardDuty 未啟用時，finding 警報規則不會收到任何事件）：
 

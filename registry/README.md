@@ -196,13 +196,14 @@ node --experimental-strip-types registry/validate.ts registry/registry.json
      test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" &&
      test -z "$(git status --porcelain -- infra)" &&
      cd infra && npm ci && (cd lambda/registry && npm ci) && npm run build
-   cd "${MAIN_CHECKOUT:?先執行第 0 步}/infra" && npx cdk diff --profile jarvis-deploy --method template --context env=dev --exclusively Jarvis-dev-Registry
+   cd "${MAIN_CHECKOUT:?先執行第 0 步}/infra" && npx cdk diff --profile jarvis-deploy --method template --context env=dev --context allowMissingStripeIds=true --exclusively Jarvis-dev-Registry
    cd "${MAIN_CHECKOUT:?先執行第 0 步}/infra" &&
      test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" &&
      test -z "$(git status --porcelain -- .)" &&
-     caffeinate -i npm run deploy:dev -- --exclusively Jarvis-dev-Registry
+     caffeinate -i npm run deploy:dev -- --context allowMissingStripeIds=true --exclusively Jarvis-dev-Registry
    ```
-   **不可省略 `--exclusively`**：省略時，CDK 會先以本機的 checkout 部署 Registry 所依賴的 Auth、Data 及 Payment stack；prod 的 Payment stack 如部署時缺少三個 Stripe id，checkout 會回傳 503。
+   每個 cdk 指令都會合成 Payment stack，缺少三個 Stripe id 時合成會停止（見 `infra/README.md` 的「Stripe id 與合成」）。dev 現時沒有 Stripe id，所以上面的指令加上 `--context allowMissingStripeIds=true`。
+   **不可省略 `--exclusively`**：省略時，CDK 會先以本機的 checkout 部署 Registry 所依賴的 Auth、Data 及 Payment stack，Payment stack 會以這次指令所給的 Stripe id 覆蓋現有的值。
    `cdk diff` 加上 `--method template`，只比較範本，不建立 change set。stack 未存在時，不加這個選項的 `cdk diff` 會建立 change set，並留下一個狀態為 `REVIEW_IN_PROGRESS` 的空 stack（2026-11-16 在 dev 發生過；其後的部署會沿用它，無須刪除）。
    部署以 `caffeinate -i` 執行，Mac 在部署期間不會因閒置而進入睡眠；2026-11-16 的一次部署曾因 Mac 睡眠而停頓約 40 分鐘。部署腳本遇到 IAM 改動時會在終端機要求確認，因此須在可輸入的終端機視窗執行。
    檢查：應列出 `RegistryBucketName`、`RegistryPublisherRoleArn` 及 `RegistryUrl` 三項輸出（第 7 步用前兩項，第 9 步用 `RegistryUrl`）；以 `RegistryUrl` 執行的 `curl` 應顯示 `503`，即端點已存在、但未有發佈內容（第 9 步之後才會是 `200`）。
@@ -301,6 +302,8 @@ node --experimental-strip-types registry/validate.ts registry/registry.json
       test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" &&
       test -z "$(git status --porcelain -- infra)" &&
       cd infra && npm ci && (cd lambda/registry && npm ci) && npm run build
+    # prod 已有 Stripe id：先依 infra/README.md 的「Stripe id 與合成」以 ENV_NAME=prod 匯出三個環境變數，否則以下指令會在合成時停止。
+    # prod 不可使用 allowMissingStripeIds。
     cd "${MAIN_CHECKOUT:?先執行第 0 步}/infra" && npx cdk diff --profile jarvis-deploy --method template --context env=prod --exclusively Jarvis-prod-Registry
     cd "${MAIN_CHECKOUT:?先執行第 0 步}/infra" &&
       test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" &&
