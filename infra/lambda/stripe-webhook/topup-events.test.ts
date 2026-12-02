@@ -675,6 +675,52 @@ test('a refund that would have to take credit from more lots than one transactio
   assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref]).sort(), [['change_too_large', 'dp_big'], ['change_too_large', 're_big'], ['dispute_opened', 'dp_big']]);
 });
 
+test('a refund issued again fits one transaction however many lots the first one drew on, and one too large to write leaves nothing noted when it fails', async () => {
+  const lots = async (h: any, count: number, micros: number) => {
+    session(h, 'cs_a', 50); await paid(h, 'cs_a');
+    const spent = h.ledger.item(TABLE, { pk: 'user#user_fixture', sk: 'a#lot#cs_a' });
+    h.ledger.seed(TABLE, { ...spent, remainingMicros: 0 });
+    for (let i = 0; i < count; i++) {
+      const lotId = `cs_x${String(i).padStart(2, '0')}`;
+      h.ledger.seed(TABLE, { ...spent, sk: `a#lot#${lotId}`, lotId, paymentIntentId: `pi_${lotId}`, remainingMicros: micros });
+    }
+  };
+  const transacts = (h: any) => h.ledger.log.filter((entry: any) => entry.kind === 'Transact').map((entry: any) => entry.input.TransactItems.length);
+  const others = async (h: any) => (await state(h)).lots.filter((l: any) => l.lotId !== 'cs_a').reduce((sum: number, l: any) => sum + l.remainingMicros, 0);
+
+  // The lot is spent; the refund draws on forty other lots and still owes the rest: close to the limit, and written.
+  let h = setup();
+  await lots(h, 40, 100_000);
+  await send(h, 'refund.created', refund('re_1', 'cs_a', 5_000));
+  assert.deepEqual([await others(h), (await state(h)).debtMicros, flags(h).map((row: any) => row.kind)], [0, 6_410_256 - 4_000_000, ['debt_recorded']]);
+  const first = transacts(h).at(-1);
+  assert.ok(first > 80 && first <= 100, String(first));
+  // It fails: one small write notes HK$50 on the lot. Nothing is given back.
+  await send(h, 'refund.failed', refund('re_1', 'cs_a', 5_000, { status: 'failed' }));
+  assert.deepEqual([(await lot(h, 'cs_a')).unrefundedCents, await others(h), (await state(h)).debtMicros, transacts(h).at(-1)], [5_000, 0, 2_410_256, 5]);
+  // Issued again: nothing more is taken from any lot, nothing more is owed, and the write is a handful of rows.
+  assert.equal((await send(h, 'refund.created', refund('re_2', 'cs_a', 5_000))).statusCode, 200);
+  assert.deepEqual([(await lot(h, 'cs_a')).unrefundedCents, (await lot(h, 'cs_a')).refundedCents, await others(h), (await state(h)).debtMicros], [0, 5_000, 0, 2_410_256]);
+  assert.ok(transacts(h).at(-1) <= 6, String(transacts(h).at(-1)));
+  assert.deepEqual(flags(h).map((row: any) => row.kind), ['debt_recorded', 'refund_reversed']);
+  assert.deepEqual(rows(h, 'h#').filter((row: any) => row.ref === 're_2').map((row: any) => [row.kind, row.usdMicros]), [['refund', 0]]);
+
+  // Sixty lots: the refund cannot be written at all, so nothing was removed. When it then fails there is nothing to
+  // note, the user is told nothing, and the failure is remembered for a late succeeded report.
+  h = setup();
+  await lots(h, 60, 100_000);
+  await send(h, 'refund.created', refund('re_big', 'cs_a', 5_000));
+  assert.deepEqual(flags(h).map((row: any) => row.kind), ['change_too_large']);
+  assert.equal((await send(h, 'refund.failed', refund('re_big', 'cs_a', 5_000, { status: 'failed' }))).statusCode, 200);
+  assert.deepEqual([(await lot(h, 'cs_a')).unrefundedCents, (await lot(h, 'cs_a')).refundedCents, await others(h), rows(h, 'n#').length], [0, 0, 6_000_000, 0]);
+  assert.deepEqual(flags(h).map((row: any) => row.kind), ['change_too_large']);
+  assert.equal((await send(h, 'refund.updated', refund('re_big', 'cs_a', 5_000))).statusCode, 200);
+  assert.deepEqual([await others(h), flags(h).map((row: any) => row.kind)], [6_000_000, ['change_too_large', 'refund_not_applied']]);
+  // The refund issued again is a new deduction of the same size: too large again, flagged again, nothing taken.
+  assert.equal((await send(h, 'refund.created', refund('re_big2', 'cs_a', 5_000))).statusCode, 200);
+  assert.deepEqual([await others(h), (await lot(h, 'cs_a')).refundedCents, flags(h).map((row: any) => [row.kind, row.ref])], [6_000_000, 0, [['change_too_large', 're_big'], ['refund_not_applied', 're_big'], ['change_too_large', 're_big2']]]);
+});
+
 test('top-up events write no user data to the log, and subscription events are still handled as before', async () => {
   const h = setup();
   session(h, 'cs_a', 50); await paid(h, 'cs_a');
