@@ -23,7 +23,8 @@ export interface MailPage { messages: MailMessage[]; total: number | null; has_m
 export interface MailSyncResult { saved: number; has_more: boolean; warning: string | null }
 export interface MailAnalysis { text: string; mode: string; model: string; source_ids: number[]; omitted_messages: number; input_tokens: number; output_tokens: number; cached_tokens: number }
 export const mailWorkspace = (accountId?: string) => invoke<MailWorkspace>("mail_workspace", { accountId: accountId || undefined });
-export const mailConnectAccount = () => invoke<MailAccount>("mail_connect_account");
+/** With `accountId`, reconnect that mailbox: Google opens on its address, and any other account is refused. */
+export const mailConnectAccount = (accountId?: string) => invoke<MailAccount>("mail_connect_account", { accountId });
 export const mailCancelConnect = () => invoke<void>("mail_cancel_connect");
 export const mailDisconnectAccount = (accountId: string) => invoke<void>("mail_disconnect_account", { accountId });
 export const mailRemoveAccount = (accountId: string) => invoke<void>("mail_remove_account", { accountId });

@@ -10,6 +10,7 @@ import { analysisSource, backendUtc, categoryLabel, decodeEntities, fileSize, fo
 import { openUrl } from "../lib/commands";
 import { useUiLocale } from "../i18n";
 import { parseAiError, type AiProblem, type Pick } from "../lib/ai-error";
+import { reconnectErrorText } from "../lib/google-reconnect";
 import ConsentCard from "../components/ConsentCard";
 import ModelErrorCard from "../components/ModelErrorCard";
 import Select from "../ui/Select";
@@ -56,6 +57,8 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [revision, setRevision] = useState(0);
+  // The mailbox whose sync just failed; the alert offers to reconnect it if that is why.
+  const [failedId, setFailedId] = useState("");
   const operation = useRef(false);
   const connectCancelled = useRef(false);
   const stored = useRef("");
@@ -155,7 +158,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
   }, [sorting, accountId]);
   async function run(label: string, action: () => Promise<void>, refresh = true, redo?: (pick: Pick | null) => Promise<void>) {
     if (operation.current) return;
-    operation.current = true; setBusy(label); setError(""); setNotice(""); setAiProblem(null);
+    operation.current = true; setBusy(label); setError(""); setNotice(""); setAiProblem(null); setFailedId("");
     try { await action(); if (refresh) { setRevision(n => n + 1); setAnalysis(null); } }
     catch (e) {
       const problem = redo ? parseAiError(e) : null;
@@ -171,19 +174,23 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
     return run(text("AI sorting", "AI 整理"), async () => setNotice(await triageNow(3)), true, () => sortWithAi());
   }
   const connectLabel = text("Connect Gmail", "連接 Gmail");
-  function connectAccount() {
+  // With `target`, reconnect that mailbox: Google opens on its address, and
+  // the mailbox then catches up without another click.
+  function connectAccount(target?: MailAccount) {
     connectCancelled.current = false;
+    const done: { account?: MailAccount } = {};
     return run(connectLabel, async () => {
       try {
-        const connected = await mail.mailConnectAccount();
+        const connected = await mail.mailConnectAccount(target?.id);
         setAccountId(connected.id); setOffset(0);
-        setNotice(text("Connected. Choose Sync to download your mail.", "已連接。請按「同步」下載郵件。"));
+        if (target) done.account = connected;
+        else setNotice(text("Connected. Choose Sync to download your mail.", "已連接。請按「同步」下載郵件。"));
       } catch (e) {
         // Cancelling a sign-in the user abandoned is not a failure.
         if (connectCancelled.current) { setNotice(text("Gmail sign-in cancelled.", "已取消 Gmail 登入。")); return; }
-        throw e;
+        throw (target && reconnectErrorText(e, target.email, text)) || e;
       }
-    });
+    }).then(() => { if (done.account) return sync(done.account); });
   }
   // Closing the browser tab tells JARVIS nothing; this stops the wait.
   function cancelConnect() {
@@ -251,7 +258,8 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
           saved += result.saved;
           if (result.warning) notes.push(accounts.length > 1 ? `${item.email}：${result.warning}` : result.warning);
         } catch (e) {
-          if (accounts.length === 1) throw e;
+          // Google may have just refused this mailbox: show that on its row now.
+          if (accounts.length === 1) { setFailedId(item.id); refreshWorkspace(); throw e; }
           notes.push(`${item.email}：${String(e)}`);
         }
       }
@@ -262,6 +270,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
     });
   }
   const statusText = busy ? text(`${busy} in progress…`, `${busy}中…`) : notice;
+  const dead = error ? workspace?.accounts.find(item => item.id === failedId && !item.connected) : undefined;
   const selectionActive = selected.length > 0;
   const heading = view === "attention" ? text("Needs attention", "需要處理")
     : view === "due" ? text("Follow-ups and dates", "待辦及日程")
@@ -281,7 +290,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
     {aiProblem && (aiProblem.problem.kind === "failure"
       ? <ModelErrorCard failure={aiProblem.problem.failure} onRetry={pick => { const { redo } = aiProblem; setAiProblem(null); return redo(pick); }} />
       : <ConsentCard request={aiProblem.problem.consent} onAgreed={() => { const { redo } = aiProblem; setAiProblem(null); void redo(null); }} onClose={() => setAiProblem(null)} />)}
-    {error && <div role="alert" className="mail-alert"><span>{error}</span><button onClick={() => { setError(""); setRevision(n => n + 1); }}>{text("Reload", "重新載入")}</button></div>}
+    {error && <div role="alert" className="mail-alert"><span>{error}</span>{dead && <button className="mail-primary" onClick={() => { void connectAccount(dead); }}>{text(`Reconnect ${dead.email}`, `重新連接 ${dead.email}`)}</button>}<button onClick={() => { setError(""); setRevision(n => n + 1); }}>{text("Reload", "重新載入")}</button></div>}
     <div className={`mail-layout${messageId !== null ? " has-message" : ""}`}>
       <nav className="mail-sidebar" aria-label={text("Mail views", "郵件分類")}>
         {nav(text("Needs attention", "需要處理"), view === "attention", () => choose({ view: "attention" }), triage?.attention)}
@@ -299,6 +308,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
             <span className="mail-nav-label"><span className="mail-ellipsis">{item.email}</span><small className={item.connected ? "" : "is-warning"}>{item.connected ? text(`Synced ${dateTime(item.last_synced)}`, `上次同步 ${dateTime(item.last_synced)}`) : text("Reconnect needed", "需要重新連接")}</small></span>
           </button>
           <button className="mail-quiet mail-icon-button" aria-label={text(`Manage ${item.email}`, `管理 ${item.email}`)} onClick={() => setEditor({ type: "account", account: item })}>{text("Manage", "管理")}</button>
+          {!item.connected && <button className="mail-account-reconnect" disabled={!!busy} aria-label={text(`Reconnect ${item.email}`, `重新連接 ${item.email}`)} onClick={() => { void connectAccount(item); }}>{text("Reconnect", "重新連接")}</button>}
         </div>)}
         {busy === connectLabel
           ? <button className="mail-wide" onClick={cancelConnect}>{text("Cancel Gmail sign-in", "取消 Gmail 登入")}</button>
@@ -404,8 +414,9 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
       {editor.type === "group" && <><h2>{editor.id ? text("Edit group", "編輯群組") : text("New group", "新增群組")}</h2>{editor.members?.length ? <p className="mail-hint">{text(`The ${editor.members.length} selected emails will be added.`, `會加入已選的 ${editor.members.length} 封郵件。`)}</p> : null}<label>{text("Group name", "群組名稱")}<input autoFocus required maxLength={100} value={editor.name} onChange={e => setEditor({ ...editor, name: e.target.value })} /></label><label>{text("Your instructions", "你的指示")}<textarea rows={6} maxLength={8000} value={editor.instructions} onChange={e => setEditor({ ...editor, instructions: e.target.value })} placeholder={text("For example: list the questions I need to answer and their deadlines.", "例如：列出需要我回覆的問題及截止日期。")} /></label></>}
       {editor.type === "memory" && <><h2>{editor.input.id ? text("Edit memory", "編輯記憶") : text("Add memory", "新增記憶")}</h2><label>{text("Content", "內容")}<textarea autoFocus required maxLength={2000} rows={4} value={editor.input.content} onChange={e => setEditor({ ...editor, input: { ...editor.input, content: e.target.value } })} /></label><Select label={text("Kind", "種類")} showLabel value={editor.input.kind} onChange={kind => setEditor({ ...editor, input: { ...editor.input, kind } })} options={[{ value: "fact", label: text("Fact", "事實") }, { value: "preference", label: text("Preference", "偏好") }, { value: "commitment", label: text("Commitment", "承諾") }]} /><Select label={text("Status", "狀態")} showLabel value={editor.input.status} onChange={status => setEditor({ ...editor, input: { ...editor.input, status } })} options={[{ value: "active", label: text("Active", "進行中") }, { value: "done", label: text("Done", "已完成") }]} /><label>{text("Source email ID (optional; must be in this group)", "來源郵件編號（可留空，必須屬於此群組）")}<input type="number" min={1} step={1} value={editor.input.source_message_id ?? ""} onChange={e => setEditor({ ...editor, input: { ...editor.input, source_message_id: e.target.value ? Number(e.target.value) : null } })} /></label><label>{text("Until (optional)", "到期日（可留空）")}<input type="date" value={editor.input.expires_at ?? ""} onChange={e => setEditor({ ...editor, input: { ...editor.input, expires_at: e.target.value || null } })} /></label><p className="mail-hint">{text("Done or expired memories are left out of analysis.", "已完成或已到期的記憶不會納入分析。")}</p></>}
       {editor.type === "account" && <><h2>{editor.account.email}</h2>
-        <p className="mail-hint">{editor.account.connected ? text(`Last complete sync: ${dateTime(editor.account.last_synced)}. ${editor.account.message_count} emails on this Mac.`, `上次完整同步：${dateTime(editor.account.last_synced)}。此 Mac 有 ${editor.account.message_count} 封郵件。`) : text("Google no longer accepts this connection. Reconnect with “Connect Gmail account”; local mail is kept.", "Google 已不接受此連接。請按「連接 Gmail 帳戶」重新連接；本機郵件會保留。")}</p>
+        <p className="mail-hint">{editor.account.connected ? text(`Last complete sync: ${dateTime(editor.account.last_synced)}. ${editor.account.message_count} emails on this Mac.`, `上次完整同步：${dateTime(editor.account.last_synced)}。此 Mac 有 ${editor.account.message_count} 封郵件。`) : text("This mailbox is not connected. Choose Reconnect to sign in to it again; local mail is kept.", "此信箱目前未連接。請按「重新連接」再次登入；本機郵件會保留。")}</p>
         <div className="mail-account-actions">
+          {!editor.account.connected && <button type="button" className="mail-primary" disabled={!!busy} onClick={() => { const target = editor.account; setEditor(null); void connectAccount(target); }}>{text("Reconnect", "重新連接")}</button>}
           <button type="button" disabled={!editor.account.connected || !!busy} onClick={() => { const target = editor.account; setEditor(null); void sync(target, "recent"); }}>{text("Sync new mail", "同步新郵件")}</button>
           <button type="button" disabled={!editor.account.connected || !editor.account.next_page_token || !!busy} onClick={() => { const target = editor.account; setEditor(null); void sync(target, "older"); }}>{text("Load 50 older emails", "載入 50 封較舊郵件")}</button>
           <button type="button" disabled={!editor.account.connected || !!busy} onClick={() => { const target = editor.account; setEditor(null); void sync(target, "restart"); }}>{text("Rescan from newest", "由最新郵件重新掃描")}</button>
