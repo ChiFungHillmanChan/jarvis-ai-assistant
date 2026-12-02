@@ -64,9 +64,9 @@ pub enum Code {
     Suspended,
     /// JARVIS AI: the service is paused for everyone.
     Paused,
-    /// JARVIS AI: the account owes an amount (credit already used could not
-    /// be taken back when a payment was refunded). The next top-up pays it
-    /// off first.
+    /// JARVIS AI: the account owes an amount (credit already used that a
+    /// refund could not take back, or a request that finished after its
+    /// credit was refunded). The next top-up pays it off first.
     SettleBalance,
     /// JARVIS AI: the allowance is used up or there is none, and the top-up
     /// credit not held by other requests is less than this request may cost.
@@ -339,8 +339,8 @@ pub(crate) fn reason_text(code: Code, name: &str, key: &str, status: Option<u16>
             format!("{name} 目前暫停服務。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
         ),
         Code::SettleBalance => language.pick(
-            format!("This account has an amount owing for credit that was already used when a payment was refunded, so {name} has stopped. Your next top-up pays it off first, and {name} works again once it is cleared: open Settings, Usage."),
-            format!("這個帳戶有欠款：退款時已使用的額度未能從餘額扣回，{name} 已停止服務。下一次增值會先償還欠款，還清後即可繼續使用 {name}：請開啟「設定」的「用量」。"),
+            format!("This account has an amount owing, so {name} has stopped. Your next top-up pays it off first, and {name} works again once it is cleared: open Settings, Usage."),
+            format!("這個帳戶有欠款，{name} 已停止服務。下一次增值會先償還欠款，還清後即可繼續使用 {name}：請開啟「設定」的「用量」。"),
         ),
         Code::InsufficientCredit => language.pick(
             format!("Your {name} credit left is not enough for this request. Top up to keep going: open Settings, Usage. If other requests are still running, try again once they finish."),
