@@ -409,7 +409,7 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 - **未能結算的預留**：請求在模型開始後中斷而無法結算時，預留會保留，由每 15 分鐘執行一次的排程處理：預留滿 15 分鐘後，按請求的輸入大小估算收費（不計輸出），用量紀錄標示為估算（`estimated: true`），並通知創辦人。
 - **退款**：以 Stripe 退款成功（`succeeded`）為準，按退款佔該次付款的比例收回額度。該筆額度的餘額不足（已使用）時，不足之數從其他額度扣除；仍不足時記為欠款。有欠款的用戶不能使用 JARVIS AI（402 `settle_balance`），下一次增值會先償還欠款。同一筆退款重複送達只處理一次；同一次付款可以分多次部分退款。
 - **退款與進行中的請求**：退款（或敗訴的爭議）收回額度時，不理會該額度是否正被進行中的請求預留，所以退款當下的通知、帳目及欠款數字都是準確的，用戶亦不會因為有請求仍在進行而被擋住。該請求完成結算時，如果它預留的額度已被收回，欠缺的部分先從其他**沒有被預留**的額度按使用次序扣除；仍不足時才記為欠款，並另有一行帳目（`debt`，`reference` 是請求 id）、一則通知（`kind: "debt"`）及一個創辦人標記（`debt_recorded`）。請求沒有產生收費的話，不會有欠款。退款與結算無論誰先誰後，用戶最終的餘額減欠款都相同。
-- **退款失敗**：Stripe 回報退款失敗或被取消（`failed`、`canceled`）時，伺服器會記下這筆退款已失敗。額度已被收回的，見下文 `refund_failed` 通知；尚未收回的，其後即使收到同一筆退款「已成功」的事件（Stripe 不保證事件次序，重送的事件可能遲到），亦不會收回額度，並通知創辦人（`refund_not_applied`）。
+- **退款失敗**：Stripe 回報退款失敗或被取消（`failed`、`canceled`）時，伺服器會記下這筆退款已失敗。尚未收回額度的，其後即使收到同一筆退款「已成功」的事件（Stripe 不保證事件次序，重送的事件可能遲到），亦不會收回額度，並通知創辦人（`refund_not_applied`）。額度已被收回的，額度不會自動補回：用戶收到 `refund_failed` 通知，創辦人收到 `refund_reversed` 標記，而該筆退款的金額會記在該筆額度上（「已收回額度但未退款」，`unrefundedCents`）。其後同一筆額度再有退款成功（即創辦人在 Stripe 重新發出退款，退款 id 不同）或爭議敗訴時，先抵銷這個金額，只就超出的部分再收回額度，所以重新發出的退款不會令用戶被扣兩次。
 - **爭議（dispute）**：爭議開啟期間，該用戶的 JARVIS AI 停用（403 `suspended`），亦不能再增值。爭議勝訴後恢復；敗訴則當作該金額的退款處理。
 - **金額來源**：入帳金額只取自 Stripe 回報的實付資料（貨幣必須是 `hkd`、`amount_total` 及項目的 Price 必須與一個已設定的面額完全相符），不採用用戶端或 metadata 的任何數值。不相符的付款不會建立額度，只會記錄並通知創辦人處理。
 
@@ -535,9 +535,22 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 - 逾時的預留如果其請求的用量紀錄已經存在（正常流程不會出現：結算時用量紀錄與預留是同一個交易），排程會釋放該預留，不再寫第二筆用量紀錄，亦不扣額度，並記下標記 `hold_already_recorded` 讓創辦人核對。
 - **寫入失敗的處理**：帳本的每次變動只有在「另一個寫入搶先更改了同一用戶的資料」（帳戶版本檢查不成立）或 DynamoDB 回報交易衝突時才會重新讀取再試，最多 24 次，仍失敗才回報忙碌。其他原因（另一個條件不成立、節流、驗證錯誤）會立即失敗，並在日誌寫入一行 `credit_write_rejected`，內容只有每項被拒寫入的次序、種類、資料表及 DynamoDB 的原因代碼，沒有用戶、金額或內容。
 - **單一交易的上限**：DynamoDB 一個交易最多 100 項寫入。到期處理每筆額度一個交易，不受影響。一筆退款（或敗訴的爭議）如果要從大約 45 筆以上的其他額度扣回不足之數，便會超出上限，永遠無法寫入：這時帳本不作任何變更，記下標記 `change_too_large`（`details` 有種類、退款或爭議 id、額度 id、金額及所需寫入數目），webhook 回覆成功以免 Stripe 反覆重送，須由創辦人人手處理（爭議敗訴的話，該用戶會維持停用直至處理）。一般使用不會遇到：用戶須同時持有數十筆仍有餘額的額度。
-- 需要人手處理的事件會寫入帳本的 `#flag` 分割區，並送出 CloudWatch 指標 `Jarvis/Credits` 的 `CreditFlag`；警報 `jarvis-<env>-credit-flag` 及 `jarvis-<env>-credit-maintenance-errors` 經 SNS topic `jarvis-<env>-credit-alerts` 以電郵通知（首次部署後須在電郵內確認訂閱）。種類：`payment_mismatch`（付款與任何面額不符，沒有入帳）、`currency_mismatch`、`dispute_opened`、`dispute_lost`、`dispute_status_unknown`、`debt_recorded`、`refund_exceeds_purchase`、`refund_reversed`（已收回額度的退款其後失敗或取消，額度不會自動補回；用戶同時收到 `refund_failed` 通知）、`refund_not_applied`（退款先被回報失敗，其後到達的「已成功」事件沒有收回額度；每筆退款只記一次）、`stale_reservation`（按估算收費）、`hold_already_recorded`（逾時的預留已有用量紀錄，已釋放而沒有再收費）、`unfunded_spend`（實際收費超出預留，超出部分沒有扣除）、`change_too_large`（變更超出單一交易上限，沒有寫入）。`debt_recorded` 有兩個來源：退款或爭議敗訴時記下的欠款（`ref` 是退款或爭議 id），以及請求結算時記下的欠款（`ref` 是請求 id，`details` 有 `requestId`、`lotId`、`debtMicros`）。
+- 需要人手處理的事件會寫入帳本的 `#flag` 分割區，並送出 CloudWatch 指標 `Jarvis/Credits` 的 `CreditFlag`；警報 `jarvis-<env>-credit-flag` 及 `jarvis-<env>-credit-maintenance-errors` 經 SNS topic `jarvis-<env>-credit-alerts` 以電郵通知（首次部署後須在電郵內確認訂閱）。種類：`payment_mismatch`（付款與任何面額不符，沒有入帳）、`currency_mismatch`、`dispute_opened`、`dispute_lost`、`dispute_status_unknown`、`debt_recorded`、`refund_exceeds_purchase`、`refund_reversed`（已收回額度的退款其後失敗或取消，額度不會自動補回；用戶同時收到 `refund_failed` 通知；處理方法見下文「創辦人處理標記的方法」）、`refund_not_applied`（退款先被回報失敗，其後到達的「已成功」事件沒有收回額度；每筆退款只記一次）、`stale_reservation`（按估算收費）、`hold_already_recorded`（逾時的預留已有用量紀錄，已釋放而沒有再收費）、`unfunded_spend`（實際收費超出預留，超出部分沒有扣除）、`change_too_large`（變更超出單一交易上限，沒有寫入）。`debt_recorded` 有兩個來源：退款或爭議敗訴時記下的欠款（`ref` 是退款或爭議 id），以及請求結算時記下的欠款（`ref` 是請求 id，`details` 有 `requestId`、`lotId`、`debtMicros`）。
 - **JARVIS 自行承擔的金額有記錄，可以加總。** `unfunded_spend` 的 `details.unfundedMicros` 是確實承擔的金額（已收費金額中，月度額度及增值額度都沒有支付的部分）；同一數字亦寫在該請求的用量列（`unfundedMicros`）及該期的統計列（`unfundedMicros` 累計）。`stale_reservation` 的 `details.absorbedMaxMicros` 是按估算收費時**最多可能**承擔的金額（該請求的最高可能收費減去已收的估算），同一數字亦寫在該用量列（`absorbedMaxMicros`）；實際數字無從得知，因為回覆從未送達伺服器。兩者都是整數微美元、已收費金額。查詢帳本 `#flag` 分割區並按種類加總，即得出總數。請求結算時記為欠款的金額不是 JARVIS 承擔的金額：它記在用量列及統計列的 `debtMicros`，由用戶下一次增值償還。
 - 日誌及資料列只有 id、金額、時間及種類，沒有電郵或任何內容。
+
+### 創辦人處理標記的方法
+
+- **`refund_reversed`（退款在額度收回後失敗或被取消）**：款項仍在 JARVIS，用戶的額度已被收回，而且不會自動補回。處理方法是**在 Stripe 重新發出這筆退款**。新的退款成功後，伺服器會以先前已收回的額度抵銷，不會再扣一次：
+  - 重新退款的金額與原來相同：不再收回任何額度；用戶收到一則新的「已退款」通知；帳目多一行金額為 0 的 `refund`（表示這筆退款沒有再動用額度）。
+  - 金額較大：只就超出的部分收回額度。
+  - 金額較小：不再收回額度，餘下未抵銷的金額繼續記在該筆額度上（標記 `details.unrefundedCents` 是記下當時該筆額度未抵銷的總額），留待下一次退款抵銷。
+  - 重新發出的退款再次失敗：再有一則 `refund_failed` 通知及一個 `refund_reversed` 標記，金額重新記在額度上，可以再發出一次。
+  - 第一次收回額度時已記下的欠款或已從其他額度扣回的部分維持不變（這是用戶已使用的額度，退款最終成功後本應如此）。
+- **已知限制**：系統**沒有**「把額度補回給用戶」的工具。如果創辦人決定不再退款，而想把額度還給用戶，只能人手修改帳本資料列（額度的 `remainingMicros`、`refundedCents`、`refundedMicros`、`unrefundedCents`，以及有關的欠款），並自行確保各數字一致；不建議這樣做。
+- **`refund_not_applied`**：退款先被回報失敗，其後到達的「已成功」事件沒有收回額度。請在 Stripe 核對該筆退款的最終狀態；如果它確實失敗，毋須處理。
+- **`change_too_large`**：見上文「單一交易的上限」。
+- **`hold_already_recorded`**：一個逾時的預留已有用量紀錄，已釋放而沒有再收費；請核對該請求的用量紀錄是否正確。
 
 ### 暫定規則（由 Claude 決定，創辦人可以更改）
 
@@ -546,7 +559,7 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 | 編號 | 現行做法 | 函式 | 沒有採用的做法 |
 | --- | --- | --- | --- |
 | 1 | 未能結算的預留只按輸入估算收費，不收輸出，並標示為估算。可能承擔的上限記在 `absorbedMaxMicros` | `staleHoldUsage`（`pricing.ts`） | 收取整筆預留（最高可能收費）；或完全不收費 |
-| 2 | 退款在 Stripe 回報成功後才收回額度。其後失敗或取消時，不自動補回額度，只向用戶顯示 `refund_failed` 通知並通知創辦人 | `refundStep`、`planRefundFailed`（`credits.ts`） | 退款一建立即收回額度；或退款失敗時自動補回額度 |
+| 2 | 退款在 Stripe 回報成功後才收回額度。其後失敗或取消時，不自動補回額度，只向用戶顯示 `refund_failed` 通知並通知創辦人；該金額記在額度上，重新發出的退款先抵銷它 | `refundStep`、`planRefundFailed`（`credits.ts`） | 退款一建立即收回額度；或退款失敗時自動補回額度 |
 | 3 | 實際收費超出預留的部分，不從額度扣除，亦不記為欠款，由 JARVIS 承擔並記在 `unfundedMicros`；請求獲接納時仍有月度額度的，超出部分計入月度額度 | `beyondHold`（`credits.ts`） | 從用戶其餘額度扣除；或記為欠款 |
 | 4 | 額度的匯率取 webhook 處理付款時設定列的匯率；開啟結帳頁時寫在 session 的匯率只供稽核 | `lotRateE4`（`credits.ts`） | 採用開啟結帳頁時向用戶顯示的匯率 |
 | 5 | 仍有月度額度時，即使增值餘額不足以支付最高可能收費的餘數，請求仍獲接納；超出的部分計入月度額度，與增值功能出現前相同 | `holdBesideAllowance`（`credits.ts`） | 月度額度與增值餘額合計不足以支付最高可能收費時拒絕請求 |

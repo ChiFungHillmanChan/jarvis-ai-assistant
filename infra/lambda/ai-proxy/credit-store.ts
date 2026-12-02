@@ -131,7 +131,7 @@ function lotFromRow(row: Row): Lot {
   return {
     lotId: row.lotId, paymentIntentId: row.paymentIntentId ?? null, hkdPaidCents: row.hkdPaidCents, rateE4: row.rateE4,
     usdMicros: row.usdMicros, remainingMicros: row.remainingMicros, refundedCents: row.refundedCents, refundedMicros: row.refundedMicros,
-    expiredMicros: row.expiredMicros, expiredReturnedMicros: row.expiredReturnedMicros, debtPaidMicros: row.debtPaidMicros,
+    unrefundedCents: row.unrefundedCents ?? 0, expiredMicros: row.expiredMicros, expiredReturnedMicros: row.expiredReturnedMicros, debtPaidMicros: row.debtPaidMicros,
     purchasedAt: row.purchasedAt, expiresAt: row.expiresAt,
   };
 }
@@ -535,7 +535,10 @@ export async function readNotices(store: CreditStore, userId: string, limit: num
 export async function readRefund(store: CreditStore, userId: string, refundId: string): Promise<RefundRecord | null> {
   const row = await readRow(store, userPk(userId), `r#${refundId}`);
   if (!row) return null;
-  const record = pick<RefundRecord>(row, ['refundId', 'kind', 'lotId', 'hkdCents', 'usdMicros', 'fromLotMicros', 'fromExpiredMicros', 'fromOtherLotsMicros', 'debtMicros', 'appliedAt']);
+  const record: RefundRecord = {
+    ...pick<RefundRecord>(row, ['refundId', 'kind', 'lotId', 'hkdCents', 'usdMicros', 'fromLotMicros', 'fromExpiredMicros', 'fromOtherLotsMicros', 'debtMicros', 'appliedAt']),
+    countedCents: row.countedCents ?? row.hkdCents, reusedCents: row.reusedCents ?? 0,
+  };
   return typeof row.failedAt === 'string' ? { ...record, failedAt: row.failedAt } : record;
 }
 

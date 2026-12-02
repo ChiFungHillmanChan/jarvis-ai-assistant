@@ -136,7 +136,7 @@ test('the same purchase applied twice creates one lot', () => {
   assert.equal(first.createdLot, 'cs_a');
   assert.deepEqual(first.lots, [{
     lotId: 'cs_a', paymentIntentId: 'pi_a', hkdPaidCents: 5_000, rateE4: RATE, usdMicros: 6_410_256, remainingMicros: 6_410_256,
-    refundedCents: 0, refundedMicros: 0, expiredMicros: 0, expiredReturnedMicros: 0, debtPaidMicros: 0,
+    refundedCents: 0, refundedMicros: 0, unrefundedCents: 0, expiredMicros: 0, expiredReturnedMicros: 0, debtPaidMicros: 0,
     purchasedAt: now.toISOString(), expiresAt: '2027-12-02T04:00:00.000Z',
   }]);
   assert.deepEqual(first.history, [{ kind: 'purchase', at: now.toISOString(), ref: 'cs_a', lotId: 'cs_a', usdMicros: 6_410_256, hkdCents: 5_000, sourceId: 'cs_a' }]);
@@ -304,7 +304,7 @@ test('a refund after partial spend is deducted from the lot, converted at the lo
   const lot = mutation.lots[0];
   assert.deepEqual([lot.remainingMicros, lot.refundedCents, lot.refundedMicros], [5_410_256 - 2_564_102, 2_000, 2_564_102]);
   assert.equal(mutation.debtMicros, 0);
-  assert.deepEqual(mutation.refund, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000, usdMicros: 2_564_102, fromLotMicros: 2_564_102, fromExpiredMicros: 0, fromOtherLotsMicros: 0, debtMicros: 0, appliedAt: at.toISOString() });
+  assert.deepEqual(mutation.refund, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000, countedCents: 2_000, reusedCents: 0, usdMicros: 2_564_102, fromLotMicros: 2_564_102, fromExpiredMicros: 0, fromOtherLotsMicros: 0, debtMicros: 0, appliedAt: at.toISOString() });
   assert.deepEqual(mutation.history, [{ kind: 'refund', at: at.toISOString(), ref: 're_1', lotId: 'cs_a', usdMicros: 2_564_102, hkdCents: 2_000, sourceId: 're_1' }]);
   assert.deepEqual(mutation.notices, [{ kind: 'refund', at: at.toISOString(), ref: 're_1', lotId: 'cs_a', hkdCents: 2_000, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 }]);
   assert.deepEqual(mutation.flags, []);
@@ -345,7 +345,7 @@ test('a refund larger than the lot has left takes the shortfall from other lots 
   const at = later(4 * 86_400_000);
   const mutation = planRefund(state, { refundId: 're_full', kind: 'refund', lotId: 'cs_refunded', hkdCents: 5_000 }, false, at);
   // 6,410,256 to remove: 410,256 from the lot, 1,000,000 from the lot expiring sooner, 2,000,000 from the later one, 3,000,000 owed.
-  assert.deepEqual(mutation.refund, { refundId: 're_full', kind: 'refund', lotId: 'cs_refunded', hkdCents: 5_000, usdMicros: 6_410_256, fromLotMicros: 410_256, fromExpiredMicros: 0, fromOtherLotsMicros: 3_000_000, debtMicros: 3_000_000, appliedAt: at.toISOString() });
+  assert.deepEqual(mutation.refund, { refundId: 're_full', kind: 'refund', lotId: 'cs_refunded', hkdCents: 5_000, countedCents: 5_000, reusedCents: 0, usdMicros: 6_410_256, fromLotMicros: 410_256, fromExpiredMicros: 0, fromOtherLotsMicros: 3_000_000, debtMicros: 3_000_000, appliedAt: at.toISOString() });
   assert.equal(mutation.debtMicros, 3_000_000);
   assert.deepEqual(mutation.history, [
     { kind: 'refund', at: at.toISOString(), ref: 're_full', lotId: 'cs_refunded', usdMicros: 6_410_256, hkdCents: 5_000, sourceId: 're_full' },
@@ -398,7 +398,7 @@ test('review sequence A: a refund takes the lot whatever a request holds on it, 
   const refunded = planRefund(state, refundOf('cs_a'), false, at);
   // Only cs_a is written, and it is empty. Nothing is taken from other credit and nothing is owed.
   assert.deepEqual(refunded.lots.map((lot: any) => [lot.lotId, lot.remainingMicros]), [['cs_a', 0]]);
-  assert.deepEqual(refunded.refund, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000, usdMicros: 6_410_256, fromLotMicros: 6_410_256, fromExpiredMicros: 0, fromOtherLotsMicros: 0, debtMicros: 0, appliedAt: at.toISOString() });
+  assert.deepEqual(refunded.refund, { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000, countedCents: 5_000, reusedCents: 0, usdMicros: 6_410_256, fromLotMicros: 6_410_256, fromExpiredMicros: 0, fromOtherLotsMicros: 0, debtMicros: 0, appliedAt: at.toISOString() });
   assert.deepEqual(refunded.notices, [{ kind: 'refund', at: at.toISOString(), ref: 're_1', lotId: 'cs_a', hkdCents: 5_000, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 }]);
   assert.deepEqual(refunded.history.map((entry: any) => entry.kind), ['refund']);
   assert.deepEqual([refunded.debtMicros, refunded.flags], [0, []]);
@@ -869,16 +869,158 @@ test('provisional default 2: a refund takes credit back only once it has succeed
   state = apply(state, applied);
   const at = later(60_000);
   const failed = planRefundFailed(state, applied.refund, 'failed', at);
-  // No lot is touched and no debt changes: the credit stays removed.
-  assert.deepEqual([failed.lots, failed.debtMicros, failed.history, failed.refund], [[], 0, [], null]);
+  // No credit moves and no debt changes: the credit stays removed. The lot only notes the HK$20 as removed but not refunded.
+  assert.deepEqual(failed.lots, [{ ...lotOf(state, 'cs_a'), unrefundedCents: 2_000 }]);
+  assert.deepEqual([failed.debtMicros, failed.history, failed.refund], [0, [], null]);
   assert.deepEqual(failed.refundFailed, { ...applied.refund, failedAt: at.toISOString() });
   assert.deepEqual(failed.notices, [{ kind: 'refund_failed', at: at.toISOString(), ref: 're_1', lotId: 'cs_a', hkdCents: 2_000, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 }]);
-  assert.deepEqual(failed.flags, [{ kind: 'refund_reversed', ref: 're_1', at: at.toISOString(), details: { refundId: 're_1', lotId: 'cs_a', status: 'failed', hkdCents: 2_000, usdMicros: 2_564_102 } }]);
+  assert.deepEqual(failed.flags, [{ kind: 'refund_reversed', ref: 're_1', at: at.toISOString(), details: { refundId: 're_1', lotId: 'cs_a', status: 'failed', hkdCents: 2_000, usdMicros: 2_564_102, unrefundedCents: 2_000 } }]);
   assert.equal(apply(state, failed).lots[0].remainingMicros, 6_410_256 - 2_564_102);
   // Reported again, never applied, or the deduction of a lost dispute: nothing to do.
   assert.equal(planRefundFailed(state, failed.refundFailed, 'canceled', later(120_000)), null);
   assert.equal(planRefundFailed(state, null, 'failed', at), null);
   assert.equal(planRefundFailed(state, { ...applied.refund, kind: 'dispute_lost' }, 'failed', at), null);
+});
+
+// ---- A refund that failed after its credit was taken, then issued again under a new id (review R1) ----
+
+const applyRefundTo = (state: any, refundId: string, hkdCents: number, at: Date, lotId = 'cs_a') => {
+  const mutation = planRefund(state, { refundId, kind: 'refund', lotId, hkdCents }, false, at);
+  return { state: apply(state, mutation), mutation };
+};
+/** A lot of HK$50 with `re_1` applied and then reported as failed. */
+function failedRefund(hkdCents: number, start: any = buy(EMPTY_STATE, 'cs_a', 50)) {
+  const first = applyRefundTo(start, 're_1', hkdCents, later(1_000));
+  const failed = planRefundFailed(first.state, first.mutation.refund, 'canceled', later(2_000));
+  return { state: apply(first.state, failed), first, failed };
+}
+
+test('a partial refund that failed and is issued again for the same amount is not deducted twice', () => {
+  const { state, first } = failedRefund(2_000);
+  // HK$20 of credit is gone and stays gone; the lot notes it as removed but not refunded.
+  assert.deepEqual([lotOf(state, 'cs_a').remainingMicros, lotOf(state, 'cs_a').refundedCents, lotOf(state, 'cs_a').unrefundedCents], [6_410_256 - 2_564_102, 2_000, 2_000]);
+  const again = applyRefundTo(state, 're_2', 2_000, later(3_000));
+  // The second refund uses the credit already removed: nothing more is taken and the note is cleared.
+  assert.deepEqual(again.mutation.lots, [{ ...lotOf(state, 'cs_a'), unrefundedCents: 0 }]);
+  assert.deepEqual([lotOf(again.state, 'cs_a').remainingMicros, lotOf(again.state, 'cs_a').refundedCents, lotOf(again.state, 'cs_a').refundedMicros], [3_846_154, 2_000, 2_564_102]);
+  assert.deepEqual(again.mutation.refund, {
+    refundId: 're_2', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000, countedCents: 2_000, reusedCents: 2_000, usdMicros: 0,
+    fromLotMicros: 0, fromExpiredMicros: 0, fromOtherLotsMicros: 0, debtMicros: 0, appliedAt: later(3_000).toISOString(),
+  });
+  // The ledger line shows that no credit moved; the notice tells the user the HK$20 was refunded.
+  assert.deepEqual(again.mutation.history, [{ kind: 'refund', at: later(3_000).toISOString(), ref: 're_2', lotId: 'cs_a', usdMicros: 0, hkdCents: 0, sourceId: 're_2' }]);
+  assert.deepEqual(again.mutation.notices, [{ kind: 'refund', at: later(3_000).toISOString(), ref: 're_2', lotId: 'cs_a', hkdCents: 2_000, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 }]);
+  assert.deepEqual([again.mutation.flags, again.mutation.debtMicros], [[], 0]);
+  // The lot ends exactly as if the first refund had gone through.
+  assert.deepEqual(lotOf(again.state, 'cs_a'), lotOf(first.state, 'cs_a'));
+  // A third refund is a new one: it deducts as usual.
+  const third = applyRefundTo(again.state, 're_3', 1_000, later(4_000));
+  assert.deepEqual([lotOf(third.state, 'cs_a').remainingMicros, lotOf(third.state, 'cs_a').refundedCents, third.mutation.refund.usdMicros], [6_410_256 - 3_846_153, 3_000, 1_282_051]);
+});
+
+test('issued again for more, only the excess is deducted; for less, the rest stays noted for the next refund', () => {
+  // Larger: HK$20 failed, HK$30 issued. Only the further HK$10 is taken, on the running total (HK$30 = 3,846,153 micros).
+  const larger = applyRefundTo(failedRefund(2_000).state, 're_2', 3_000, later(3_000));
+  assert.deepEqual([lotOf(larger.state, 'cs_a').remainingMicros, lotOf(larger.state, 'cs_a').refundedCents, lotOf(larger.state, 'cs_a').refundedMicros, lotOf(larger.state, 'cs_a').unrefundedCents], [6_410_256 - 3_846_153, 3_000, 3_846_153, 0]);
+  assert.deepEqual([larger.mutation.refund.hkdCents, larger.mutation.refund.countedCents, larger.mutation.refund.reusedCents, larger.mutation.refund.usdMicros, larger.mutation.refund.fromLotMicros], [3_000, 3_000, 2_000, 1_282_051, 1_282_051]);
+  assert.deepEqual(larger.mutation.history.map((line: any) => [line.kind, line.usdMicros, line.hkdCents]), [['refund', 1_282_051, 1_000]]);
+  assert.deepEqual(larger.mutation.notices.map((n: any) => [n.kind, n.hkdCents]), [['refund', 3_000]]);
+  // The same as one refund of HK$30 that never failed.
+  assert.deepEqual(lotOf(larger.state, 'cs_a'), lotOf(applyRefundTo(buy(EMPTY_STATE, 'cs_a', 50), 're_x', 3_000, later(3_000)).state, 'cs_a'));
+
+  // Smaller: HK$20 failed, HK$5 issued. Nothing is taken and HK$15 stays noted.
+  const smaller = applyRefundTo(failedRefund(2_000).state, 're_2', 500, later(3_000));
+  assert.deepEqual([lotOf(smaller.state, 'cs_a').remainingMicros, lotOf(smaller.state, 'cs_a').refundedCents, lotOf(smaller.state, 'cs_a').unrefundedCents, smaller.mutation.refund.usdMicros, smaller.mutation.refund.reusedCents], [3_846_154, 2_000, 1_500, 0, 500]);
+  // A further HK$15 uses the rest; a further HK$10 after that is deducted in full.
+  const rest = applyRefundTo(smaller.state, 're_3', 1_500, later(4_000));
+  assert.deepEqual([lotOf(rest.state, 'cs_a').remainingMicros, lotOf(rest.state, 'cs_a').unrefundedCents, rest.mutation.refund.usdMicros], [3_846_154, 0, 0]);
+  const more = applyRefundTo(rest.state, 're_4', 1_000, later(5_000));
+  assert.deepEqual([lotOf(more.state, 'cs_a').remainingMicros, lotOf(more.state, 'cs_a').refundedCents, more.mutation.refund.usdMicros], [6_410_256 - 3_846_153, 3_000, 1_282_051]);
+});
+
+test('a full refund that failed and is issued again takes nothing more and is not flagged as exceeding the purchase', () => {
+  const { state } = failedRefund(5_000);
+  assert.deepEqual([lotOf(state, 'cs_a').remainingMicros, lotOf(state, 'cs_a').refundedCents, lotOf(state, 'cs_a').unrefundedCents], [0, 5_000, 5_000]);
+  const again = applyRefundTo(state, 're_2', 5_000, later(3_000));
+  assert.deepEqual([lotOf(again.state, 'cs_a').remainingMicros, lotOf(again.state, 'cs_a').refundedCents, lotOf(again.state, 'cs_a').refundedMicros, lotOf(again.state, 'cs_a').unrefundedCents], [0, 5_000, 6_410_256, 0]);
+  assert.deepEqual([again.mutation.flags, again.mutation.debtMicros, again.mutation.refund.usdMicros], [[], 0, 0]);
+  assert.equal(lotStatus(lotOf(again.state, 'cs_a'), later(3_000)), 'refunded');
+  // Anything after that is beyond the purchase: flagged, and nothing is taken.
+  const beyond = applyRefundTo(again.state, 're_3', 1_000, later(4_000));
+  assert.deepEqual([beyond.mutation.flags.map((f: any) => f.kind), beyond.mutation.refund.usdMicros, beyond.mutation.refund.countedCents, lotOf(beyond.state, 'cs_a').refundedCents], [['refund_exceeds_purchase'], 0, 0, 5_000]);
+});
+
+test('fail, issue again, fail again, issue again: the credit is removed once, and each failure is told once', () => {
+  const { state } = failedRefund(2_000);
+  const second = applyRefundTo(state, 're_2', 2_000, later(3_000));
+  // The second refund fails too: what it stood for (all of it credit removed by the first) is noted again.
+  const failedAgain = planRefundFailed(second.state, second.mutation.refund, 'failed', later(4_000));
+  assert.deepEqual(failedAgain.lots, [{ ...lotOf(second.state, 'cs_a'), unrefundedCents: 2_000 }]);
+  assert.deepEqual(failedAgain.notices.map((n: any) => [n.kind, n.ref, n.hkdCents]), [['refund_failed', 're_2', 2_000]]);
+  assert.deepEqual(failedAgain.flags.map((f: any) => [f.kind, f.ref, f.details.usdMicros, f.details.unrefundedCents]), [['refund_reversed', 're_2', 0, 2_000]]);
+  const afterSecondFailure = apply(second.state, failedAgain);
+  const third = applyRefundTo(afterSecondFailure, 're_3', 2_000, later(5_000));
+  assert.deepEqual([lotOf(third.state, 'cs_a').remainingMicros, lotOf(third.state, 'cs_a').refundedCents, lotOf(third.state, 'cs_a').unrefundedCents, third.mutation.refund.usdMicros], [3_846_154, 2_000, 0, 0]);
+  // A refund that grew: HK$20 failed, HK$30 issued and failed too. All HK$30 is noted, and a third of HK$30 takes nothing.
+  const grown = applyRefundTo(failedRefund(2_000).state, 're_2', 3_000, later(3_000));
+  const grownFailed = apply(grown.state, planRefundFailed(grown.state, grown.mutation.refund, 'failed', later(4_000)));
+  assert.deepEqual([lotOf(grownFailed, 'cs_a').refundedCents, lotOf(grownFailed, 'cs_a').unrefundedCents], [3_000, 3_000]);
+  const last = applyRefundTo(grownFailed, 're_3', 3_000, later(5_000));
+  assert.deepEqual([lotOf(last.state, 'cs_a').remainingMicros, last.mutation.refund.usdMicros, lotOf(last.state, 'cs_a').unrefundedCents], [6_410_256 - 3_846_153, 0, 0]);
+});
+
+test('the cap at the purchase still holds around a failed refund: cents already removed are used first, and only cents beyond the purchase are flagged', () => {
+  // HK$30 failed, then the whole HK$50 is refunded: HK$30 is already removed, the other HK$20 is taken, and nothing is flagged.
+  const whole = applyRefundTo(failedRefund(3_000).state, 're_2', 5_000, later(3_000));
+  assert.deepEqual([lotOf(whole.state, 'cs_a').remainingMicros, lotOf(whole.state, 'cs_a').refundedCents, lotOf(whole.state, 'cs_a').refundedMicros, lotOf(whole.state, 'cs_a').unrefundedCents, whole.mutation.flags], [0, 5_000, 6_410_256, 0, []]);
+  assert.deepEqual([whole.mutation.refund.countedCents, whole.mutation.refund.reusedCents, whole.mutation.refund.usdMicros], [5_000, 3_000, 6_410_256 - 3_846_153]);
+  // HK$30 failed, then HK$60 arrives (more than was paid): HK$30 used, HK$20 taken, HK$10 beyond the purchase flagged and not counted.
+  const beyond = applyRefundTo(failedRefund(3_000).state, 're_2', 6_000, later(3_000));
+  assert.deepEqual([lotOf(beyond.state, 'cs_a').remainingMicros, lotOf(beyond.state, 'cs_a').refundedCents, beyond.mutation.refund.countedCents, beyond.mutation.refund.reusedCents], [0, 5_000, 5_000, 3_000]);
+  assert.deepEqual(beyond.mutation.flags.map((f: any) => [f.kind, f.details.hkdCents, f.details.alreadyRefundedCents, f.details.hkdPaidCents]), [['refund_exceeds_purchase', 6_000, 3_000, 5_000]]);
+  // A capped refund that then fails notes only the cents it was counted for, never more than the purchase.
+  let state = applyRefundTo(buy(EMPTY_STATE, 'cs_a', 50), 're_a', 3_000, later(1_000)).state;
+  const capped = applyRefundTo(state, 're_b', 3_000, later(2_000));
+  assert.deepEqual([capped.mutation.refund.countedCents, capped.mutation.flags.map((f: any) => f.kind)], [2_000, ['refund_exceeds_purchase']]);
+  state = apply(capped.state, planRefundFailed(capped.state, capped.mutation.refund, 'failed', later(3_000)));
+  assert.deepEqual([lotOf(state, 'cs_a').refundedCents, lotOf(state, 'cs_a').unrefundedCents, lotOf(state, 'cs_a').remainingMicros], [5_000, 2_000, 0]);
+});
+
+test('a debt or credit taken from another lot for the first deduction stays as it is when the refund is issued again', () => {
+  // The lot was spent, so the refund of HK$20 became a debt.
+  const spent = buy(EMPTY_STATE, 'cs_a', 50);
+  const empty = { ...spent, lots: [{ ...spent.lots[0], remainingMicros: 0 }] };
+  const owed = failedRefund(2_000, empty);
+  assert.deepEqual([owed.first.mutation.refund.debtMicros, owed.state.debtMicros, lotOf(owed.state, 'cs_a').unrefundedCents], [2_564_102, 2_564_102, 2_000]);
+  // The failure gave nothing back (the ruling); the refund issued again adds no second debt.
+  const again = applyRefundTo(owed.state, 're_2', 2_000, later(3_000));
+  assert.deepEqual([again.state.debtMicros, again.mutation.refund.debtMicros, again.mutation.flags, again.mutation.notices.map((n: any) => [n.kind, n.hkdCents, n.debtMicros])], [2_564_102, 0, [], [['refund', 2_000, 0]]]);
+  // With another lot, the used credit was taken from it once, and is not taken again.
+  const two = buy(empty, 'cs_b', 50, later(500));
+  const taken = failedRefund(2_000, two);
+  assert.deepEqual([lotOf(taken.state, 'cs_b').remainingMicros, taken.state.debtMicros], [6_410_256 - 2_564_102, 0]);
+  const second = applyRefundTo(taken.state, 're_2', 2_000, later(3_000));
+  assert.deepEqual([lotOf(second.state, 'cs_b').remainingMicros, second.state.debtMicros, second.mutation.lots.map((lot: any) => lot.lotId)], [6_410_256 - 2_564_102, 0, ['cs_a']]);
+  assert.deepEqual(second.mutation.history.map((line: any) => line.kind), ['refund']);
+});
+
+test('a lost dispute also uses credit a failed refund already removed, and is deducted only for the rest', () => {
+  const { state } = failedRefund(2_000);
+  // The customer never got the HK$20 refund and then wins a dispute for the whole HK$50: HK$30 more credit is removed, HK$50 in all.
+  const lost = planDisputeClosed(state, { disputeId: 'dp_1', lotId: 'cs_a', hkdCents: 5_000, outcome: 'lost' }, null, false, later(3_000));
+  const after = apply(state, lost);
+  assert.deepEqual([lotOf(after, 'cs_a').remainingMicros, lotOf(after, 'cs_a').refundedCents, lotOf(after, 'cs_a').refundedMicros, lotOf(after, 'cs_a').unrefundedCents], [0, 5_000, 6_410_256, 0]);
+  assert.deepEqual([lost.refund.reusedCents, lost.refund.countedCents, lost.refund.usdMicros], [2_000, 5_000, 6_410_256 - 2_564_102]);
+  assert.deepEqual(lost.flags.map((f: any) => f.kind), ['dispute_lost']);
+  assert.deepEqual(lost.history.map((line: any) => [line.kind, line.usdMicros, line.hkdCents]), [['dispute_lost', 3_846_154, 3_000]]);
+  assert.deepEqual(lost.notices.map((n: any) => [n.kind, n.hkdCents]), [['dispute_lost', 5_000]]);
+});
+
+test('a refund that failed before its credit was ever taken notes nothing on the lot, so the refund issued again is deducted once', () => {
+  const state = buy(EMPTY_STATE, 'cs_a', 50);
+  assert.equal(planRefundFailed(state, null, 'failed', later(1_000)), null);
+  const again = applyRefundTo(state, 're_2', 2_000, later(2_000));
+  assert.deepEqual([lotOf(again.state, 'cs_a').remainingMicros, lotOf(again.state, 'cs_a').unrefundedCents, again.mutation.refund.reusedCents], [6_410_256 - 2_564_102, 0, 0]);
 });
 
 test('provisional default 3: cost beyond the hold lands on the allowance when the request had one, and is otherwise absorbed by JARVIS: recorded, never taken, never a debt', () => {

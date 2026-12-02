@@ -59,7 +59,7 @@ test('a paid top-up session creates one lot from what Stripe says was paid; the 
   const current = await state(h);
   assert.deepEqual(current.lots, [{
     lotId: 'cs_a', paymentIntentId: 'pi_cs_a', hkdPaidCents: 5_000, rateE4: 78_000, usdMicros: 6_410_256, remainingMicros: 6_410_256,
-    refundedCents: 0, refundedMicros: 0, expiredMicros: 0, expiredReturnedMicros: 0, debtPaidMicros: 0,
+    refundedCents: 0, refundedMicros: 0, unrefundedCents: 0, expiredMicros: 0, expiredReturnedMicros: 0, debtPaidMicros: 0,
     purchasedAt: PAID_ISO, expiresAt: addMonths(PAID_ISO, 12),
   }]);
   assert.equal(current.version, 1);
@@ -356,6 +356,142 @@ test('refund.failed lands while the succeeded report is being applied: the deduc
   assert.equal((await send(h, 'refund.created', refund('re_1', 'cs_a', 5_000))).statusCode, 200);
   await untouched(h);
   assert.deepEqual(skipped(h).map((entry: any) => entry[0]), ['refund_not_applied']);
+});
+
+test('the succeeded report and the failure of one refund delivered at the same moment, in either order, never end with the credit gone and nobody told', async () => {
+  const outcomes = new Set<string>();
+  // `slow` holds back the first write of one of the two handlers, so that each of them gets to finish first.
+  for (const slow of [null, 'failure', 'deduction']) {
+    for (const failureFirst of [false, true]) {
+      const h = setup();
+      session(h, 'cs_a', 50); await paid(h, 'cs_a');
+      const succeeded = () => send(h, 'refund.created', refund('re_1', 'cs_a', 2_000));
+      const failed = () => send(h, 'refund.failed', refund('re_1', 'cs_a', 2_000, { status: 'failed' }));
+      h.ledger.hooks.beforeWrite = async (kind: string, input: any) => {
+        const failureNote = kind === 'Put' && String(input.Item?.sk).startsWith('failed#');
+        if ((slow === 'failure' && failureNote) || (slow === 'deduction' && kind === 'Transact')) {
+          h.ledger.hooks.beforeWrite = null;
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      };
+      // Both at once. Stripe sends again whatever was not acknowledged, and then repeats both.
+      const order = failureFirst ? [failed, succeeded] : [succeeded, failed];
+      const answers = await Promise.all(order.map(deliver => deliver()));
+      h.ledger.hooks.beforeWrite = null;
+      const where = `slow ${slow}, failure first ${failureFirst}`;
+      for (const [i, answer] of answers.entries()) if (answer.statusCode !== 200) assert.equal((await order[i]()).statusCode, 200, `${where}: redelivery`);
+      assert.equal((await failed()).statusCode, 200);
+      assert.equal((await succeeded()).statusCode, 200);
+      const current = await lot(h, 'cs_a');
+      const told = flags(h).map((row: any) => row.kind);
+      const notices = rows(h, 'n#').map((row: any) => row.kind);
+      if (current.remainingMicros === 6_410_256) {
+        // The failure was known first: nothing was deducted, and the founder is flagged once.
+        assert.deepEqual([told, notices, current.unrefundedCents, current.refundedCents], [['refund_not_applied'], [], 0, 0], where);
+        outcomes.add('not deducted');
+      } else {
+        // The deduction was written first: the credit stays removed, the user and the founder are told once, and the
+        // amount is noted on the lot so that the refund issued again is not taken twice.
+        assert.deepEqual([current.remainingMicros, told, notices, current.unrefundedCents], [6_410_256 - 2_564_102, ['refund_reversed'], ['refund', 'refund_failed'], 2_000], where);
+        outcomes.add('deducted and told');
+      }
+    }
+  }
+  // Both ways of ending were reached, so both are covered.
+  assert.deepEqual([...outcomes].sort(), ['deducted and told', 'not deducted']);
+});
+
+// ---- A refund that failed after its credit was taken, then issued again under a new id (review R1) ----
+
+test('refund HK$20, the refund fails, HK$20 is refunded again under a new id: the customer loses HK$20 of credit, not HK$40', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000));
+  await send(h, 'refund.failed', refund('re_1', 'cs_a', 2_000, { status: 'canceled' }));
+  assert.deepEqual([(await lot(h, 'cs_a')).remainingMicros, (await lot(h, 'cs_a')).unrefundedCents], [3_846_154, 2_000]);
+  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref, row.details.unrefundedCents]), [['refund_reversed', 're_1', 2_000]]);
+  // The founder issues the refund again in Stripe.
+  assert.equal((await send(h, 'refund.created', refund('re_2', 'cs_a', 2_000))).statusCode, 200);
+  const after = await lot(h, 'cs_a');
+  assert.deepEqual([after.remainingMicros, after.refundedCents, after.refundedMicros, after.unrefundedCents], [3_846_154, 2_000, 2_564_102, 0]);
+  assert.equal((await state(h)).debtMicros, 0);
+  // The user sees the first refund, its failure, and the refund that did go through; the founder has only the first flag.
+  assert.deepEqual(rows(h, 'n#').map((row: any) => [row.kind, row.ref, row.hkdCents]), [['refund', 're_1', 2_000], ['refund_failed', 're_1', 2_000], ['refund', 're_2', 2_000]]);
+  assert.deepEqual(flags(h).map((row: any) => row.kind), ['refund_reversed']);
+  // The ledger shows the credit leaving once; the second refund's line moves nothing.
+  assert.deepEqual(rows(h, 'h#').filter((row: any) => row.kind === 'refund').map((row: any) => [row.ref, row.usdMicros, row.hkdCents]), [['re_1', 2_564_102, 2_000], ['re_2', 0, 0]]);
+  assert.deepEqual(rows(h, 'r#').map((row: any) => [row.refundId, row.hkdCents, row.countedCents, row.reusedCents, row.usdMicros, row.failedAt !== undefined]), [['re_1', 2_000, 2_000, 0, 2_564_102, true], ['re_2', 2_000, 2_000, 2_000, 0, false]]);
+  // Every event again, in any order: nothing changes.
+  await send(h, 'refund.updated', refund('re_2', 'cs_a', 2_000));
+  await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000));
+  await send(h, 'refund.failed', refund('re_1', 'cs_a', 2_000, { status: 'canceled' }));
+  assert.deepEqual([(await lot(h, 'cs_a')).remainingMicros, (await lot(h, 'cs_a')).unrefundedCents, flags(h).length, rows(h, 'n#').length], [3_846_154, 0, 1, 3]);
+  // A further, new refund is deducted as usual: HK$30 refunded in all is 3,846,153 micros.
+  await send(h, 'refund.created', refund('re_3', 'cs_a', 1_000));
+  assert.deepEqual([(await lot(h, 'cs_a')).remainingMicros, (await lot(h, 'cs_a')).refundedCents], [6_410_256 - 3_846_153, 3_000]);
+});
+
+test('a refund issued again for more, for less, or in full after a failure: only cents beyond those already removed take credit', async () => {
+  const fresh = async (first: number) => {
+    const h = setup();
+    session(h, 'cs_a', 50); await paid(h, 'cs_a');
+    await send(h, 'refund.created', refund('re_1', 'cs_a', first));
+    await send(h, 'refund.failed', refund('re_1', 'cs_a', first, { status: 'failed' }));
+    return h;
+  };
+  // More: HK$20 failed, HK$30 issued. HK$10 more is removed.
+  let h = await fresh(2_000);
+  await send(h, 'refund.created', refund('re_2', 'cs_a', 3_000));
+  assert.deepEqual([(await lot(h, 'cs_a')).remainingMicros, (await lot(h, 'cs_a')).refundedCents, (await lot(h, 'cs_a')).unrefundedCents], [6_410_256 - 3_846_153, 3_000, 0]);
+  // Less: HK$20 failed, HK$5 issued. Nothing more is removed and HK$15 stays noted for the next refund.
+  h = await fresh(2_000);
+  await send(h, 'refund.created', refund('re_2', 'cs_a', 500));
+  assert.deepEqual([(await lot(h, 'cs_a')).remainingMicros, (await lot(h, 'cs_a')).refundedCents, (await lot(h, 'cs_a')).unrefundedCents], [3_846_154, 2_000, 1_500]);
+  // In full: HK$50 failed, HK$50 issued. Nothing more is removed, and it is not flagged as more than was paid.
+  h = await fresh(5_000);
+  await send(h, 'refund.created', refund('re_2', 'cs_a', 5_000));
+  assert.deepEqual([(await lot(h, 'cs_a')).remainingMicros, (await lot(h, 'cs_a')).refundedCents, (await lot(h, 'cs_a')).unrefundedCents], [0, 5_000, 0]);
+  assert.deepEqual(flags(h).map((row: any) => row.kind), ['refund_reversed']);
+  // Fails again and is issued a third time: still removed once, and each failure flagged once.
+  await send(h, 'refund.failed', refund('re_2', 'cs_a', 5_000, { status: 'failed' }));
+  await send(h, 'refund.created', refund('re_3', 'cs_a', 5_000));
+  assert.deepEqual([(await lot(h, 'cs_a')).remainingMicros, (await lot(h, 'cs_a')).refundedCents, (await lot(h, 'cs_a')).unrefundedCents], [0, 5_000, 0]);
+  assert.deepEqual(flags(h).map((row: any) => [row.kind, row.ref]), [['refund_reversed', 're_1'], ['refund_reversed', 're_2']]);
+  assert.equal((await state(h)).debtMicros, 0);
+});
+
+test('a refund that failed before it was ever applied leaves nothing noted: issued again, it is deducted once', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await send(h, 'refund.failed', refund('re_1', 'cs_a', 2_000, { status: 'failed' }));
+  await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000));
+  assert.deepEqual([(await lot(h, 'cs_a')).remainingMicros, (await lot(h, 'cs_a')).unrefundedCents], [6_410_256, 0]);
+  await send(h, 'refund.created', refund('re_2', 'cs_a', 2_000));
+  assert.deepEqual([(await lot(h, 'cs_a')).remainingMicros, (await lot(h, 'cs_a')).refundedCents, (await lot(h, 'cs_a')).unrefundedCents], [3_846_154, 2_000, 0]);
+});
+
+test('a debt booked for a refund that then failed is not booked again when the refund is issued again, and a lost dispute uses the removed credit too', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  await spend(h, 6_410_256, 'r1');
+  await send(h, 'refund.created', refund('re_1', 'cs_a', 2_000));
+  assert.equal((await state(h)).debtMicros, 2_564_102);
+  await send(h, 'refund.failed', refund('re_1', 'cs_a', 2_000, { status: 'failed' }));
+  // The ruling: nothing is given back by the failure.
+  assert.equal((await state(h)).debtMicros, 2_564_102);
+  await send(h, 'refund.created', refund('re_2', 'cs_a', 2_000));
+  assert.equal((await state(h)).debtMicros, 2_564_102);
+  assert.deepEqual(flags(h).map((row: any) => row.kind), ['debt_recorded', 'refund_reversed']);
+  // A second lot of HK$50: HK$20 failed, then the whole HK$50 is lost in a dispute. HK$30 more is removed, HK$50 in all.
+  session(h, 'cs_b', 50); await paid(h, 'cs_b');
+  const before = (await lot(h, 'cs_b')).remainingMicros;
+  await send(h, 'refund.created', refund('re_b', 'cs_b', 2_000));
+  await send(h, 'refund.failed', refund('re_b', 'cs_b', 2_000, { status: 'failed' }));
+  await send(h, 'charge.dispute.closed', dispute('dp_1', 'cs_b', 5_000, 'lost'));
+  const lost = await lot(h, 'cs_b');
+  assert.deepEqual([lost.refundedCents, lost.refundedMicros, lost.unrefundedCents, lost.remainingMicros], [5_000, 6_410_256, 0, 0]);
+  assert.ok(!flags(h).some((row: any) => row.kind === 'refund_exceeds_purchase'));
+  assert.ok(before > 0);
 });
 
 test('refunds that cannot be a top-up are ignored: no payment intent, or another currency on an unknown payment', async () => {

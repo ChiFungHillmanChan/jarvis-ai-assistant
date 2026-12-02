@@ -46,7 +46,7 @@ test('the same purchase event twice creates one lot, one ledger line and one poi
   assert.deepEqual(db.item(TABLE, { pk: 'user#u1', sk: 'a#acct' }), { pk: 'user#u1', sk: 'a#acct', userId: 'u1', version: 1, debtMicros: 0, disputes: [] });
   assert.deepEqual(db.item(TABLE, { pk: 'user#u1', sk: 'a#lot#cs_a' }), {
     pk: 'user#u1', sk: 'a#lot#cs_a', userId: 'u1', lotId: 'cs_a', paymentIntentId: 'pi_cs_a', hkdPaidCents: 5_000, rateE4: 78_000,
-    usdMicros: 6_410_256, remainingMicros: 6_410_256, refundedCents: 0, refundedMicros: 0, expiredMicros: 0, expiredReturnedMicros: 0, debtPaidMicros: 0,
+    usdMicros: 6_410_256, remainingMicros: 6_410_256, refundedCents: 0, refundedMicros: 0, unrefundedCents: 0, expiredMicros: 0, expiredReturnedMicros: 0, debtPaidMicros: 0,
     purchasedAt: now.toISOString(), expiresAt: '2027-12-02T04:00:00.000Z', due: 'lot', dueAt: '2027-12-02T04:00:00.000Z',
   });
   assert.deepEqual(await findLot(store, 'pi_cs_a'), { userId: 'u1', lotId: 'cs_a' });
@@ -154,7 +154,7 @@ test('a refund is applied once per Stripe refund id, however often it is deliver
   // Two refunds of HK$20 each: 5,128,205 micros on the running total of HK$40.
   assert.equal(state.lots[0].remainingMicros, 6_410_256 - 5_128_205);
   assert.equal(rowsOf(db, 'r#').length, 2);
-  assert.deepEqual(await readRefund(store, 'u1', 're_1'), { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000, usdMicros: 2_564_102, fromLotMicros: 2_564_102, fromExpiredMicros: 0, fromOtherLotsMicros: 0, debtMicros: 0, appliedAt: later(1_000).toISOString() });
+  assert.deepEqual(await readRefund(store, 'u1', 're_1'), { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000, countedCents: 2_000, reusedCents: 0, usdMicros: 2_564_102, fromLotMicros: 2_564_102, fromExpiredMicros: 0, fromOtherLotsMicros: 0, debtMicros: 0, appliedAt: later(1_000).toISOString() });
   assert.equal(await readRefund(store, 'u1', 're_none'), null);
 });
 
@@ -316,11 +316,11 @@ test('every row the ledger writes holds ids, amounts and times only', async () =
   await failRefund(store, 'u1', 're_1', 'failed', later(5_000));
   const allowed = new Set([
     'pk', 'sk', 'userId', 'version', 'debtMicros', 'disputes', 'due', 'dueAt',
-    'lotId', 'paymentIntentId', 'hkdPaidCents', 'rateE4', 'usdMicros', 'remainingMicros', 'refundedCents', 'refundedMicros', 'expiredMicros',
+    'lotId', 'paymentIntentId', 'hkdPaidCents', 'rateE4', 'usdMicros', 'remainingMicros', 'refundedCents', 'refundedMicros', 'unrefundedCents', 'expiredMicros',
     'expiredReturnedMicros', 'debtPaidMicros', 'purchasedAt', 'expiresAt',
     'requestId', 'createdAt', 'periodKey', 'allowanceMicros', 'holds', 'totalMicros', 'workload', 'modelId', 'requestBytes', 'maxTokens', 'appVersion',
     'kind', 'at', 'ref', 'hkdCents', 'sourceId', 'takenHkdCents', 'debtHkdCents', 'details',
-    'refundId', 'fromLotMicros', 'fromExpiredMicros', 'fromOtherLotsMicros', 'appliedAt', 'failedAt',
+    'refundId', 'countedCents', 'reusedCents', 'fromLotMicros', 'fromExpiredMicros', 'fromOtherLotsMicros', 'appliedAt', 'failedAt',
     'disputeId', 'status', 'openedAt', 'closedAt', 'id', 'heldAt', 'purgeAt',
   ]);
   const seen = new Set(db.all(TABLE).flatMap((row: any) => Object.keys(row)));
@@ -348,6 +348,48 @@ test('a refund that fails after it was applied is recorded once: one notice, one
   const mark = db.log.filter((entry: any) => entry.kind === 'Transact').flatMap((entry: any) => entry.input.TransactItems).filter((item: any) => item.Put?.Item.failedAt);
   assert.ok(mark.length >= 1);
   for (const item of mark) assert.equal(item.Put.ConditionExpression, 'attribute_exists(pk) AND attribute_not_exists(failedAt)');
+});
+
+test('the amount of a failed refund is noted on its lot in the same write that marks it, once, and a refund issued again is then stored as taking nothing', async () => {
+  const { db, store } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  await applyRefund(store, 'u1', { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000 }, later(1_000));
+  const at = later(60_000);
+  // Reported twice at the same moment, and again later: noted once.
+  await Promise.all([failRefund(store, 'u1', 're_1', 'failed', at), failRefund(store, 'u1', 're_1', 'canceled', at)]);
+  await failRefund(store, 'u1', 're_1', 'failed', later(120_000));
+  let [lot] = (await loadState(store, 'u1')).lots;
+  assert.deepEqual([lot.remainingMicros, lot.refundedCents, lot.unrefundedCents], [3_846_154, 2_000, 2_000]);
+  // One transaction carries the lot, the notice, the flag and the mark, behind the account version.
+  const marking = db.log.filter((entry: any) => entry.kind === 'Transact').map((entry: any) => entry.input.TransactItems).filter((items: any[]) => items.some(item => item.Put?.Item.failedAt)).at(-1);
+  assert.deepEqual(marking.map((item: any) => item.Put.Item.sk.split('#').slice(0, 2).join('#')), ['a#acct', 'a#lot', 'n#2026-12-02T04:01:00.000Z', '2026-12-02T04:01:00.000Z#refund_reversed', 'r#re_1']);
+  assert.equal(await applyRefund(store, 'u1', { refundId: 're_2', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000 }, later(180_000)), true);
+  [lot] = (await loadState(store, 'u1')).lots;
+  assert.deepEqual([lot.remainingMicros, lot.refundedCents, lot.unrefundedCents], [3_846_154, 2_000, 0]);
+  assert.deepEqual(await readRefund(store, 'u1', 're_2'), {
+    refundId: 're_2', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000, usdMicros: 0, fromLotMicros: 0, fromExpiredMicros: 0, fromOtherLotsMicros: 0, debtMicros: 0,
+    appliedAt: later(180_000).toISOString(), countedCents: 2_000, reusedCents: 2_000,
+  });
+  // The same refund again is applied once.
+  assert.equal(await applyRefund(store, 'u1', { refundId: 're_2', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000 }, later(240_000)), false);
+  assert.equal((await loadState(store, 'u1')).lots[0].remainingMicros, 3_846_154);
+});
+
+test('rows written before the removed-but-not-refunded amount was kept read as none noted, and a refund record without its counted cents stands for its whole amount', async () => {
+  const { db, store } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  await applyRefund(store, 'u1', { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000 }, later(1_000));
+  const strip = (sk: string, ...fields: string[]) => {
+    const row = db.item(TABLE, { pk: 'user#u1', sk });
+    for (const field of fields) delete row[field];
+    db.seed(TABLE, row);
+  };
+  strip('a#lot#cs_a', 'unrefundedCents');
+  strip('r#re_1', 'countedCents', 'reusedCents');
+  assert.equal((await loadState(store, 'u1')).lots[0].unrefundedCents, 0);
+  assert.deepEqual([(await readRefund(store, 'u1', 're_1')).countedCents, (await readRefund(store, 'u1', 're_1')).reusedCents], [2_000, 0]);
+  await failRefund(store, 'u1', 're_1', 'failed', later(2_000));
+  assert.equal((await loadState(store, 'u1')).lots[0].unrefundedCents, 2_000);
 });
 
 // ---- Which cancelled writes are tried again (review M-a) ----

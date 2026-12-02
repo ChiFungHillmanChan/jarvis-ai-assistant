@@ -97,6 +97,12 @@ export interface Lot {
   /** HK cents of refunds and lost disputes applied to this lot, and the credit deducted for them. */
   refundedCents: number;
   refundedMicros: number;
+  /**
+   * HK cents of refunds counted above that then failed or were cancelled at Stripe: their credit stays removed
+   * and the money stayed with JARVIS. The next refund or lost dispute on this lot uses these cents first and
+   * removes credit only for what is beyond them, so a refund issued again is not taken twice.
+   */
+  unrefundedCents: number;
   /** Credit the expiry job zeroed, and how much of that a later refund has since accounted for. */
   expiredMicros: number;
   expiredReturnedMicros: number;
@@ -183,6 +189,11 @@ export interface RefundRecord {
   kind: 'refund' | 'dispute_lost';
   lotId: string;
   hkdCents: number;
+  /** HK cents of this refund that stand on the lot: `reusedCents` plus what it newly counted (less than `hkdCents` only when capped at the purchase). */
+  countedCents: number;
+  /** HK cents covered by credit that an earlier, failed refund of the lot had already removed. */
+  reusedCents: number;
+  /** Credit this refund itself removed, for the cents beyond `reusedCents`. */
   usdMicros: number;
   fromLotMicros: number;
   fromExpiredMicros: number;
@@ -656,7 +667,7 @@ export function planPurchase(state: CreditState, purchase: Purchase, now: Date):
   const debtPaid = Math.min(draft.debtMicros, usdMicros);
   draft.add({
     lotId: purchase.lotId, paymentIntentId: purchase.paymentIntentId, hkdPaidCents: purchase.hkdPaidCents, rateE4: purchase.rateE4,
-    usdMicros, remainingMicros: usdMicros - debtPaid, refundedCents: 0, refundedMicros: 0, expiredMicros: 0, expiredReturnedMicros: 0,
+    usdMicros, remainingMicros: usdMicros - debtPaid, refundedCents: 0, refundedMicros: 0, unrefundedCents: 0, expiredMicros: 0, expiredReturnedMicros: 0,
     debtPaidMicros: debtPaid, purchasedAt: purchase.purchasedAt, expiresAt: addMonths(purchase.purchasedAt, purchase.expiryMonths),
   });
   draft.history.push({ kind: 'purchase', at: purchase.purchasedAt, ref: purchase.lotId, lotId: purchase.lotId, usdMicros, hkdCents: purchase.hkdPaidCents, sourceId: purchase.lotId });
@@ -680,15 +691,24 @@ export interface Deduction {
  * first; what the lot no longer has comes from the user's other lots, earliest expiry first; what is still
  * missing becomes a debt. Credit is taken whether or not a request in flight is holding it (provisional
  * default 6): such a request is dealt with when it settles.
+ *
+ * Credit that an earlier refund of this lot removed before failing at Stripe is used first: those cents were
+ * taken once already and the money never left, so this refund removes credit only for what is beyond them.
+ * The ledger line carries that part alone (nothing, when the earlier removal covers the whole refund); the
+ * notice carries the whole refund, which is what reached the customer.
  */
 function deduct(draft: Draft, deduction: Deduction, now: Date): void {
   const at = now.toISOString();
   const lot = draft.edit(deduction.lotId);
-  const refundedCents = lot.refundedCents + deduction.hkdCents;
+  const reusedCents = Math.min(deduction.hkdCents, lot.unrefundedCents);
+  lot.unrefundedCents -= reusedCents;
+  const freshCents = deduction.hkdCents - reusedCents;
+  const refundedCents = lot.refundedCents + freshCents;
   if (refundedCents > lot.hkdPaidCents) {
     draft.flags.push({ kind: 'refund_exceeds_purchase', ref: deduction.refundId, at, details: { refundId: deduction.refundId, lotId: lot.lotId, hkdCents: deduction.hkdCents, alreadyRefundedCents: lot.refundedCents, hkdPaidCents: lot.hkdPaidCents } });
   }
   const counted = Math.min(refundedCents, lot.hkdPaidCents);
+  const countedCents = reusedCents + counted - lot.refundedCents;
   // Worked out on the running total, so partial refunds that add up to the whole purchase remove exactly the whole credit.
   const target = counted === lot.hkdPaidCents ? lot.usdMicros : hkdCentsToMicros(counted, lot.rateE4);
   const usdMicros = target - lot.refundedMicros;
@@ -700,7 +720,7 @@ function deduct(draft: Draft, deduction: Deduction, now: Date): void {
   lot.expiredReturnedMicros += fromExpired;
   lot.refundedCents = counted;
   lot.refundedMicros = target;
-  draft.history.push({ kind: deduction.kind === 'refund' ? 'refund' : 'dispute_lost', at, ref: deduction.refundId, lotId: lot.lotId, usdMicros, hkdCents: deduction.hkdCents, sourceId: deduction.refundId });
+  draft.history.push({ kind: deduction.kind === 'refund' ? 'refund' : 'dispute_lost', at, ref: deduction.refundId, lotId: lot.lotId, usdMicros, hkdCents: freshCents, sourceId: deduction.refundId });
 
   let shortfall = usdMicros - fromLot - fromExpired;
   let fromOthers = 0;
@@ -720,7 +740,7 @@ function deduct(draft: Draft, deduction: Deduction, now: Date): void {
     draft.flags.push({ kind: 'debt_recorded', ref: deduction.refundId, at, details: { refundId: deduction.refundId, lotId: lot.lotId, debtMicros: shortfall } });
   }
   draft.refund = {
-    refundId: deduction.refundId, kind: deduction.kind, lotId: lot.lotId, hkdCents: deduction.hkdCents, usdMicros,
+    refundId: deduction.refundId, kind: deduction.kind, lotId: lot.lotId, hkdCents: deduction.hkdCents, countedCents, reusedCents, usdMicros,
     fromLotMicros: fromLot, fromExpiredMicros: fromExpired, fromOtherLotsMicros: fromOthers, debtMicros: shortfall, appliedAt: at,
   };
   draft.notices.push({
@@ -742,16 +762,22 @@ export function planRefund(state: CreditState, deduction: Deduction, applied: bo
 /**
  * A refund whose credit was already taken back has failed or been cancelled at Stripe: the money stayed with
  * JARVIS and the credit stays removed (provisional default 2). The user is told with a notice, the founder with
- * a flag, and the record is marked so that this happens once however often Stripe reports it. Null when there
- * is nothing to do: the refund was never applied, is marked already, or is the deduction of a lost dispute.
+ * a flag, and the record is marked so that this happens once however often Stripe reports it.
+ *
+ * The cents the refund stood for are remembered on the lot as removed but not refunded, so that when the refund
+ * is issued again (under a new id) its credit is not taken a second time: see `deduct`.
+ *
+ * Null when there is nothing to do: the refund was never applied, is marked already, or is the deduction of a
+ * lost dispute.
  */
 export function planRefundFailed(state: CreditState, record: RefundRecord | null, status: string, now: Date): Mutation | null {
   if (!record || record.kind !== 'refund' || record.failedAt !== undefined) return null;
   const at = now.toISOString();
   const draft = new Draft(state);
+  const unrefundedCents = draft.peek(record.lotId) ? (draft.edit(record.lotId).unrefundedCents += record.countedCents) : 0;
   draft.refundFailed = { ...record, failedAt: at };
   draft.notices.push({ kind: 'refund_failed', at, ref: record.refundId, lotId: record.lotId, hkdCents: record.hkdCents, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
-  draft.flags.push({ kind: 'refund_reversed', ref: record.refundId, at, details: { refundId: record.refundId, lotId: record.lotId, status, hkdCents: record.hkdCents, usdMicros: record.usdMicros } });
+  draft.flags.push({ kind: 'refund_reversed', ref: record.refundId, at, details: { refundId: record.refundId, lotId: record.lotId, status, hkdCents: record.hkdCents, usdMicros: record.usdMicros, unrefundedCents } });
   return draft.finish();
 }
 
