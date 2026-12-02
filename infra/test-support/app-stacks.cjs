@@ -66,3 +66,10 @@ exports.meFunctionEnvironment = function meFunctionEnvironment(envName) {
     return cdk.Stack.of(fn).resolve(fn.node.defaultChild.environment).variables;
   });
 };
+
+/** Where the top-up alarms of one env are emailed, as bin/jarvis.ts wires the Payment stack. */
+exports.creditAlertEndpoints = function creditAlertEndpoints(envName) {
+  return withApp(envName, (app) => app.node.findChild(`Jarvis-${envName}-Payment`).node.findChild('CreditAlertTopic').node.findAll()
+    .filter((child) => child.cfnResourceType === 'AWS::SNS::Subscription')
+    .map((subscription) => [subscription.protocol, subscription.endpoint]));
+};

@@ -9,7 +9,7 @@ const proxy = () => synthStack('lib/ai-proxy-stack.ts', 'AiProxyStack', (base: a
   userPool: cdk.aws_cognito.UserPool.fromUserPoolId(base, 'Pool', 'ap-southeast-1_fixture'),
   userPoolClient: cdk.aws_cognito.UserPoolClient.fromUserPoolClientId(base, 'Client', 'fixture-client'),
   userMetaTable: cdk.aws_dynamodb.Table.fromTableName(base, 'Users', 'fixture-users'),
-  aiTables: Object.fromEntries(['usage', 'period', 'grants', 'config'].map(k => [k, cdk.aws_dynamodb.Table.fromTableName(base, k, `fixture-ai-${k}`)])),
+  aiTables: Object.fromEntries(['usage', 'period', 'grants', 'config', 'credits'].map(k => [k, cdk.aws_dynamodb.Table.fromTableName(base, k, `fixture-ai-${k}`)])),
 }));
 
 const data = () => synthStack('lib/data-stack.ts', 'DataStack', (base: any, cdk: any) => ({
@@ -41,7 +41,7 @@ test('the proxy streams through a Function URL with the spec limits', () => {
   assert.equal(vars.USER_POOL_ID, 'ap-southeast-1_fixture');
   assert.equal(vars.ENV, 'sandbox');
   assert.equal(vars.USER_META_TABLE, 'fixture-users');
-  for (const [name, table] of [['AI_USAGE_TABLE', 'usage'], ['AI_PERIOD_TABLE', 'period'], ['AI_GRANTS_TABLE', 'grants'], ['AI_CONFIG_TABLE', 'config']]) {
+  for (const [name, table] of [['AI_USAGE_TABLE', 'usage'], ['AI_PERIOD_TABLE', 'period'], ['AI_GRANTS_TABLE', 'grants'], ['AI_CONFIG_TABLE', 'config'], ['AI_CREDITS_TABLE', 'credits']]) {
     assert.equal(vars[name], `fixture-ai-${table}`, name);
   }
   assert.ok(vars.AI_LIMITS_TABLE, 'AI_LIMITS_TABLE is set');
@@ -95,6 +95,7 @@ test('the AI tables are on-demand, KMS-encrypted and keyed as the spec says', ()
     period: [{ AttributeName: 'userId', KeyType: 'HASH' }, { AttributeName: 'periodKey', KeyType: 'RANGE' }],
     grants: [{ AttributeName: 'userId', KeyType: 'HASH' }, { AttributeName: 'grantId', KeyType: 'RANGE' }],
     config: [{ AttributeName: 'config', KeyType: 'HASH' }],
+    credits: [{ AttributeName: 'pk', KeyType: 'HASH' }, { AttributeName: 'sk', KeyType: 'RANGE' }],
   };
   for (const [name, schema] of Object.entries(keys)) {
     const t = table(name);
@@ -109,11 +110,34 @@ test('the AI tables are on-demand, KMS-encrypted and keyed as the spec says', ()
   assert.deepEqual(usage.TimeToLiveSpecification, { AttributeName: 'expiresAt', Enabled: true });
   // A trial's whole-life counter (period) and the once-only trial row (grants) must never expire on their own.
   for (const name of ['period', 'grants', 'config']) assert.equal(table(name).TimeToLiveSpecification, undefined, `${name} has no TTL`);
+  assert.equal(ofType(template, 'AWS::DynamoDB::Table').filter((t: any) => /-ai-/.test(t.Properties.TableName)).length, Object.keys(keys).length, 'every AI table is listed above');
   assert.equal(usage.GlobalSecondaryIndexes.length, 1);
   const gsi = usage.GlobalSecondaryIndexes[0];
   assert.equal(gsi.IndexName, 'periodKey-index');
   assert.deepEqual(gsi.KeySchema, [{ AttributeName: 'periodKey', KeyType: 'HASH' }, { AttributeName: 'ts', KeyType: 'RANGE' }]);
   assert.deepEqual(gsi.Projection, { ProjectionType: 'ALL' });
+});
+
+test('the credit ledger table keeps its money rows for good and indexes only what the scheduled jobs look for', () => {
+  const template = data();
+  const [credits] = ofType(template, 'AWS::DynamoDB::Table').filter((t: any) => t.Properties.TableName === 'jarvis-sandbox-ai-credits');
+  // `purgeAt` is written only on a refund or dispute waiting for its purchase (credit-store.test.ts asserts no
+  // other row carries it), so a lot, a ledger line or a refund record can never expire by itself.
+  assert.deepEqual(credits.Properties.TimeToLiveSpecification, { AttributeName: 'purgeAt', Enabled: true });
+  assert.deepEqual(credits.Properties.GlobalSecondaryIndexes, [{
+    IndexName: 'due-index',
+    KeySchema: [{ AttributeName: 'due', KeyType: 'HASH' }, { AttributeName: 'dueAt', KeyType: 'RANGE' }],
+    Projection: { ProjectionType: 'KEYS_ONLY' },
+  }]);
+  assert.equal(credits.DeletionPolicy, 'Delete', 'sandbox tables are disposable');
+  const prod = synthStack('lib/data-stack.ts', 'DataStack', (base: any, cdk: any) => ({
+    envName: 'prod',
+    kmsKey: cdk.aws_kms.Key.fromKeyArn(base, 'Key', 'arn:aws:kms:ap-southeast-1:111111111111:key/fixture'),
+  }));
+  const [live] = ofType(prod, 'AWS::DynamoDB::Table').filter((t: any) => t.Properties.TableName === 'jarvis-prod-ai-credits');
+  assert.equal(live.DeletionPolicy, 'Retain');
+  assert.equal(live.Properties.PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled, true);
+  assert.equal(live.Properties.SSESpecification.SSEType, 'KMS');
 });
 
 // Real tables with the same secondary indexes as the data stack, so a grant that reaches /index/* would show.
@@ -142,6 +166,7 @@ const proxyWithRealTables = () => synthStack('lib/ai-proxy-stack.ts', 'AiProxySt
       period: table('TblPeriod', 'userId', 'periodKey'),
       grants: table('TblGrants', 'userId', 'grantId'),
       config: table('TblConfig', 'config'),
+      credits: table('TblCredits', 'pk', 'sk', 'due'),
     },
   };
 });
@@ -156,6 +181,9 @@ test('the proxy role gets exactly the DynamoDB actions store.ts calls, on table 
     TblGrants: ['dynamodb:PutItem', 'dynamodb:Query', 'dynamodb:UpdateItem'],
     TblPeriod: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
     TblUsage: ['dynamodb:PutItem'],
+    // Top-up credit (credit-store.ts): one Query reads a user's lots and holds; the hold is put and later deleted,
+    // and the account and lot rows are put back, inside transactions. No GetItem, no UpdateItem, no index.
+    TblCredits: ['dynamodb:DeleteItem', 'dynamodb:PutItem', 'dynamodb:Query'],
     AiLimitsTable: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],
   };
   const template = proxyWithRealTables();

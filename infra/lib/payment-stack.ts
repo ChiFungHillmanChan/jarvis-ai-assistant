@@ -1,11 +1,17 @@
 import * as cdk from 'aws-cdk-lib';
 import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import * as apigwv2Integ from 'aws-cdk-lib/aws-apigatewayv2-integrations';
+import * as cw from 'aws-cdk-lib/aws-cloudwatch';
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as events from 'aws-cdk-lib/aws-events';
+import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as nodejs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as sm from 'aws-cdk-lib/aws-secretsmanager';
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as snsSubs from 'aws-cdk-lib/aws-sns-subscriptions';
 import * as ddb from 'aws-cdk-lib/aws-dynamodb';
 import { HttpJwtAuthorizer } from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
 import { Construct } from 'constructs';
@@ -20,6 +26,8 @@ export interface PaymentStackProps extends cdk.StackProps {
   aiTables: AiTables;
   /** True only where the AI proxy runs: /me then gives a signed-in user with no grant their one automatic trial. */
   aiAutoTrial?: boolean;
+  /** Where the top-up alarms are sent. Without it the alarms exist but email nobody. */
+  billingAlertEmail?: string;
 }
 
 export class PaymentStack extends cdk.Stack {
@@ -76,6 +84,29 @@ export class PaymentStack extends cdk.Stack {
 
     const portalConfiguration = portal;
 
+    // The Stripe Price of each one-time top-up pack, as "<HK$>=<price id>" pairs: "50=price_a,100=price_b,200=price_c".
+    // Unlike the ids above, a missing value does not stop the synth: POST /topup then answers 503
+    // topup_prices_not_configured and sells nothing, and the webhook answers non-2xx to a paid top-up so that
+    // Stripe keeps re-sending it until the ids are deployed. A value that is present but malformed does stop it.
+    const topUpPriceIds = String(this.node.tryGetContext('stripeTopUpPriceIds') || process.env.STRIPE_TOPUP_PRICE_IDS || '').trim();
+    if (topUpPriceIds !== '' && !/^[1-9]\d{0,5}=price_[A-Za-z0-9_]+(,[1-9]\d{0,5}=price_[A-Za-z0-9_]+)*$/.test(topUpPriceIds)) {
+      throw new Error(
+        `Jarvis-${props.envName}-Payment: stripeTopUpPriceIds (or STRIPE_TOPUP_PRICE_IDS) must look like `
+        + `"50=price_a,100=price_b,200=price_c", got "${topUpPriceIds}".`,
+      );
+    }
+
+    // Exactly the calls a function makes on a table, on the table ARN only (never /index/*), with the data key
+    // permissions those calls need: a plain statement carries none.
+    const KEY_READ = ['kms:Decrypt', 'kms:DescribeKey'];
+    const KEY_WRITE = [...KEY_READ, 'kms:Encrypt', 'kms:GenerateDataKey*', 'kms:ReEncrypt*'];
+    const WRITES = ['dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem'];
+    const allow = (fn: lambda.IFunction, table: ddb.ITable, ...actions: string[]) => {
+      iam.Grant.addToPrincipal({ grantee: fn, actions, resourceArns: [table.tableArn] });
+      table.encryptionKey?.grant(fn, ...(actions.some(action => WRITES.includes(action)) ? KEY_WRITE : KEY_READ));
+    };
+    const { credits, config: aiConfigTable, usage, period } = props.aiTables;
+
     // Free trial length in days for first-time subscribers (Stripe allows 1-730).
     // Changing it is a redeploy of this stack; no app release is needed.
     const trialDays = String(this.node.tryGetContext('trialDays') ?? process.env.TRIAL_DAYS ?? '28').trim();
@@ -95,11 +126,19 @@ export class PaymentStack extends cdk.Stack {
         USER_META_TABLE: props.userMetaTable.tableName,
         ENV: props.envName,
         ...priceEnvironment,
+        STRIPE_TOPUP_PRICE_IDS: topUpPriceIds,
+        AI_CONFIG_TABLE: aiConfigTable.tableName,
+        AI_CREDITS_TABLE: credits.tableName,
       },
       bundling: { minify: true, sourceMap: true },
     });
     stripeSecrets.grantRead(webhookFn);
     props.userMetaTable.grantReadWriteData(webhookFn);
+    // Top-up events (lambda/stripe-webhook/topup-events.ts): the rate and packs are read from the config row; a
+    // purchase, refund or dispute is one transaction on the ledger. ConditionCheckItem is the "no lot yet" check
+    // made when a refund arrives before its purchase.
+    allow(webhookFn, aiConfigTable, 'dynamodb:GetItem');
+    allow(webhookFn, credits, 'dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:ConditionCheckItem');
 
     const checkoutFn = new nodejs.NodejsFunction(this, 'StripeCheckoutFn', {
       functionName: `jarvis-${props.envName}-stripe-checkout`,
@@ -123,6 +162,33 @@ export class PaymentStack extends cdk.Stack {
     stripeSecrets.grantRead(checkoutFn);
     props.userMetaTable.grantReadWriteData(checkoutFn);
 
+    // POST /topup: a one-time Checkout session for one pack. It creates no credit; only the webhook does.
+    const topUpFn = new nodejs.NodejsFunction(this, 'StripeTopUpFn', {
+      functionName: `jarvis-${props.envName}-stripe-topup`,
+      runtime: lambda.Runtime.NODEJS_24_X,
+      entry: path.join(__dirname, '../lambda/stripe-checkout/topup.ts'),
+      handler: 'handler',
+      timeout: cdk.Duration.seconds(10),
+      memorySize: 256,
+      environment: {
+        STRIPE_SECRET_NAME: stripeSecrets.secretName,
+        USER_META_TABLE: props.userMetaTable.tableName,
+        ENV: props.envName,
+        APP_DOMAIN: 'jarvis-automation.com',
+        USER_POOL_ID: props.userPool.userPoolId,
+        STRIPE_TOPUP_PRICE_IDS: topUpPriceIds,
+        AI_CONFIG_TABLE: aiConfigTable.tableName,
+        AI_CREDITS_TABLE: credits.tableName,
+      },
+      bundling: { minify: true, sourceMap: true },
+    });
+    stripeSecrets.grantRead(topUpFn);
+    // The Stripe customer id and the billing lock live on the user's row, as for /checkout.
+    props.userMetaTable.grantReadWriteData(topUpFn);
+    allow(topUpFn, aiConfigTable, 'dynamodb:GetItem');
+    // Read only: an open dispute refuses a new purchase.
+    allow(topUpFn, credits, 'dynamodb:Query');
+
     const portalFn = new nodejs.NodejsFunction(this, 'StripePortalFn', {
       functionName: `jarvis-${props.envName}-stripe-portal`,
       runtime: lambda.Runtime.NODEJS_24_X,
@@ -142,7 +208,7 @@ export class PaymentStack extends cdk.Stack {
     stripeSecrets.grantRead(portalFn);
     props.userMetaTable.grantReadData(portalFn);
 
-    // Only these three functions may read the Stripe key and signing secret.
+    // Only these four functions may read the Stripe key and signing secret.
     // Anyone else, administrators included, must first change this policy,
     // and CloudTrail records that change.
     const readLock = stripeSecrets.addToResourcePolicy(new iam.PolicyStatement({
@@ -150,7 +216,7 @@ export class PaymentStack extends cdk.Stack {
       principals: [new iam.AnyPrincipal()],
       actions: ['secretsmanager:GetSecretValue'],
       resources: ['*'],
-      conditions: { ArnNotEquals: { 'aws:PrincipalArn': [webhookFn, checkoutFn, portalFn].map(fn => fn.role!.roleArn) } },
+      conditions: { ArnNotEquals: { 'aws:PrincipalArn': [webhookFn, checkoutFn, portalFn, topUpFn].map(fn => fn.role!.roleArn) } },
     }));
     // Secrets Manager refuses any later policy that would open the secret to other accounts.
     ((readLock.policyDependable as sm.ResourcePolicy).node.defaultChild as sm.CfnResourcePolicy).blockPublicPolicy = true;
@@ -169,6 +235,7 @@ export class PaymentStack extends cdk.Stack {
         AI_GRANTS_TABLE: props.aiTables.grants.tableName,
         AI_PERIOD_TABLE: props.aiTables.period.tableName,
         AI_CONFIG_TABLE: props.aiTables.config.tableName,
+        AI_CREDITS_TABLE: credits.tableName,
       },
       bundling: { minify: true, sourceMap: true },
     });
@@ -189,6 +256,96 @@ export class PaymentStack extends cdk.Stack {
     }
     props.aiTables.period.grantReadData(meFn);
     props.aiTables.config.grantReadData(meFn);
+    // The user's lots, debt and notices, for display. /me never writes the ledger.
+    allow(meFn, credits, 'dynamodb:Query');
+
+    // GET /usage and GET /billing/history: the caller's own request log and credit ledger, read-only.
+    const historyFn = new nodejs.NodejsFunction(this, 'AiHistoryFn', {
+      functionName: `jarvis-${props.envName}-ai-history`,
+      runtime: lambda.Runtime.NODEJS_24_X,
+      entry: path.join(__dirname, '../lambda/me/history.ts'),
+      handler: 'handler',
+      timeout: cdk.Duration.seconds(5),
+      memorySize: 256,
+      environment: {
+        AI_USAGE_TABLE: usage.tableName,
+        AI_CREDITS_TABLE: credits.tableName,
+      },
+      bundling: { minify: true, sourceMap: true },
+    });
+    allow(historyFn, usage, 'dynamodb:Query');
+    allow(historyFn, credits, 'dynamodb:Query');
+
+    // The scheduled work on the ledger (lambda/ai-proxy/maintenance.ts). It lives here and not with the proxy
+    // because credit can be bought, and so can expire, in every environment this stack is deployed to.
+    const maintenanceFn = new nodejs.NodejsFunction(this, 'CreditMaintenanceFn', {
+      functionName: `jarvis-${props.envName}-ai-credit-maintenance`,
+      runtime: lambda.Runtime.NODEJS_24_X,
+      entry: path.join(__dirname, '../lambda/ai-proxy/maintenance.ts'),
+      handler: 'handler',
+      timeout: cdk.Duration.minutes(5),
+      memorySize: 256,
+      environment: {
+        AI_CREDITS_TABLE: credits.tableName,
+        AI_USAGE_TABLE: usage.tableName,
+        AI_PERIOD_TABLE: period.tableName,
+        AI_CONFIG_TABLE: aiConfigTable.tableName,
+        ENV: props.envName,
+      },
+      bundling: { minify: true, sourceMap: true },
+    });
+    allow(maintenanceFn, credits, 'dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:DeleteItem');
+    // The one index read in the ledger: which lots have expired and which holds are stale.
+    iam.Grant.addToPrincipal({ grantee: maintenanceFn, actions: ['dynamodb:Query'], resourceArns: [`${credits.tableArn}/index/due-index`] });
+    // A hold whose request never settled is charged an estimate: one usage row and the period counters, as the proxy writes them.
+    allow(maintenanceFn, usage, 'dynamodb:PutItem');
+    allow(maintenanceFn, period, 'dynamodb:UpdateItem');
+    allow(maintenanceFn, aiConfigTable, 'dynamodb:GetItem');
+    // A hold is stale after 15 minutes, so it is resolved at most 30 minutes after its request began.
+    new events.Rule(this, 'CreditSweepSchedule', {
+      ruleName: `jarvis-${props.envName}-ai-credit-sweep`,
+      schedule: events.Schedule.rate(cdk.Duration.minutes(15)),
+      targets: [new targets.LambdaFunction(maintenanceFn, { event: events.RuleTargetInput.fromObject({ job: 'sweep' }), retryAttempts: 2 })],
+    });
+    // 00:10 Hong Kong time. Expired credit already counts as nothing from its expiry time on, wherever it is
+    // read; this run only writes that down (the ledger line and the notice).
+    new events.Rule(this, 'CreditExpirySchedule', {
+      ruleName: `jarvis-${props.envName}-ai-credit-expiry`,
+      schedule: events.Schedule.cron({ minute: '10', hour: '16' }),
+      targets: [new targets.LambdaFunction(maintenanceFn, { event: events.RuleTargetInput.fromObject({ job: 'expiry' }), retryAttempts: 2 })],
+    });
+
+    const creditAlerts = new sns.Topic(this, 'CreditAlertTopic', {
+      topicName: `jarvis-${props.envName}-credit-alerts`,
+      displayName: `JARVIS ${props.envName} credit alerts`,
+    });
+    if (props.billingAlertEmail) creditAlerts.addSubscription(new snsSubs.EmailSubscription(props.billingAlertEmail));
+    // Every function that touches the ledger writes this metric when something needs the founder: a dispute, a
+    // debt, a payment that matches no pack, a hold charged by estimate (lambda/ai-proxy/log.ts, kinds in credits.ts).
+    new cw.Alarm(this, 'CreditFlagAlarm', {
+      alarmName: `jarvis-${props.envName}-credit-flag`,
+      alarmDescription: 'A top-up credit event needs a person to look: see the #flag rows of the ai-credits table.',
+      metric: new cw.Metric({
+        namespace: 'Jarvis/Credits',
+        metricName: 'CreditFlag',
+        dimensionsMap: { Env: props.envName },
+        statistic: 'Sum',
+        period: cdk.Duration.minutes(5),
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cw.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(new cwActions.SnsAction(creditAlerts));
+    new cw.Alarm(this, 'CreditMaintenanceErrorsAlarm', {
+      alarmName: `jarvis-${props.envName}-credit-maintenance-errors`,
+      alarmDescription: 'The credit expiry or stale-hold job failed or left work undone.',
+      metric: maintenanceFn.metricErrors({ statistic: 'Sum', period: cdk.Duration.minutes(15) }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cw.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(new cwActions.SnsAction(creditAlerts));
 
     const accessRequestFn = new nodejs.NodejsFunction(this, 'AiAccessRequestFn', {
       functionName: `jarvis-${props.envName}-ai-access-request`,
@@ -204,13 +361,14 @@ export class PaymentStack extends cdk.Stack {
     });
     props.userMetaTable.grantReadWriteData(accessRequestFn);
 
-    // Both look up the signed-in user's email; the access token does not carry it.
+    // These look up the signed-in user's email; the access token does not carry it.
     const adminGetUser = new iam.PolicyStatement({
       actions: ['cognito-idp:AdminGetUser'],
       resources: [props.userPool.userPoolArn],
     });
     meFn.addToRolePolicy(adminGetUser);
     checkoutFn.addToRolePolicy(adminGetUser);
+    topUpFn.addToRolePolicy(adminGetUser);
 
     const authorizer = new HttpJwtAuthorizer(
       'CognitoAuthorizer',
@@ -252,6 +410,16 @@ export class PaymentStack extends cdk.Stack {
       integration: new apigwv2Integ.HttpLambdaIntegration('MeIntegration', meFn),
       ...authorised,
     });
+    const topUpRoutes = httpApi.addRoutes({
+      path: '/topup',
+      methods: [apigwv2.HttpMethod.POST],
+      integration: new apigwv2Integ.HttpLambdaIntegration('TopUpIntegration', topUpFn),
+      ...authorised,
+    });
+    const historyIntegration = new apigwv2Integ.HttpLambdaIntegration('AiHistoryIntegration', historyFn);
+    for (const historyPath of ['/usage', '/billing/history']) {
+      httpApi.addRoutes({ path: historyPath, methods: [apigwv2.HttpMethod.GET], integration: historyIntegration, ...authorised });
+    }
     const accessRequestRoutes = httpApi.addRoutes({
       path: '/me/ai-access-request',
       methods: [apigwv2.HttpMethod.POST],
@@ -259,15 +427,15 @@ export class PaymentStack extends cdk.Stack {
       ...authorised,
     });
 
-    // POST /checkout, POST /portal, GET /me and POST /me/ai-access-request require a Cognito access token (JWT authorizer
-    // above); the Lambdas take the user id from the verified `sub` claim.
+    // Every route but the Stripe webhook requires a Cognito access token (JWT authorizer above); the Lambdas take
+    // the user id from the verified `sub` claim.
     // Throttling stays as a second line: API Gateway throttles per stage and
     // route, so it caps cost, not any one caller.
     const defaultStage = httpApi.defaultStage!.node.defaultChild as apigwv2.CfnStage;
     // RouteSettings uses plain route-key strings, so CloudFormation cannot infer
     // these dependencies. API Gateway rejects stage updates until every named
     // route exists; ordering also keeps routes present during stage rollback.
-    for (const route of [...checkoutRoutes, ...portalRoutes, ...accessRequestRoutes]) {
+    for (const route of [...checkoutRoutes, ...portalRoutes, ...accessRequestRoutes, ...topUpRoutes]) {
       defaultStage.addDependency(route.node.defaultChild as apigwv2.CfnRoute);
     }
     defaultStage.defaultRouteSettings = {
@@ -286,6 +454,10 @@ export class PaymentStack extends cdk.Stack {
         ThrottlingBurstLimit: 5,
       },
       'POST /me/ai-access-request': {
+        ThrottlingRateLimit: 2,
+        ThrottlingBurstLimit: 5,
+      },
+      'POST /topup': {
         ThrottlingRateLimit: 2,
         ThrottlingBurstLimit: 5,
       },

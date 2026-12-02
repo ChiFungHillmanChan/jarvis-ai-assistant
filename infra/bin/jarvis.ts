@@ -61,6 +61,7 @@ const payment = new PaymentStack(app, `Jarvis-${env}-Payment`, {
   userPoolClient: auth.userPoolClient,
   aiAutoTrial: aiProxyEnabled,
   aiTables: data.aiTables,
+  billingAlertEmail: ctx.billingAlertEmail,
 });
 
 new AuditStack(app, `Jarvis-${env}-Audit`, {
