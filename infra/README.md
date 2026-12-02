@@ -220,6 +220,7 @@ export STRIPE_PORTAL_CONFIGURATION_ID="$(live stripe-portal STRIPE_PORTAL_CONFIG
 4. **試用額度用完時的代碼**：試用授權用完時回應 402 `{"error":"trial_credit_used"}`（沒有其他欄位）。以往是 402 `cap_reached`（附 `capMicros`、`periodEndsAt`）。`complimentary` 授權用完時仍是 `cap_reached`。
 5. **收費倍數**：`billedMicros` 由成本 × 1.5 改為成本 × 2。欄位不變，只是數值較大。倍數是設定值（`multiplierBps`），不是常數，營運上可以更改；用戶端不應自行以成本推算收費，一律以伺服器回傳的 `billedMicros`、`usedMicros` 及 `capMicros` 為準。
 6. **自動試用的每日名額**：每個香港日最多建立 5 筆自動試用（`autoTrialMaxPerDay`）。名額用完後才第一次到來的新用戶不會得到試用，回應是原有的 402 `not_entitled`，`/me` 顯示 `state: "none"`；翌日（香港時間）再呼叫時，如有名額便會得到試用。用戶端不能由回應分辨這個情況與其他沒有使用權的情況。
+7. **SSE keep-alive 註解行**：成功的回應（HTTP 200 的串流）內，伺服器會在兩個事件之間送出以冒號開頭的註解行 `: keep-alive`。**用戶端必須忽略所有以冒號開頭的行。** 它不是事件，沒有 `data:`，亦沒有任何內容或用量數字。詳見下文「成功的回應：SSE 事件」。
 
 ### 網址及驗證
 
@@ -253,6 +254,15 @@ JSON 物件，整個請求內容最多 524,288 位元組（UTF-8）。
 
 HTTP 200，`content-type: text/event-stream`。每個事件是一行 `data: <JSON>`，後接一個空行；沒有 `event:` 或 `id:` 行。
 
+**Keep-alive 註解行。** 串流開啟後，只要伺服器已有約 15 秒沒有寫入任何內容，便會寫入一行 `: keep-alive`，後接一個空行。這是 SSE 標準的註解行：
+
+- **用戶端必須忽略所有以冒號（`:`）開頭的行**，不可把它當作事件，亦不可嘗試解析為 JSON。
+- 它不帶任何內容、用量或收費數字，亦不計作事件；事件的次序及內容與沒有 keep-alive 時完全相同。
+- 每次寫入事件後重新計時，所以回覆持續有文字送出時不會出現。它會在以下情況出現：備用模型連同工具使用（所有事件在回覆完成後才送出，期間只有 keep-alive）、模型長時間沒有輸出，以及回覆完成後記錄用量期間。
+- `done` 或 `error` 之後不會再有 keep-alive。
+- 串流開啟前（伺服器尚未回應 HTTP 狀態）沒有 keep-alive。
+- 用戶端的讀取逾時應長於 15 秒，並留有餘裕；單次請求最長 300 秒。收到 keep-alive 只代表連線仍然開啟，不代表模型有進度。
+
 | `type` | 欄位 | 說明 |
 | --- | --- | --- |
 | `delta` | `text` | 一段回覆文字 |
@@ -260,7 +270,7 @@ HTTP 200，`content-type: text/event-stream`。每個事件是一行 `data: <JSO
 | `done` | `stopReason`、`modelId`、`inputTokens`、`outputTokens`、`billedMicros`、`period: {key, usedMicros, capMicros}` | 正常結束，是最後一個事件。`stopReason` 來自 Bedrock（例如 `end_turn`、`tool_use`、`max_tokens`）。`billedMicros` 是這次請求的收費；`period.usedMicros` 是計入這次請求後的累計用量 |
 | `error` | `code` | 串流開始後失敗，是最後一個事件，取代 `done`。`code` 只會是 `upstream_error`。已產生的輸出仍會收費 |
 
-串流以 `done` 或 `error` 其中一個結束。連線中斷時兩者都收不到，用戶端應當作失敗處理。模型的推理內容不會送出。備用模型（DeepSeek）連同工具使用時，所有事件會在回覆完成後一次過送出。
+串流以 `done` 或 `error` 其中一個結束。連線中斷時兩者都收不到，用戶端應當作失敗處理。模型的推理內容不會送出。備用模型（DeepSeek）連同工具使用時，所有事件會在回覆完成後一次過送出，等候期間只會收到 keep-alive 註解行。
 
 用戶端須留意：
 

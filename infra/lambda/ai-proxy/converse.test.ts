@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
 const { DEFAULT_CONFIG, CATALOG } = loadTs('lambda/ai-proxy/config.ts');
-const { converse, ERROR_STATUS, RATE_PER_MINUTE, MAX_IN_FLIGHT, DAILY_ALERT_MICROS } = loadTs('lambda/ai-proxy/converse.ts');
+const { converse, ERROR_STATUS, RATE_PER_MINUTE, MAX_IN_FLIGHT, DAILY_ALERT_MICROS, KEEP_ALIVE_MS } = loadTs('lambda/ai-proxy/converse.ts');
 const { userHash, writeLog, writeTrialLog, writeDailyAlarmMetric, writeGlobalCeilingMetric } = loadTs('lambda/ai-proxy/log.ts');
 
 const now = new Date('2026-11-15T04:00:00Z');
@@ -56,12 +56,14 @@ function fakeDeps(over: Record<string, any> = {}, limitsOver: Record<string, any
 }
 
 function fakeSink(over: Record<string, any> = {}) {
-  const out: any = { status: 200, body: null, events: [], started: false, ended: false };
+  // `timeline` is everything written to the response, in order: 'start', each event's type, 'keep-alive', 'end'.
+  const out: any = { status: 200, body: null, events: [], started: false, ended: false, timeline: [] };
   const sink: any = {
     fail: (status: number, b: any) => { out.status = status; out.body = b; },
-    start: () => { out.started = true; },
-    send: (e: any) => { out.events.push(e); },
-    end: () => { out.ended = true; },
+    start: () => { out.started = true; out.timeline.push('start'); },
+    send: (e: any) => { out.events.push(e); out.timeline.push(e.type); },
+    keepAlive: () => { out.timeline.push('keep-alive'); return true; },
+    end: () => { out.ended = true; out.timeline.push('end'); },
     ...over,
   };
   return { out, sink };
@@ -666,4 +668,218 @@ test('a trial that is used up and expired answers not_entitled without reading u
   await converse(deps, caller, body(), sink);
   assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled' }]);
   assert.deepEqual([usageReads, calls.trialReads, calls.trials.length, calls.opened.length], [0, 0, 0, 0]);
+});
+
+// ---- SSE keep-alive ----
+
+/** Lets everything that is ready to run, run. Timers are mocked in these tests, so time moves only on tick(). */
+const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+/** Moves the mocked clock one keep-alive interval at a time: one tick() runs a timer set inside a callback only on the next tick. */
+const intervals = (t: any, count: number) => { for (let i = 0; i < count; i++) t.mock.timers.tick(KEEP_ALIVE_MS); };
+function gate() {
+  let open!: () => void;
+  const closed = new Promise<void>(resolve => { open = resolve; });
+  return { closed, open };
+}
+const TOOLS = { tools: [{ toolSpec: { name: 'search_mail', inputSchema: { json: { type: 'object' } } } }] };
+// DeepSeek with tools is the mode that holds every event until the reply is complete.
+const HELD = { loadConfig: async () => ({ ...DEFAULT_CONFIG, models: { ...DEFAULT_CONFIG.models, chat: { primary: 'deepseek.v3.2', fallback: null } } }) };
+
+test('the keep-alive interval is 15 seconds', () => assert.equal(KEEP_ALIVE_MS, 15_000));
+
+test('a held reply that takes longer than the interval sends keep-alive comments before its first data event, and none after done', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const model = gate();
+  const { deps } = fakeDeps({ ...HELD, openStream: async () => (async function* () { yield text('held'); await model.closed; yield stop('end_turn'); yield usage(10, 5); })() });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body({ tools: TOOLS }), sink);
+  await settle();
+  assert.deepEqual(out.timeline, ['start'], 'the stream is open and nothing has been sent');
+
+  t.mock.timers.tick(KEEP_ALIVE_MS - 1);
+  assert.deepEqual(out.timeline, ['start']);
+  t.mock.timers.tick(1);
+  assert.deepEqual(out.timeline, ['start', 'keep-alive']);
+  intervals(t, 2);
+  assert.deepEqual(out.timeline, ['start', 'keep-alive', 'keep-alive', 'keep-alive'], 'one per quiet interval');
+
+  model.open();
+  await run;
+  assert.deepEqual(out.timeline, ['start', 'keep-alive', 'keep-alive', 'keep-alive', 'delta', 'done', 'end']);
+  // A keep-alive is not an event: the client sees the same events as without it.
+  assert.deepEqual(out.events.map((e: any) => e.type), ['delta', 'done']);
+  intervals(t, 10);
+  assert.deepEqual(out.timeline.at(-1), 'end', 'nothing is written after the stream ends');
+  assert.equal(out.timeline.filter((x: string) => x === 'keep-alive').length, 3);
+});
+
+test('in pass-through mode a keep-alive is sent only after 15 quiet seconds: every event sent starts the wait again', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const first = gate(); const second = gate();
+  const { deps } = fakeDeps({ openStream: async () => (async function* () { yield text('a'); await first.closed; yield text('b'); await second.closed; yield stop('end_turn'); yield usage(10, 5); })() });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body(), sink);
+  await settle();
+  assert.deepEqual(out.timeline, ['start', 'delta']);
+
+  t.mock.timers.tick(10_000);
+  first.open();
+  await settle();
+  assert.deepEqual(out.timeline, ['start', 'delta', 'delta']);
+  t.mock.timers.tick(10_000);
+  assert.deepEqual(out.timeline, ['start', 'delta', 'delta'], '20 s since the stream opened, but only 10 s since the last event');
+  t.mock.timers.tick(5_000);
+  assert.deepEqual(out.timeline, ['start', 'delta', 'delta', 'keep-alive']);
+
+  second.open();
+  await run;
+  assert.deepEqual(out.timeline, ['start', 'delta', 'delta', 'keep-alive', 'done', 'end']);
+  intervals(t, 10);
+  assert.equal(out.timeline.at(-1), 'end');
+});
+
+test('the keep-alive timer is cleared when the upstream fails, in every way a stream can fail', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const failures: [string, (wait: Promise<void>) => AsyncIterable<any>, any][] = [
+    ['an exception event', wait => (async function* () { yield text('a'); await wait; yield { modelStreamErrorException: {} }; })(), {}],
+    ['a thrown error', wait => (async function* () { yield text('a'); await wait; throw new Error('boom'); })(), {}],
+    ['a held reply that fails', wait => (async function* () { yield text('a'); await wait; throw new Error('boom'); })(), { ...HELD, tools: true }],
+  ];
+  for (const [label, stream, { tools, ...over }] of failures) {
+    const model = gate();
+    const { deps } = fakeDeps({ ...over, openStream: async () => stream(model.closed) });
+    const { out, sink } = fakeSink();
+    const run = converse(deps, caller, body(tools ? { tools: TOOLS } : {}), sink);
+    await settle();
+    t.mock.timers.tick(KEEP_ALIVE_MS);
+    assert.equal(out.timeline.at(-1), 'keep-alive', label);
+    model.open();
+    await run;
+    assert.deepEqual(out.timeline.slice(-2), ['error', 'end'], label);
+    const length = out.timeline.length;
+    intervals(t, 10);
+    assert.equal(out.timeline.length, length, `${label}: nothing after the error`);
+  }
+
+  // A failure outside the model stream, after the stream opened, ends the same way.
+  const model = gate();
+  const { deps } = fakeDeps({ openStream: async () => (async function* () { yield text('a'); await model.closed; yield stop('end_turn'); yield usage(10, 5); })() });
+  let clock = 0;
+  deps.now = () => { if (clock++ > 2) throw new Error('clock failed'); return now; };
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body(), sink);
+  await settle();
+  model.open();
+  await run.catch(() => {});
+  const length = out.timeline.length;
+  intervals(t, 10);
+  assert.equal(out.timeline.length, length, 'no keep-alive after an unexpected failure');
+  assert.ok(!out.timeline.slice(out.timeline.indexOf('end')).includes('keep-alive'));
+});
+
+test('a request refused before the stream opens never starts the keep-alive', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const runs: [string, Record<string, any>][] = [
+    ['not entitled', { loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => NO_TRIALS }],
+    ['both models unavailable', { openStream: async () => { throw named('AccessDeniedException'); } }],
+    ['bad request', {}],
+  ];
+  for (const [label, over] of runs) {
+    const { deps } = fakeDeps(over); const { out, sink } = fakeSink();
+    await converse(deps, caller, label === 'bad request' ? '{' : body(), sink);
+    intervals(t, 10);
+    assert.deepEqual(out.timeline, [], label);
+    assert.notEqual(out.status, 200, label);
+  }
+});
+
+test('once the client is gone the keep-alive stops, while the request is still metered', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // The sink reports a closed stream by returning false, or by throwing.
+  for (const gone of [() => false, () => { throw new Error('write after end'); }]) {
+    const model = gate();
+    let pings = 0;
+    const { deps, calls } = fakeDeps({ openStream: async () => (async function* () { yield text('a'); await model.closed; yield stop('end_turn'); yield usage(10, 5); })() });
+    const { sink } = fakeSink({ keepAlive: () => { pings++; return gone(); } });
+    const run = converse(deps, caller, body(), sink);
+    await settle();
+    t.mock.timers.tick(KEEP_ALIVE_MS);
+    assert.equal(pings, 1);
+    intervals(t, 10);
+    assert.equal(pings, 1, 'no second attempt on a closed stream');
+    model.open();
+    await run;
+    assert.equal(calls.meter.length, 1);
+  }
+});
+
+test('the keep-alive carries nothing and logs nothing: it is asked for with no arguments, and no line is written for it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const model = gate();
+  const seen: any[][] = [];
+  const printed: string[] = [];
+  for (const method of ['log', 'info', 'warn', 'error'] as const) t.mock.method(console, method, (...args: any[]) => { printed.push(args.join(' ')); });
+  const { deps, calls } = fakeDeps({ openStream: async () => (async function* () { yield text('SECRET-REPLY'); await model.closed; yield stop('end_turn'); yield usage(10, 5); })() });
+  const { sink } = fakeSink({ keepAlive: (...args: any[]) => { seen.push(args); return true; } });
+  const run = converse(deps, caller, body({ messages: [{ role: 'user', content: [{ text: 'SECRET-PROMPT' }] }] }), sink);
+  await settle();
+  intervals(t, 2);
+  assert.deepEqual(printed, [], 'a keep-alive prints nothing');
+  assert.deepEqual(calls.logs, [], 'and writes no request log line');
+  model.open();
+  await run;
+  assert.deepEqual(seen, [[], []]);
+  assert.deepEqual(printed, []);
+  // One request, one log line, as without keep-alives; neither the prompt nor the reply is in it.
+  assert.equal(calls.logs.length, 1);
+  assert.ok(!JSON.stringify(calls.logs).includes('SECRET'));
+});
+
+test('every keep-alive timer is unreferenced and cleared, so it can neither keep the Lambda alive nor fire after the request', async (t) => {
+  // Real timers here: the handles themselves are inspected.
+  const created: any[] = []; const cleared = new Set<any>();
+  const realSet = globalThis.setTimeout; const realClear = globalThis.clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn: any, ms: number, ...args: any[]) => {
+    const handle = realSet(fn, ms, ...args);
+    if (ms === KEEP_ALIVE_MS) created.push(handle);
+    return handle;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (handle: any) => { cleared.add(handle); realClear(handle); });
+
+  const runs: [string, Record<string, any>, Record<string, any>][] = [
+    ['done', { openStream: async () => from([text('a'), text('b'), stop('end_turn'), usage(10, 5)]) }, {}],
+    ['held', { ...HELD, openStream: async () => from([text('a'), stop('end_turn'), usage(10, 5)]) }, { tools: TOOLS }],
+    ['upstream failure', { openStream: async () => thenFail([text('a')]) }, {}],
+    ['client gone', { openStream: async () => from([text('a'), stop('end_turn'), usage(10, 5)]) }, {}],
+  ];
+  for (const [label, over, request] of runs) {
+    created.length = 0; cleared.clear();
+    const { deps } = fakeDeps(over);
+    const gone = () => { throw new Error('write after end'); };
+    const { sink } = fakeSink(label === 'client gone' ? { start: gone, send: gone, end: gone } : {});
+    await converse(deps, caller, body(request), sink);
+    assert.ok(created.length >= 2, `${label}: a timer when the stream opens and after each event`);
+    for (const handle of created) {
+      assert.equal(handle.hasRef(), false, `${label}: unreferenced`);
+      assert.ok(cleared.has(handle), `${label}: cleared`);
+    }
+  }
+});
+
+test('nothing follows done or error, even when the work after the last event is slow', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [last, stream] of [['done', () => from([text('a'), stop('end_turn'), usage(10, 5)])], ['error', () => thenFail([text('a')])]] as const) {
+    const lease = gate();
+    const { deps } = fakeDeps({ openStream: async () => stream() }, { release: async () => { await lease.closed; } });
+    const { out, sink } = fakeSink();
+    const run = converse(deps, caller, body(), sink);
+    await settle();
+    assert.deepEqual(out.timeline, ['start', 'delta', last, 'end'], 'the reply is complete; only the lease release is still running');
+    intervals(t, 3);
+    assert.deepEqual(out.timeline, ['start', 'delta', last, 'end'], `no keep-alive after ${last}`);
+    lease.open();
+    await run;
+    intervals(t, 3);
+    assert.deepEqual(out.timeline, ['start', 'delta', last, 'end']);
+  }
 });

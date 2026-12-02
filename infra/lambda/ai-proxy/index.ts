@@ -70,6 +70,15 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
           writable = false;
         }
       },
+      keepAlive: () => {
+        if (!out || ended || !writable) return false;
+        try {
+          out.write(': keep-alive\n\n', (err?: Error | null) => { if (err) writable = false; });
+        } catch {
+          writable = false;
+        }
+        return writable;
+      },
       end,
     };
     await converse(deps, { userId, appVersion }, raw, sink);

@@ -22,11 +22,18 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
 export const RATE_PER_MINUTE: Record<Workload, number> = { chat: 30, mail_analysis: 30, mail_sort: 150, voice: 30 };
 export const MAX_IN_FLIGHT = 8;
 export const DAILY_ALERT_MICROS = 20_000_000;
+/** An open stream that has written nothing for this long gets an SSE comment line, so clients and proxies do not time out on silence. */
+export const KEEP_ALIVE_MS = 15_000;
 
 export interface Sink {
   fail(status: number, body: Record<string, unknown>): void;
   start(): void;
   send(event: ProxyEvent): void;
+  /**
+   * Writes one SSE comment line, which clients ignore. It takes no argument, so it can carry no content and no
+   * usage figure, and it is not an event. Returns false when the stream can no longer be written to.
+   */
+  keepAlive(): boolean;
   end(): void;
 }
 
@@ -103,9 +110,34 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
   };
   let streaming = false;
 
+  // While the stream is open and quiet (a held reply, slow reasoning, metering) a keep-alive goes out every
+  // KEEP_ALIVE_MS. The timer runs only between start() and the last event (`done` or `error`); the `finally`
+  // below stops it as well, whatever path the request took.
+  let keepAliveTimer: ReturnType<typeof setTimeout> | undefined;
+  let keepAliveOver = false;
+  const stopKeepAlive = () => { keepAliveOver = true; clearTimeout(keepAliveTimer); };
+  /** Starts the wait again; called when the stream opens and after every event written. */
+  const quietFromNow = () => {
+    clearTimeout(keepAliveTimer);
+    if (keepAliveOver) return;
+    keepAliveTimer = setTimeout(() => {
+      let open = false;
+      try { open = sink.keepAlive(); } catch { /* disconnected */ }
+      // A stream that is gone gets no further attempts.
+      if (open) quietFromNow(); else stopKeepAlive();
+    }, KEEP_ALIVE_MS);
+    // Never a reason for the Lambda to stay alive.
+    keepAliveTimer.unref?.();
+  };
+
   // The client may already be gone; a failing sink must never change what is metered.
-  const start = () => { try { sink.start(); } catch { /* disconnected */ } };
-  const send = (event: ProxyEvent) => { try { sink.send(event); } catch { /* disconnected */ } };
+  const start = () => { try { sink.start(); } catch { /* disconnected */ } quietFromNow(); };
+  const send = (event: ProxyEvent) => {
+    // `done` and `error` are the last thing written: nothing may follow them.
+    if (event.type === 'done' || event.type === 'error') stopKeepAlive();
+    try { sink.send(event); } catch { /* disconnected */ }
+    quietFromNow();
+  };
   const end = () => { try { sink.end(); } catch { /* disconnected */ } };
   const refuse = (code: ErrorCode, extra: Record<string, unknown> = {}, status: RequestLog['status'] = 'denied') => {
     entry.status = status;
@@ -224,6 +256,7 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
     if (streaming) { send({ type: 'error', code: 'upstream_error' }); end(); }
     else sink.fail(ERROR_STATUS.upstream_error, { error: 'upstream_error' });
   } finally {
+    stopKeepAlive();
     entry.latencyMs = deps.now().getTime() - startedAt;
     deps.log(entry);
   }

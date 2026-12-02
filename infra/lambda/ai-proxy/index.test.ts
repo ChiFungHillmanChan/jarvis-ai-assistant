@@ -9,13 +9,17 @@ const jwtErrors = createRequire(import.meta.url)('aws-jwt-verify/error');
 let verifyImpl: () => Promise<{ sub: string }> = async () => ({ sub: 'u1' });
 CognitoJwtVerifier.create = () => ({ verify: () => verifyImpl() });
 const responses: { status: number; body: string }[] = [];
+let failWrites = false;
 (globalThis as any).awslambda = {
   streamifyResponse: (handler: any) => handler,
   HttpResponseStream: {
     from: (_stream: any, meta: { statusCode: number }) => {
       const response = { status: meta.statusCode, body: '' };
       responses.push(response);
-      return { write(chunk: string) { response.body += chunk; }, end() {}, on() {} };
+      return {
+        write(chunk: string, done?: (error?: Error | null) => void) { if (failWrites) { done?.(new Error('closed')); return; } response.body += chunk; },
+        end() {}, on() {},
+      };
     },
   },
 };
@@ -23,7 +27,9 @@ process.env.USER_POOL_ID = 'ap-southeast-1_fixture';
 process.env.USER_POOL_CLIENT_ID = 'fixture-client';
 
 const callers: any[] = [];
-loadTs('lambda/ai-proxy/converse.ts').converse = async (_deps: any, caller: any) => { callers.push(caller); };
+// Stands in for the request handler; a test may drive the response sink through `script`.
+let script: ((sink: any) => void | Promise<void>) | null = null;
+loadTs('lambda/ai-proxy/converse.ts').converse = async (_deps: any, caller: any, _raw: string, sink: any) => { callers.push(caller); await script?.(sink); };
 const { handler } = loadTs('lambda/ai-proxy/index.ts');
 
 const event = (version?: string) => ({
@@ -88,4 +94,56 @@ test('a bad token stays a 401', async () => {
     assert.deepEqual(await denied(), { status: 401, body: { error: 'unauthenticated' } }, error.constructor.name);
   }
   verifyImpl = async () => ({ sub: 'u1' });
+});
+
+test('a keep-alive is the SSE comment line ": keep-alive" and a blank line, written only while the stream is open', async (t) => {
+  const printed: unknown[][] = [];
+  for (const method of ['log', 'info', 'warn', 'error'] as const) t.mock.method(console, method, (...args: unknown[]) => { printed.push(args); });
+  const results: boolean[] = [];
+  let sinkAfter: any;
+  responses.length = 0;
+  script = (sink) => {
+    sinkAfter = sink;
+    results.push(sink.keepAlive());               // before the stream opens: nothing to write to
+    sink.start();
+    results.push(sink.keepAlive());
+    sink.send({ type: 'delta', text: 'hi' });
+    results.push(sink.keepAlive());
+    sink.send({ type: 'error', code: 'upstream_error' });
+    sink.end();
+    results.push(sink.keepAlive());               // after the end
+  };
+  await handler(event(), {});
+  results.push(sinkAfter.keepAlive());            // after the handler returned
+  script = null;
+  assert.deepEqual(results, [false, true, true, false, false]);
+  assert.deepEqual(printed, [], 'writing a keep-alive logs nothing');
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0].status, 200);
+  assert.equal(responses[0].body,
+    ': keep-alive\n\n'
+    + 'data: {"type":"delta","text":"hi"}\n\n'
+    + ': keep-alive\n\n'
+    + 'data: {"type":"error","code":"upstream_error"}\n\n');
+  // A comment line is not an event: every line that starts with "data:" is still a proxy event.
+  const data = responses[0].body.split('\n').filter(line => line.startsWith('data: '));
+  assert.deepEqual(data.map(line => JSON.parse(line.slice(6)).type), ['delta', 'error']);
+});
+
+test('a keep-alive on a stream that no longer accepts writes reports it, so the caller stops', async () => {
+  const results: boolean[] = [];
+  responses.length = 0;
+  script = (sink) => {
+    sink.start();
+    results.push(sink.keepAlive());
+    failWrites = true;
+    results.push(sink.keepAlive());               // this write fails
+    results.push(sink.keepAlive());               // and from then on it is not tried
+    failWrites = false;
+    results.push(sink.keepAlive());
+  };
+  await handler(event(), {});
+  script = null; failWrites = false;
+  assert.deepEqual(results, [true, false, false, false]);
+  assert.equal(responses[0].body, ': keep-alive\n\n');
 });
