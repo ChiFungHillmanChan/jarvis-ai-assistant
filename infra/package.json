@@ -9,7 +9,7 @@
   "scripts": {
     "build": "tsc",
     "watch": "tsc -w",
-    "test": "node --experimental-strip-types --test lambda/*/*.test.ts",
+    "test": "node --experimental-strip-types --test lambda/*/*.test.ts scripts/*.test.ts",
     "synth": "cdk synth",
     "diff": "cdk diff",
     "predeploy:sandbox": "bash scripts/check-bedrock-logging.sh",
