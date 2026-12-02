@@ -157,14 +157,16 @@ export default function AccountPanel() {
   return (
     <div className="settings-panel">
       <h2 className="settings-heading">{t("accountSection")}</h2>
-      <p style={styles.hint}>{t("billingByok")}</p>
+      {/* A build with accounts but no paywall sells no subscription. */}
+      {!status.accounts_only && <p style={styles.hint}>{t("billingByok")}</p>}
       {status.signed_in ? (
         <>
           <p style={styles.hint}>{t("signedInAs", { email: status.email ?? "-" })}</p>
-          <p style={styles.hint}>{t("planLabel", { plan: t(tierKey(status.tier)) })}</p>
-          {line && <p style={styles.hint}>{t(line.key, { date: formatPlanDate(line.date, locale) })}</p>}
+          {/* No plan is sold in such a build, so none is named and none is managed. */}
+          {!status.accounts_only && <p style={styles.hint}>{t("planLabel", { plan: t(tierKey(status.tier)) })}</p>}
+          {!status.accounts_only && line && <p style={styles.hint}>{t(line.key, { date: formatPlanDate(line.date, locale) })}</p>}
           <div style={styles.row}>
-            {(status.tier === "pro" || status.tier === "team") && (
+            {!status.accounts_only && (status.tier === "pro" || status.tier === "team") && (
               <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void manageBilling()}>{t("manageBilling")}</button>
             )}
             <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void refresh()}>{busy === "refresh" ? t("refreshing") : t("refresh")}</button>
@@ -173,7 +175,7 @@ export default function AccountPanel() {
         </>
       ) : (
         <>
-          <p style={styles.hint}>{t("accountSignedOut")}</p>
+          <p style={styles.hint}>{t(status.accounts_only ? "accountSignedOutJarvisAi" : "accountSignedOut")}</p>
           <div style={styles.row}>
             <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void signIn("google")}>{t("signInGoogle")}</button>
             <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void signIn()}>{t("signInEmail")}</button>

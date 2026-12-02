@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 
 /** The one AI JARVIS uses (setup step 1). See commands/ai_choice.rs. */
-export type AiProvider = 'ollama' | 'openai' | 'gemini' | 'claude' | 'compatible';
+export type AiProvider = 'ollama' | 'openai' | 'gemini' | 'claude' | 'compatible' | 'jarvis_ai';
 export interface AiChoice { provider: AiProvider; apiKey?: string; baseUrl?: string; model?: string }
 export interface CurrentAi { provider: AiProvider | 'bedrock' | string; label: string; model: string | null; base_url: string | null }
 

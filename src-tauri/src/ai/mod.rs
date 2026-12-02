@@ -12,6 +12,7 @@ pub mod cost;
 pub mod disabled;
 pub mod usage;
 pub mod gemini;
+pub(crate) mod jarvis_proxy;
 pub mod local;
 pub mod openai;
 pub(crate) mod openai_responses;
@@ -490,7 +491,7 @@ const RESEND_DELAY: std::time::Duration = std::time::Duration::from_millis(0);
 /// (`AiRouter::send_one` sends "openai" rows to it, "local" rows to its
 /// local mode). No other wire resends.
 pub(crate) fn resends_inside(row: &ProviderChainEntry) -> bool {
-    row.provider_type == "openai"
+    row.provider_type == "openai" || row.provider_type == jarvis_proxy::PROVIDER
 }
 
 /// Whether an "openai" row is api.openai.com itself, on the Responses API
@@ -588,7 +589,10 @@ where
                 log::warn!("{}", failure::log_line(&label, &error));
                 let code = failure::code_of(&error);
                 let resent_inside = resends_inside(&row) && matches!(code, failure::Code::RateLimited | failure::Code::ServerError);
-                let again = !resent && code.transient() && !resent_inside && ledger.count() == 0;
+                // JARVIS AI bills a reply that says nothing: sent again, it
+                // would be billed twice.
+                let billed_empty = code == failure::Code::EmptyReply && jarvis_proxy::is_row(&row);
+                let again = !resent && code.transient() && !resent_inside && !billed_empty && ledger.count() == 0;
                 // `discard` drops what this attempt streamed, only when the
                 // resend is about to replace it.
                 emit("chat-token", json!({"token": "", "done": true, "discard": again}));
@@ -1057,6 +1061,10 @@ impl AiRouter {
             let present = match (entry.provider_type.as_str(), entry.base_url.as_deref()) {
                 ("openai", Some(base)) => self.compat_key(base).await.is_some(),
                 ("local", _) => entry.endpoint_id.as_deref().is_some_and(|id| self.find_endpoint(id).is_some()),
+                // JARVIS AI has no key: it is there only as the chosen row,
+                // in a build that offers it. Behind a row on the user's own
+                // key it is never offered.
+                (jarvis_proxy::PROVIDER, _) => jarvis_proxy::is_row(entry) && self.provider_chain.iter().find(|row| row.enabled).is_some_and(|chosen| std::ptr::eq(chosen, entry)),
                 (provider_type, _) => keyed(provider_type),
             };
             if present {
@@ -1234,6 +1242,12 @@ impl AiRouter {
 
                 let chat = local::LocalChat::new(endpoint.clone(), detected_cap, context_length, tool_override.as_deref());
                 provider::chat(&openai::OpenAiWire::local(chat, model_id), chat_request(db, messages, None), turn).await
+            }
+            // JARVIS's own server, with the signed-in account's token. The
+            // server picks the model; the row's address is never read.
+            jarvis_proxy::PROVIDER if jarvis_proxy::is_row(&entry) => {
+                let wire = jarvis_proxy::JarvisWire::new(cost::current_feature())?;
+                provider::chat(&wire, chat_request(db, messages, None), turn).await
             }
             unknown => Err(format!("Unknown provider type: {}", unknown)),
         }

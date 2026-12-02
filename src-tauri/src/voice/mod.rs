@@ -407,6 +407,40 @@ mod tests {
         assert_eq!(speech_route(Some(&ai("openai", Some("https://api.moonshot.ai/v1")))), None, "a compatible service is not OpenAI");
     }
 
+    /// Both places a spoken exchange is sent from (the voice button and the
+    /// wake word) mark it as one, so JARVIS AI sends it as its `voice`
+    /// workload. Each file sends a turn once, and that send is marked.
+    #[test]
+    fn both_spoken_exchanges_are_marked_as_voice_turns() {
+        for (file, code) in [("commands.rs", include_str!("commands.rs")), ("wake_word.rs", include_str!("wake_word.rs"))] {
+            assert_eq!(code.matches("router.send(messages,").count(), 1, "{file}");
+            assert_eq!(code.matches("crate::ai::jarvis_proxy::voice_turn(router.send(messages,").count(), 1, "{file}");
+        }
+    }
+
+    /// JARVIS AI chosen, with no key of the user's own: the recording stays
+    /// on this Mac (the service has no speech of its own, and no other AI
+    /// is sent the user's voice, even one whose key is saved), and the
+    /// reply is spoken by the Mac's own voice.
+    #[test]
+    fn jarvis_ai_keeps_speech_on_this_mac() {
+        use super::{cloud_speech_from, speech_route, CloudSpeech};
+        use crate::voice::tts_router::{TtsMode, TtsProvider, TtsRequest, TtsRouter};
+        let _offered = crate::ai::jarvis_proxy::tests::offer("http://127.0.0.1:9");
+        let db = std::sync::Arc::new(crate::db::test_database());
+        crate::ai::mail_policy::test_support::use_ai(&db, "jarvis_ai", None);
+        let chain = crate::commands::ai_choice::saved_chain(&db).unwrap();
+        let chosen = crate::commands::ai_choice::describe(&chain);
+        assert_eq!(chosen.as_ref().map(|ai| ai.provider.as_str()), Some("jarvis_ai"));
+        assert_eq!(speech_route(chosen.as_ref()), None, "local Whisper");
+        let speech = cloud_speech_from(&db, &chain, |_| panic!("no key is looked up: the recording goes to no cloud service"));
+        assert!(matches!(speech, CloudSpeech::None));
+        for language in ["en", "yue"] {
+            let voice = TtsRouter::new(db.clone()).select_provider(&TtsRequest { text: "Hello.".into(), mode: TtsMode::Content, language: language.into() }).unwrap();
+            assert!(matches!(voice, TtsProvider::MacSay { .. }), "{language}: {voice:?}");
+        }
+    }
+
     /// The recording waits for the consent its terms need: Gemini's card
     /// until the user agrees, sent once they do, held back again after they
     /// withdraw it (review B, m1). The key is given here, not read from the

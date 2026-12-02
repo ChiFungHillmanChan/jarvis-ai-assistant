@@ -44,7 +44,7 @@ pub struct CognitoConfig {
 
 /// Runtime env var first, then the value baked in at compile time. Empty counts
 /// as missing. Same rule as `resolve_credential` in `google.rs`.
-fn resolve(runtime: Option<String>, compile_time: Option<&'static str>) -> Option<String> {
+pub(crate) fn resolve(runtime: Option<String>, compile_time: Option<&'static str>) -> Option<String> {
     runtime
         .filter(|v| !v.trim().is_empty())
         .or_else(|| compile_time.map(str::to_string).filter(|v| !v.trim().is_empty()))
@@ -73,6 +73,19 @@ pub(crate) fn runtime_env(name: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Whether this build has accounts without the paywall or checkout (the
+/// JARVIS AI tester build, `JARVIS_ACCOUNTS_ONLY=1` at build time): signing in
+/// is optional and a free account reaches the app. Anything but exactly "1"
+/// keeps the paywall, and a paid build ignores the launch-time value like
+/// every other account setting, so it cannot be used to skip paying.
+pub fn accounts_only_build() -> bool {
+    accounts_only_from(resolve(runtime_env("JARVIS_ACCOUNTS_ONLY"), option_env!("JARVIS_ACCOUNTS_ONLY")))
+}
+
+fn accounts_only_from(value: Option<String>) -> bool {
+    value.as_deref().map(str::trim) == Some("1")
 }
 
 impl CognitoConfig {
@@ -290,6 +303,38 @@ pub struct Me {
     pub cancel_at_period_end: bool,
     #[serde(rename = "trialDays", default)]
     pub trial_days: u32,
+    /// The account's JARVIS AI credit, when the server reports one. Read
+    /// leniently: a shape this build does not know is None, never a failed
+    /// `/me` (the plan above must still load).
+    #[serde(rename = "jarvisAi", default, deserialize_with = "lenient_jarvis_ai")]
+    pub jarvis_ai: Option<JarvisAiCredit>,
+}
+
+/// What `GET /me` says about the account's JARVIS AI use (`jarvisAi`). Money
+/// is whole micro-US$, as the server counts it; nothing here is worked out
+/// on this Mac.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct JarvisAiCredit {
+    /// Whether the account may use JARVIS AI now.
+    #[serde(default)]
+    pub entitled: bool,
+    /// "grant_trial", "complimentary", "suspended" or "none" today.
+    #[serde(default)]
+    pub state: String,
+    #[serde(alias = "usedMicros", default)]
+    pub used_micros: i64,
+    #[serde(alias = "capMicros", default)]
+    pub cap_micros: i64,
+    /// The service is paused for everyone.
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(alias = "periodEndsAt", default)]
+    pub period_ends_at: Option<String>,
+}
+
+fn lenient_jarvis_ai<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<JarvisAiCredit>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// Where `AccountStatus::tier` came from.
@@ -322,6 +367,12 @@ pub struct AccountStatus {
     /// Free trial days a checkout would offer now; 0 once the account has subscribed.
     pub trial_days: u32,
     pub plan_checked: PlanChecked,
+    /// Accounts without the paywall or checkout ([`accounts_only_build`]).
+    /// False in every other build, where the gate behaves as before.
+    pub accounts_only: bool,
+    /// JARVIS AI credit as the server last reported it; None when it was not
+    /// reported (signed out, offline, or a server without the service).
+    pub jarvis_ai: Option<JarvisAiCredit>,
 }
 
 impl AccountStatus {
@@ -337,6 +388,8 @@ impl AccountStatus {
             cancel_at_period_end: me.cancel_at_period_end,
             trial_days: me.trial_days,
             plan_checked: PlanChecked::Live,
+            accounts_only: false,
+            jarvis_ai: me.jarvis_ai.clone(),
         }
     }
 }
@@ -434,13 +487,22 @@ struct Tokens {
 
 pub struct CognitoSession {
     config: Option<CognitoConfig>,
+    /// [`accounts_only_build`], for the status every caller reads.
+    accounts_only: bool,
     /// Never held across an `.await`.
     tokens: Mutex<Tokens>,
     /// Serialises refreshes so concurrent callers produce one token request.
     refresh_lock: tokio::sync::Mutex<()>,
     /// Prevent concurrent /me responses from overwriting a newer result.
     status_lock: tokio::sync::Mutex<()>,
+    /// Sign-ins waiting for the browser. Closing the tab tells JARVIS
+    /// nothing, so without a cancel each one held its loopback port until
+    /// CALLBACK_DEADLINE, and three of them left no port for the next.
+    waiting: Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
 }
+
+/// Opens the sign-in page in the browser.
+type Browser = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -509,14 +571,44 @@ impl CognitoSession {
     pub fn new(config: Option<CognitoConfig>) -> Self {
         Self {
             config,
+            accounts_only: false,
             tokens: Mutex::new(Tokens::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
             status_lock: tokio::sync::Mutex::new(()),
+            waiting: Mutex::new(Vec::new()),
         }
+    }
+
+    fn wait_for_cancel(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        // A finished sign-in dropped its receiver; forget it.
+        waiting.retain(|cancel| !cancel.is_closed());
+        waiting.push(cancel);
+        cancelled
+    }
+
+    /// Stop every sign-in that is waiting for the browser: each returns
+    /// `SIGN_IN_CANCELLED` and lets go of its port at once. Nothing is
+    /// stored and nobody is signed out. With none waiting, nothing happens.
+    pub fn cancel_sign_in(&self) -> bool {
+        let waiting = std::mem::take(&mut *self.waiting.lock().unwrap_or_else(|e| e.into_inner()));
+        waiting.into_iter().fold(false, |any, cancel| cancel.send(()).is_ok() || any)
     }
 
     pub fn available(&self) -> bool {
         self.config.is_some()
+    }
+
+    /// The session of a build with accounts but no paywall or checkout.
+    pub fn accounts_only(mut self, on: bool) -> Self {
+        self.accounts_only = on;
+        self
+    }
+
+    /// Whether checkout and the paywall are left out of this build.
+    pub fn is_accounts_only(&self) -> bool {
+        self.accounts_only && self.available()
     }
 
     fn config(&self) -> Result<&CognitoConfig, AccountError> {
@@ -669,6 +761,24 @@ impl CognitoSession {
         }
     }
 
+    /// A token newer than `refused`, the one a server just answered with a
+    /// 401: it is dropped from memory and the refresh token asked for
+    /// another. Only while it is still the one in memory: several requests
+    /// refused together renew once, the rest finding the newer token there.
+    /// Unlike [`send_authed`](Self::send_authed) a second refusal signs
+    /// nobody out; only Cognito refusing the refresh token does
+    /// (`access_token`).
+    pub async fn renewed_access_token(&self, refused: &str) -> Result<String, AccountError> {
+        {
+            let mut tokens = self.tokens();
+            if tokens.auth_transition { return Err(AccountError::NotSignedIn); }
+            if tokens.access_token.as_deref() == Some(refused) {
+                tokens.access_token = None;
+            }
+        }
+        self.access_token().await
+    }
+
     /// Send a request with the bearer token. A 401 gets one forced refresh and
     /// one retry; a second 401 means the session is gone.
     pub async fn send_authed<F>(&self, build: F) -> Result<reqwest::Response, AccountError>
@@ -741,6 +851,12 @@ impl CognitoSession {
     }
 
     pub async fn status(&self, force: bool) -> AccountStatus {
+        let mut status = self.plan_status(force).await;
+        status.accounts_only = self.is_accounts_only();
+        status
+    }
+
+    async fn plan_status(&self, force: bool) -> AccountStatus {
         if !self.available() {
             return AccountStatus::default();
         }
@@ -793,8 +909,10 @@ impl CognitoSession {
         &self,
         cfg: &CognitoConfig,
         provider: Option<&str>,
+        ports: &[u16],
+        open: &Browser,
     ) -> Result<TokenSet, FlowError> {
-        let (listener, port) = bind_first_free(&LOOPBACK_PORTS).await.ok_or_else(|| {
+        let (listener, port) = bind_first_free(ports).await.ok_or_else(|| {
             FlowError::Other(
                 "Ports 47821-47823 are all in use. Close the app using them and try again.".to_string(),
             )
@@ -802,7 +920,7 @@ impl CognitoSession {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let state = CsrfToken::new_random().secret().clone();
         let url = authorize_url(cfg, port, &state, challenge.as_str(), provider);
-        open::that(&url).map_err(|e| FlowError::Other(format!("Could not open the browser: {e}")))?;
+        open(&url).map_err(|e| FlowError::Other(format!("Could not open the browser: {e}")))?;
         let code = wait_for_code(listener, &state).await?;
         let redirect = redirect_uri(port);
         self.token_request(&[
@@ -819,15 +937,35 @@ impl CognitoSession {
     /// `provider` is `Some("Google")` to go straight to Google, `None` for the
     /// hosted page (which offers both email and Google).
     pub async fn sign_in(&self, provider: Option<&str>) -> Result<AccountStatus, AccountError> {
+        self.sign_in_with(provider, &LOOPBACK_PORTS, &|url| open::that(url).map_err(|e| e.to_string())).await
+    }
+
+    async fn sign_in_with(&self, provider: Option<&str>, ports: &[u16], open: &Browser) -> Result<AccountStatus, AccountError> {
         let cfg = self.config()?.clone();
         let generation = self.begin_auth_transition();
-        let mut result = self.run_browser_flow(&cfg, provider).await;
-        if let Err(FlowError::Denied(description)) = &result {
-            if is_linked_account_retry(description) {
-                log::info!("Google identity was just linked to an existing account; retrying sign-in once");
-                result = self.run_browser_flow(&cfg, provider).await;
+        // A sign-in still waiting can no longer finish (the generation just
+        // moved on): end it, so it lets go of its port now.
+        self.cancel_sign_in();
+        let cancelled = self.wait_for_cancel();
+        let flow = async {
+            let mut result = self.run_browser_flow(&cfg, provider, ports, open).await;
+            if let Err(FlowError::Denied(description)) = &result {
+                if is_linked_account_retry(description) {
+                    log::info!("Google identity was just linked to an existing account; retrying sign-in once");
+                    result = self.run_browser_flow(&cfg, provider, ports, open).await;
+                }
             }
-        }
+            result
+        };
+        // A cancel drops the flow where it stands, and its listener with it:
+        // the port is free at once, and a code that arrived is not kept.
+        let result = tokio::select! {
+            result = flow => result,
+            Ok(()) = cancelled => {
+                self.finish_auth_transition(generation);
+                return Err(AccountError::Failed(SIGN_IN_CANCELLED.to_string()));
+            }
+        };
         let set = match result {
             Ok(set) => set,
             Err(error) => { self.finish_auth_transition(generation); return Err(error.into()); }
@@ -1188,12 +1326,158 @@ mod tests {
     /// Sends one raw HTTP/1.1 request line to a loopback listener under test
     /// and reads (and discards) whatever comes back, so the caller knows the
     /// other side has actually read the request before the next one is sent.
-    async fn send_and_drain(port: u16, request: &str) {
+    async fn send_and_drain(port: u16, request: &str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut buf = [0u8; 512];
-        let _ = stream.read(&mut buf).await;
+        let read = stream.read(&mut buf).await.unwrap_or(0);
+        String::from_utf8_lossy(&buf[..read]).to_string()
+    }
+
+    /// A port nothing is listening on.
+    async fn free_port() -> u16 {
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    }
+
+    type Waiting = tokio::task::JoinHandle<Result<AccountStatus, AccountError>>;
+
+    /// A sign-in waiting on `port`, with a browser that only hands the page
+    /// it was asked to open to the test.
+    fn start_sign_in(session: &std::sync::Arc<CognitoSession>, port: u16) -> (Waiting, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (opened, pages) = tokio::sync::mpsc::unbounded_channel();
+        let session = std::sync::Arc::clone(session);
+        let waiting = tokio::spawn(async move {
+            session
+                .sign_in_with(None, &[port], &move |url| {
+                    let _ = opened.send(url.to_string());
+                    Ok(())
+                })
+                .await
+        });
+        (waiting, pages)
+    }
+
+    /// The port can be bound again, within moments of the cancel and not at
+    /// the five-minute deadline. Not asserted on the first try: a child
+    /// process another test is starting holds a copy of every open socket
+    /// for the few milliseconds between its fork and its exec.
+    async fn freed(port: u16) {
+        let since = std::time::Instant::now();
+        while tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_err() {
+            assert!(since.elapsed() < std::time::Duration::from_secs(1), "port {port} is still held a second after the cancel");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    fn state_of(page: &str) -> String {
+        page.split_once("&state=").unwrap().1.split('&').next().unwrap().to_string()
+    }
+
+    async fn ended(waiting: Waiting) -> Result<AccountStatus, AccountError> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiting).await.expect("the sign-in ends at once").unwrap()
+    }
+
+    /// Closing the browser tab tells JARVIS nothing, so an abandoned sign-in
+    /// held its port for five minutes, and three of them left none. A
+    /// cancel ends the wait at once with the usual sentinel and frees the
+    /// port. Whoever was signed in still is, and nothing was stored.
+    #[tokio::test]
+    async fn cancelling_a_waiting_sign_in_ends_it_and_frees_its_port() {
+        let _guard = plan_guard();
+        let closed = free_port().await;
+        let session = std::sync::Arc::new(CognitoSession::new(Some(CognitoConfig { domain: format!("http://127.0.0.1:{closed}"), client_id: "client123".into(), api_base: format!("http://127.0.0.1:{closed}") })));
+        let generation = session.begin_auth_transition();
+        session.complete_sign_in(generation, &TokenSet { access_token: "kept-access".into(), id_token: None, refresh_token: Some("kept-refresh".into()), expires_in: 3600 }).unwrap();
+
+        let port = free_port().await;
+        let (waiting, mut pages) = start_sign_in(&session, port);
+        let page = pages.recv().await.expect("the browser was opened");
+        assert!(page.contains(&format!("redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fcallback")), "{page}");
+        assert!(tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_err(), "the port is held while waiting");
+
+        assert!(session.cancel_sign_in());
+        assert_eq!(ended(waiting).await, Err(AccountError::Failed(SIGN_IN_CANCELLED.to_string())));
+        freed(port).await;
+        assert_eq!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).as_deref(), Ok("kept-refresh"));
+        assert_eq!(session.access_token().await, Ok("kept-access".to_string()));
+        assert!(!session.cancel_sign_in(), "nothing is left waiting");
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+    }
+
+    /// A sign-in started while an older one still waits (its tab was closed,
+    /// and nobody pressed cancel) ends the older one: it could no longer
+    /// finish, and it would have held its port to the deadline. The new one
+    /// goes on to complete.
+    #[tokio::test]
+    async fn a_new_sign_in_ends_an_older_one_that_still_waits() {
+        let _guard = plan_guard();
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+        let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        let server = tokio::spawn(fake_server(token_listener, vec![(200, "OK", r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#.to_string())]));
+        let closed = free_port().await;
+        let session = std::sync::Arc::new(CognitoSession::new(Some(CognitoConfig { domain: format!("http://127.0.0.1:{token_port}"), client_id: "client123".into(), api_base: format!("http://127.0.0.1:{closed}") })));
+
+        let older_port = free_port().await;
+        let (older, mut older_pages) = start_sign_in(&session, older_port);
+        older_pages.recv().await.expect("the older sign-in is waiting");
+
+        let port = free_port().await;
+        let (newer, mut pages) = start_sign_in(&session, port);
+        let state = state_of(&pages.recv().await.expect("the newer sign-in is waiting"));
+        assert_eq!(ended(older).await, Err(AccountError::Failed(SIGN_IN_CANCELLED.to_string())));
+        freed(older_port).await;
+        assert!(!newer.is_finished(), "the newer one was not ended with it");
+
+        send_and_drain(port, &req(&format!("/callback?code=good-code&state={state}"))).await;
+        assert!(ended(newer).await.expect("signed in").signed_in);
+        assert_eq!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).as_deref(), Ok("new-refresh"));
+        server.await.unwrap();
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+    }
+
+    #[test]
+    fn a_cancel_with_no_sign_in_waiting_does_nothing() {
+        assert!(!CognitoSession::new(Some(cfg())).cancel_sign_in());
+        assert!(!CognitoSession::new(None).cancel_sign_in());
+    }
+
+    /// After a cancel the next sign-in works, on the port just freed. The
+    /// browser tab of the cancelled attempt finishing late is refused: its
+    /// state is not the new attempt's, so its code is never exchanged.
+    #[tokio::test]
+    async fn a_sign_in_after_a_cancel_works_and_refuses_the_cancelled_ones_callback() {
+        let _guard = plan_guard();
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+        let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        // One token request is answered: a second one would be the stale code's.
+        let server = tokio::spawn(fake_server(token_listener, vec![(200, "OK", r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#.to_string())]));
+        let closed = free_port().await;
+        let session = std::sync::Arc::new(CognitoSession::new(Some(CognitoConfig { domain: format!("http://127.0.0.1:{token_port}"), client_id: "client123".into(), api_base: format!("http://127.0.0.1:{closed}") })));
+
+        let port = free_port().await;
+        let (cancelled, mut pages) = start_sign_in(&session, port);
+        let stale = state_of(&pages.recv().await.unwrap());
+        assert!(session.cancel_sign_in());
+        assert_eq!(ended(cancelled).await, Err(AccountError::Failed(SIGN_IN_CANCELLED.to_string())));
+        freed(port).await;
+
+        let (waiting, mut pages) = start_sign_in(&session, port);
+        let state = state_of(&pages.recv().await.expect("the port was free for the next sign-in"));
+        assert_ne!(state, stale);
+        let answer = send_and_drain(port, &req(&format!("/callback?code=stale-code&state={stale}"))).await;
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+        assert!(!waiting.is_finished(), "still waiting for its own callback");
+
+        send_and_drain(port, &req(&format!("/callback?code=good-code&state={state}"))).await;
+        let status = ended(waiting).await.expect("signed in");
+        assert!(status.signed_in);
+        assert_eq!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).as_deref(), Ok("new-refresh"));
+        assert!(!session.cancel_sign_in(), "a finished sign-in is not waiting");
+        server.await.unwrap();
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
     }
 
     #[tokio::test]
@@ -1305,6 +1589,87 @@ mod tests {
         assert_eq!(result, Err(AccountError::NotSignedIn));
         assert!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).is_err());
         server.await.unwrap();
+    }
+
+    /// JARVIS AI's server refused a token: the one in memory is dropped and
+    /// a newer one fetched with the refresh token. Nobody is signed out for
+    /// it, however many times the server refuses.
+    #[tokio::test]
+    async fn a_renewed_access_token_is_a_new_one_and_signs_nobody_out() {
+        let _guard = KEYCHAIN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Two refreshes are answered, and no third: the six requests
+        // refused together below must share the first.
+        let server = tokio::spawn(fake_server(listener, vec![(200, "OK", token_json()), (200, "OK", token_json())]));
+        let cfg = CognitoConfig { domain: format!("http://127.0.0.1:{port}"), client_id: "client123".into(), api_base: "https://api.example.com".into() };
+        KeychainStore::put(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, "refresh-token-value").unwrap();
+        let session = CognitoSession::new(Some(cfg));
+        session.store(&TokenSet { access_token: "refused-token".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+        assert_eq!(session.access_token().await.as_deref(), Ok("refused-token"), "served from memory");
+
+        let renewed = futures_util::future::join_all((0..6).map(|_| session.renewed_access_token("refused-token"))).await;
+        assert!(renewed.iter().all(|token| token.as_deref() == Ok("fresh-token")), "{renewed:?}");
+        assert_eq!(session.renewed_access_token("refused-token").await.as_deref(), Ok("fresh-token"), "an old refusal renews nothing");
+        // The newer token refused in its turn is renewed again.
+        assert_eq!(session.renewed_access_token("fresh-token").await.as_deref(), Ok("fresh-token"));
+        assert!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).is_ok(), "still signed in");
+        server.await.unwrap();
+        session.forget_local();
+
+        assert_eq!(session.renewed_access_token("fresh-token").await, Err(AccountError::NotSignedIn), "signed out: nothing to renew");
+        assert_eq!(CognitoSession::new(None).renewed_access_token("any").await, Err(AccountError::NotConfigured));
+    }
+
+    /// `/me` with the account's JARVIS AI credit: read as the server sent
+    /// it. A shape this build does not know is no credit, and the plan
+    /// still loads; a server without the service sends none.
+    #[tokio::test]
+    async fn the_servers_answer_carries_the_jarvis_ai_credit() {
+        let _guard = plan_guard();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(fake_server(listener, vec![
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":{"entitled":true,"source":"grant","state":"grant_trial","periodKey":"gauto-trial","periodEndsAt":"2027-01-01T09:30:00.000Z","usedMicros":250000,"includedMicros":1000000,"capMicros":1000000,"hardStop":true,"paused":false,"accessRequestedAt":null}}"#.into()),
+            // A trial that ended.
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":{"entitled":false,"source":null,"state":"none","periodKey":null,"periodEndsAt":null,"usedMicros":0,"includedMicros":0,"capMicros":0,"hardStop":true,"paused":false,"accessRequestedAt":null}}"#.into()),
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":{"usedMicros":"a lot"}}"#.into()),
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0,"jarvisAi":null}"#.into()),
+            (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0}"#.into()),
+        ]));
+        let session = CognitoSession::new(Some(CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: format!("http://127.0.0.1:{port}") }));
+        session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+
+        let status = session.status(true).await;
+        let ends = "2027-01-01T09:30:00.000Z";
+        assert_eq!(status.jarvis_ai, Some(JarvisAiCredit { entitled: true, state: "grant_trial".into(), used_micros: 250_000, cap_micros: 1_000_000, paused: false, period_ends_at: Some(ends.into()) }));
+        assert_eq!(serde_json::to_value(&status).unwrap()["jarvis_ai"], serde_json::json!({"entitled": true, "state": "grant_trial", "used_micros": 250_000, "cap_micros": 1_000_000, "paused": false, "period_ends_at": ends}));
+        assert_eq!(session.status(true).await.jarvis_ai, Some(JarvisAiCredit { state: "none".into(), ..JarvisAiCredit::default() }), "a trial that ended");
+        for shape in ["one this build does not know", "null", "none sent"] {
+            let status = session.status(true).await;
+            assert_eq!((status.tier.as_deref(), status.jarvis_ai.clone()), (Some("free"), None), "{shape}");
+        }
+        server.await.unwrap();
+    }
+
+    /// Accounts without the paywall: only a build made with exactly "1",
+    /// and only where accounts exist at all. Every other build reports
+    /// false, so its gate behaves as before.
+    #[tokio::test]
+    async fn accounts_only_is_reported_only_by_a_build_made_for_it() {
+        assert!(accounts_only_from(Some("1".into())) && accounts_only_from(Some(" 1 ".into())));
+        for other in [None, Some(""), Some("0"), Some("true"), Some("yes"), Some("11")] {
+            assert!(!accounts_only_from(other.map(str::to_string)), "{other:?}");
+        }
+        assert!(!CognitoSession::new(Some(cfg())).status(false).await.accounts_only, "the billing build: paywall as before");
+        assert!(!CognitoSession::new(Some(cfg())).is_accounts_only());
+        let _guard = KEYCHAIN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let tester = CognitoSession::new(Some(cfg())).accounts_only(true);
+        tester.forget_local();
+        let status = tester.status(false).await;
+        assert!(status.available && !status.signed_in && status.accounts_only);
+        let free = CognitoSession::new(None).accounts_only(true);
+        assert!(!free.is_accounts_only() && !free.status(false).await.accounts_only, "no accounts, nothing to open");
     }
 
     #[tokio::test]

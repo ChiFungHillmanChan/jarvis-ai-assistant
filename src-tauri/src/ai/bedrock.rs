@@ -499,8 +499,9 @@ pub(crate) fn bedrock_result(output: &aws_sdk_bedrockruntime::operation::convers
     }
 }
 
-/// Sent with the tool results before the last allowed round.
-const FINAL_ROUND_NOTE: &str = "Tool limit reached. Do not call any more tools: answer the user now from the results above, and say briefly what you could not check.";
+/// Sent with the tool results before the last allowed round. JARVIS AI is
+/// Converse behind JARVIS's server, so its wire sends the same note.
+pub(super) const FINAL_ROUND_NOTE: &str = "Tool limit reached. Do not call any more tools: answer the user now from the results above, and say briefly what you could not check.";
 
 /// Render a Converse SDK error with the cause chain attached.
 ///
@@ -548,7 +549,7 @@ fn build_system_blocks(
 /// failed message, so the survivors are merged into one message per run of the
 /// same role -- several text blocks in one message is legal -- and a leading
 /// assistant run is dropped.
-fn merge_history(messages: Vec<(String, String)>) -> Vec<(ConversationRole, Vec<String>)> {
+pub(super) fn merge_history(messages: Vec<(String, String)>) -> Vec<(ConversationRole, Vec<String>)> {
     let mut merged: Vec<(ConversationRole, Vec<String>)> = Vec::new();
     for (role, content) in messages {
         if content.trim().is_empty() {

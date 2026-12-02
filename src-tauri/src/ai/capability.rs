@@ -304,6 +304,8 @@ fn label(registry: &Registry, provider: &str, entry: &ProviderChainEntry, model:
         _ => registry.provider(provider).map(|p| p.display_name.en.clone()).unwrap_or_else(|| provider.to_string()),
     };
     match model {
+        // The server picks the model: the card names the service only.
+        Some(_) if provider == super::jarvis_proxy::PROVIDER => service,
         Some(id) => {
             let name = describing(registry, provider, id).filter(|m| m.kind == registry::doc::Kind::Model).map(|m| m.display_name.en.clone()).unwrap_or_else(|| id.to_string());
             format!("{name} ({service})")

@@ -4,7 +4,8 @@
 //! back) and points mail analysis at the same AI.
 //! docs/superpowers/plans/2026-09-26-choose-one-ai.md
 use crate::ai::bedrock::UiLanguage;
-use crate::ai::{compat, complete, AiRouter, ProviderChainEntry, KEY_SERVICE};
+use crate::ai::{compat, complete, jarvis_proxy, AiRouter, ProviderChainEntry, KEY_SERVICE};
+use crate::auth::cognito::{AccountStatus, CognitoSession, JarvisAiCredit, PlanChecked};
 use crate::db::Database;
 use crate::security::keychain::KeychainStore;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,8 @@ const OLLAMA_ENDPOINT: &str = "ollama-local";
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiChoice {
-    /// "ollama", "openai", "gemini", "claude" or "compatible".
+    /// "ollama", "openai", "gemini", "claude" or "compatible"; "jarvis_ai"
+    /// in a build that offers JARVIS AI.
     pub provider: String,
     /// A new key; None keeps the one already saved.
     pub api_key: Option<String>,
@@ -52,6 +54,9 @@ fn entry_for(choice: &AiChoice) -> Result<ProviderChainEntry, String> {
             ("openai", None, Some(model.ok_or("請選擇模型。")?), Some(base))
         }
         "ollama" => ("local", Some(OLLAMA_ENDPOINT.to_string()), Some(model.ok_or("請選擇本機模型。")?), None),
+        // No key, model or address: the signed-in account and the server
+        // decide. Refused like any unknown choice where it is not offered.
+        jarvis_proxy::PROVIDER if jarvis_proxy::offered() => (jarvis_proxy::PROVIDER, None, None, None),
         _ => return Err("請選擇一個 AI。".into()),
     };
     Ok(ProviderChainEntry { position: 0, provider_type: provider_type.into(), endpoint_id, model_id, enabled: true, base_url })
@@ -77,6 +82,7 @@ pub(crate) fn describe(chain: &[ProviderChainEntry]) -> Option<CurrentAi> {
         ("claude", _) => ("claude", "Claude".to_string()),
         ("local", _) => ("ollama", "Ollama".to_string()),
         ("bedrock", _) => ("bedrock", "AWS Bedrock".to_string()),
+        (jarvis_proxy::PROVIDER, _) => (jarvis_proxy::PROVIDER, "JARVIS AI".to_string()),
         (other, _) => (other, other.to_string()),
     };
     Some(CurrentAi { provider: provider.into(), label, model: entry.model_id.clone(), base_url: entry.base_url.clone() })
@@ -189,6 +195,41 @@ pub async fn choose_ai(
 #[tauri::command]
 pub fn current_ai(db: State<'_, Arc<Database>>) -> Result<Option<CurrentAi>, String> {
     Ok(describe(&saved_chain(&db)?))
+}
+
+/// What Settings and setup show for JARVIS AI. In a build that does not
+/// offer it everything is false and nothing is asked of any server.
+#[derive(Debug, Default, Serialize, PartialEq)]
+pub struct JarvisAiStatus {
+    /// This build and the registry offer the service, and the server has
+    /// not answered for this account without it.
+    pub offered: bool,
+    pub signed_in: bool,
+    /// JARVIS AI is the one AI in use.
+    pub in_use: bool,
+    /// The account's credit as the server reports it; None when it has not.
+    pub credit: Option<JarvisAiCredit>,
+}
+
+fn jarvis_ai_status_from(account: AccountStatus, chain: &[ProviderChainEntry]) -> JarvisAiStatus {
+    let in_use = chain.iter().find(|entry| entry.enabled).is_some_and(jarvis_proxy::is_row);
+    // The server answered for this account and reported no JARVIS AI (its
+    // environment has none, or it could not read it): not offered, as in a
+    // build without it. An account already using it keeps its card.
+    let none_reported = account.signed_in && account.plan_checked == PlanChecked::Live && account.jarvis_ai.is_none();
+    JarvisAiStatus { offered: in_use || !none_reported, signed_in: account.signed_in, in_use, credit: account.jarvis_ai.filter(|_| account.signed_in) }
+}
+
+/// JARVIS AI for Settings and setup: offered or not, signed in or not, in
+/// use or not, and the credit left. `refresh` asks the server again (after
+/// a turn, the credit has moved).
+#[tauri::command]
+pub async fn jarvis_ai_status(refresh: Option<bool>, db: State<'_, Arc<Database>>, session: State<'_, Arc<CognitoSession>>) -> Result<JarvisAiStatus, String> {
+    if !jarvis_proxy::offered() {
+        return Ok(JarvisAiStatus::default());
+    }
+    let account = session.status(refresh.unwrap_or(false)).await;
+    Ok(jarvis_ai_status_from(account, &saved_chain(&db)?))
 }
 
 /// Whether a model id ends in a dated snapshot ("-2025-08-07", "-0125").
@@ -340,6 +381,44 @@ mod tests {
         assert!(entry_for(&choice("compatible", Some("http://evil.example/v1"), Some("m"))).is_err());
         assert!(entry_for(&choice("ollama", None, Some(" "))).is_err());
         assert!(entry_for(&choice("bedrock", None, None)).is_err());
+    }
+
+    /// JARVIS AI can be chosen only in a build that offers it. There it is
+    /// one row with no key, model or address, whatever the choice sent.
+    #[test]
+    fn jarvis_ai_is_a_choice_only_where_it_is_offered() {
+        assert!(entry_for(&choice("jarvis_ai", None, None)).is_err(), "the free build");
+        let _offered = jarvis_proxy::tests::offer("http://127.0.0.1:9");
+        let row = entry_for(&choice("jarvis_ai", Some("https://elsewhere.example.test/v1"), None)).unwrap();
+        assert_eq!((row.provider_type.as_str(), row.endpoint_id.as_deref(), row.model_id.as_deref(), row.base_url.as_deref()), ("jarvis_ai", None, None, None));
+        let db = crate::db::test_database();
+        let jarvis = choice("jarvis_ai", None, None);
+        save(&db, &jarvis, &row).unwrap();
+        let chain = saved_chain(&db).unwrap();
+        assert_eq!(chain.len(), 1, "V37 lets the row be saved, and nothing else is tried behind it");
+        assert_eq!(describe(&chain), Some(CurrentAi { provider: "jarvis_ai".into(), label: "JARVIS AI".into(), model: None, base_url: None }));
+        assert_eq!(crate::mail::store::settings(&db).unwrap().processing_mode, "assistant", "mail runs on the same AI");
+        assert_eq!(keychain_account(&jarvis, &row), None, "no key is stored for it");
+    }
+
+    #[test]
+    fn jarvis_ai_status_reports_use_and_the_servers_credit() {
+        let _offered = jarvis_proxy::tests::offer("http://127.0.0.1:9");
+        let row = entry_for(&choice("jarvis_ai", None, None)).unwrap();
+        let credit = JarvisAiCredit { entitled: true, state: "grant_trial".into(), used_micros: 250_000, cap_micros: 1_000_000, paused: false, period_ends_at: Some("2027-01-01T09:30:00.000Z".into()) };
+        let signed_in = AccountStatus { available: true, signed_in: true, plan_checked: PlanChecked::Live, jarvis_ai: Some(credit.clone()), ..AccountStatus::default() };
+        assert_eq!(jarvis_ai_status_from(signed_in.clone(), std::slice::from_ref(&row)), JarvisAiStatus { offered: true, signed_in: true, in_use: true, credit: Some(credit) });
+        let gemini = entry_for(&choice("gemini", None, None)).unwrap();
+        assert!(!jarvis_ai_status_from(signed_in.clone(), std::slice::from_ref(&gemini)).in_use);
+        // The server answered without it (`jarvisAi: null`): not offered,
+        // unless the account already uses it. Offline is not that answer.
+        let none_reported = AccountStatus { jarvis_ai: None, ..signed_in };
+        assert_eq!(jarvis_ai_status_from(none_reported.clone(), std::slice::from_ref(&gemini)), JarvisAiStatus { offered: false, signed_in: true, in_use: false, credit: None });
+        assert!(jarvis_ai_status_from(none_reported.clone(), std::slice::from_ref(&row)).offered);
+        let offline = AccountStatus { plan_checked: PlanChecked::NotChecked, ..none_reported };
+        assert!(jarvis_ai_status_from(offline, &[gemini]).offered);
+        let signed_out = AccountStatus { available: true, ..AccountStatus::default() };
+        assert_eq!(jarvis_ai_status_from(signed_out, &[row]), JarvisAiStatus { offered: true, signed_in: false, in_use: true, credit: None });
     }
 
     #[test]

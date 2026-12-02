@@ -3,6 +3,7 @@
 import type { AiModelCatalog, CloudModel } from '../lib/ai-models';
 import type { ProviderChainEntry } from '../lib/types';
 import type { LocalSetupProbe } from '../lib/setup';
+import type { JarvisAiStatus } from '../lib/jarvis-ai-service';
 
 /** US$ per 1M input tokens. Models above this stay selectable in Advanced > Models. */
 export const MAIN_PATH_MAX_INPUT_USD = 1.5;
@@ -55,9 +56,13 @@ export function needsChainConfirm(chain: ProviderChainEntry[]): boolean {
   return chain.length > 1;
 }
 
-/** The JARVIS AI card shows only once the registry offers the service in setup. */
-export function jarvisAiAvailable(catalog: AiModelCatalog): boolean {
-  return catalog.setup.some(choice => choice.id === 'jarvis_ai');
+/**
+ * The JARVIS AI card shows only in a build that offers the service (made with
+ * the account settings and the service's address, and listed by the model
+ * registry). Not yet read, or the free build: no card.
+ */
+export function jarvisAiAvailable(status: Pick<JarvisAiStatus, 'offered'> | null): boolean {
+  return status?.offered === true;
 }
 
 /**

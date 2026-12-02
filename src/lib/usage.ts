@@ -284,6 +284,7 @@ export function providerLabel(provider: string, text: Text): string {
     case 'claude': return 'Claude';
     case 'gemini': return 'Gemini';
     case 'bedrock': return 'AWS Bedrock';
+    case 'jarvis_ai': return 'JARVIS AI';
     case 'minimax': return 'MiniMax';
     case 'typesafe': return 'TypeSafe';
     case 'kimi': return 'Kimi';
