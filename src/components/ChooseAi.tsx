@@ -116,17 +116,13 @@ export default function ChooseAi({ onChosen, onBusyChange, onChooseJarvisAi }: {
     mounted.current = true;
     void Promise.all([currentAi(), aiModels().catch(() => null)]).then(([ai, models]) => {
       if (!mounted.current) return;
-      const saved = optionFor(ai, models);
-      setCurrent(ai); setOption(saved);
-      // The AI in use is never hidden behind a closed "More options".
-      const { more } = splitSetupOptions(setupOptions(models));
-      if (more.some(o => o.option === saved)) setMoreOpen(true);
+      setCurrent(ai); setOption(optionFor(ai, models));
       if (ai?.model) { setModel(ai.model); setModels([ai.model]); }
       // Show the saved service, not an empty form.
-      const savedUrl = ai?.base_url;
-      if (savedUrl) {
-        const known = (models?.compatible ?? []).flatMap(service => service.regions).find(r => r.base_url === savedUrl);
-        if (known) setRegion(known.id); else setOtherUrl(savedUrl);
+      const saved = ai?.base_url;
+      if (saved) {
+        const known = (models?.compatible ?? []).flatMap(service => service.regions).find(r => r.base_url === saved);
+        if (known) setRegion(known.id); else setOtherUrl(saved);
       }
     }).catch(() => {});
     void jarvisAiOffered().then(offered => { if (mounted.current) setJarvisAi(offered); }).catch(() => {});
@@ -189,6 +185,8 @@ export default function ChooseAi({ onChosen, onBusyChange, onChooseJarvisAi }: {
   }
 
   const { main, more } = splitSetupOptions(offered);
+  // The service picked is never hidden behind a closed "More options".
+  const pickedInMore = more.some(o => o.option === option);
   const radio = (choice: (typeof offered)[number]) => <label key={choice.option} className="setup-checkbox"><input type="radio" name="choose-ai" checked={option === choice.option} onChange={() => pick(choice.option)} /><span>{localized(choice.name, text)}<small>{localized(choice.hint, text)}</small></span></label>;
   const ready = !!provider && consent && (!needsModel || !!model) && (option !== 'other' || !!otherUrl.trim());
 
@@ -208,8 +206,8 @@ export default function ChooseAi({ onChosen, onBusyChange, onChooseJarvisAi }: {
     <fieldset className="choose-ai-options" disabled={!!busy}>
       <legend>{text('Your AI', '你的 AI')}</legend>
       {main.map(radio)}
-      {more.length > 0 && <details className="choose-ai-more" open={moreOpen} onToggle={e => setMoreOpen(e.currentTarget.open)}>
-        <summary>{text('More options', '更多選項')}</summary>
+      {more.length > 0 && <details className="choose-ai-more" open={moreOpen || pickedInMore} onToggle={e => setMoreOpen(e.currentTarget.open)}>
+        <summary onClick={e => { if (pickedInMore) e.preventDefault(); }}>{text('More options', '更多選項')}</summary>
         <div className="choose-ai-options">{more.map(radio)}</div>
       </details>}
     </fieldset>
