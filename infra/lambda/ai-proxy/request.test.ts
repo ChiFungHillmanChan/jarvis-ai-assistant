@@ -56,9 +56,23 @@ test('chat and voice may send tools; mail workloads may not', () => {
   }
 });
 
-test('at most 16 tools per request', () => {
-  assert.ok(parseRequest(ok({ tools: toolSpecs(16) })));
-  assert.equal(parseRequest(ok({ tools: toolSpecs(17) })), null);
+test('at most 40 tools per request, on chat and voice', () => {
+  for (const workload of ['chat', 'voice']) {
+    // The desktop app sends about 30 tools.
+    assert.equal(parseRequest(ok({ workload, tools: toolSpecs(31) })).tools.tools.length, 31, workload);
+    assert.ok(parseRequest(ok({ workload, tools: toolSpecs(40) })), workload);
+    assert.equal(parseRequest(ok({ workload, tools: toolSpecs(41) })), null, workload);
+  }
+});
+
+test('raising the tool limit leaves the other request limits as they were', () => {
+  const message = { role: 'user', content: [{ text: 'hi' }] };
+  assert.ok(parseRequest(ok({ messages: Array(200).fill(message) })));
+  assert.equal(parseRequest(ok({ messages: Array(201).fill(message) })), null);
+  assert.equal(parseRequest(ok({ maxTokens: 999_999 })).maxTokens, 8192);
+  const pad = (bytes: number) => { const base = ok({ system: '' }); return ok({ system: 'x'.repeat(bytes - Buffer.byteLength(base)) }); };
+  assert.ok(parseRequest(pad(524288)));
+  assert.equal(parseRequest(pad(524289)), null);
 });
 
 test('toolResult content carries only text or JSON', () => {

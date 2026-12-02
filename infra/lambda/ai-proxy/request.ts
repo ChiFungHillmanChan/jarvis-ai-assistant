@@ -17,7 +17,7 @@ export interface ConverseRequest {
 }
 
 const MAX_MESSAGES = 200;
-const MAX_TOOLS = 16;
+const MAX_TOOLS = 40;
 const TOOL_WORKLOADS: readonly Workload[] = ['chat', 'voice'];
 const BLOCK_KEYS = ['text', 'toolUse', 'toolResult'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
