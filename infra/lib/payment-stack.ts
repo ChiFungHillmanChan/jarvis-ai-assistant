@@ -42,12 +42,39 @@ export class PaymentStack extends cdk.Stack {
 
     // Supply the independent Stripe account's real price IDs at synth time.
     // Only ENV=sandbox permits the legacy test-price fallback in the handlers.
-    const priceEnvironment = {
-      STRIPE_PRO_PRICE_ID: this.node.tryGetContext('stripeProPriceId') || process.env.STRIPE_PRO_PRICE_ID || '',
-      STRIPE_TEAM_PRICE_ID: this.node.tryGetContext('stripeTeamPriceId') || process.env.STRIPE_TEAM_PRICE_ID || '',
-    };
+    // Every synth builds this stack, and a deploy writes exactly what was given here: a missing id would replace
+    // the live value with an empty one (checkout and the portal then refuse outside sandbox). So a missing id
+    // stops the synth, unless the caller states that this environment has no Stripe ids yet.
+    const stripeIds = ([
+      ['stripeProPriceId', 'STRIPE_PRO_PRICE_ID', 'price_'],
+      ['stripeTeamPriceId', 'STRIPE_TEAM_PRICE_ID', 'price_'],
+      ['stripePortalConfigurationId', 'STRIPE_PORTAL_CONFIGURATION_ID', 'bpc_'],
+    ] as const).map(([context, variable, prefix]) => ({
+      context, variable, prefix, value: String(this.node.tryGetContext(context) || process.env[variable] || '').trim(),
+    }));
+    // A value copied from a failed lookup ("None", "null", an error line) must not be deployed as an id either.
+    const malformed = stripeIds.filter(id => id.value !== '' && !new RegExp(`^${id.prefix}[A-Za-z0-9_]+$`).test(id.value));
+    if (malformed.length > 0) {
+      throw new Error(
+        `Jarvis-${props.envName}-Payment: not a Stripe id: `
+        + `${malformed.map(id => `${id.context} (or ${id.variable}) must start with ${id.prefix}, got "${id.value}"`).join('; ')}.`,
+      );
+    }
+    const missing = stripeIds.filter(id => id.value === '');
+    const allowMissing = String(this.node.tryGetContext('allowMissingStripeIds')) === 'true';
+    if (missing.length > 0 && !allowMissing) {
+      throw new Error(
+        `Jarvis-${props.envName}-Payment cannot be synthesised without its Stripe ids. `
+        + `Missing: ${missing.map(id => `${id.context} (or ${id.variable})`).join(', ')}. `
+        + 'Deploying without them would blank the ids on the live checkout, webhook and portal functions. '
+        + `Pass each as --context <name>=<value> or export the environment variable, using the values this env already runs with. `
+        + 'Only for a new environment that has no Stripe ids yet: --context allowMissingStripeIds=true.',
+      );
+    }
+    const [proPrice, teamPrice, portal] = stripeIds.map(id => id.value);
+    const priceEnvironment = { STRIPE_PRO_PRICE_ID: proPrice, STRIPE_TEAM_PRICE_ID: teamPrice };
 
-    const portalConfiguration = this.node.tryGetContext('stripePortalConfigurationId') || process.env.STRIPE_PORTAL_CONFIGURATION_ID || '';
+    const portalConfiguration = portal;
 
     // Free trial length in days for first-time subscribers (Stripe allows 1-730).
     // Changing it is a redeploy of this stack; no app release is needed.

@@ -31,9 +31,13 @@ function load(file, cache, cdkLib) {
   return loaded.exports;
 }
 
+// The Payment stack refuses to synthesise without its Stripe ids, so the app is built with fixture ids by default.
+const STRIPE_FIXTURE = { stripeProPriceId: 'price_fixture_pro', stripeTeamPriceId: 'price_fixture_team', stripePortalConfigurationId: 'bpc_fixture' };
+
 // Constructs the app for one env and hands it to `read` before the temporary output directory is removed.
-function withApp(envName, read) {
-  const context = { ...JSON.parse(fs.readFileSync(path.join(root, 'cdk.json'), 'utf8')).context, env: envName, 'aws:cdk:bundling-stacks': [] };
+// `extraContext` stands for the --context flags of a cdk command; pass {} for a command that gives none.
+function withApp(envName, read, extraContext = STRIPE_FIXTURE) {
+  const context = { ...JSON.parse(fs.readFileSync(path.join(root, 'cdk.json'), 'utf8')).context, env: envName, 'aws:cdk:bundling-stacks': [], ...extraContext };
   const outdir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-app-stacks-test-'));
   let app;
   class FixtureApp extends cdk.App {
@@ -51,8 +55,8 @@ function withApp(envName, read) {
   }
 }
 
-exports.appStackIds = function appStackIds(envName) {
-  return withApp(envName, (app) => app.node.children.filter((child) => cdk.Stack.isStack(child)).map((stack) => stack.node.id));
+exports.appStackIds = function appStackIds(envName, extraContext) {
+  return withApp(envName, (app) => app.node.children.filter((child) => cdk.Stack.isStack(child)).map((stack) => stack.node.id), extraContext);
 };
 
 /** Environment variable names of the /me function as bin/jarvis.ts wires it for one env. */
