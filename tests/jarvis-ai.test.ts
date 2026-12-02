@@ -95,6 +95,28 @@ test('signed in: no sign-in, and the caller\'s own way of saving a choice is use
   assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status']);
 });
 
+test('the caller is told just before a browser sign-in starts, and only then; it can still stop it', async () => {
+  const account: Partial<AccountStatus> = { available: true, signed_in: true, email: 'a@example.com', tier: 'free' };
+  const answers = { account_sign_in: () => account, choose_ai: () => ({ provider: 'jarvis_ai', label: 'JARVIS AI', model: null, base_url: null }) };
+  // Signed out by the status read here, whatever the caller last saw.
+  let calls = backend({ offered: true, signed_in: false, in_use: false, credit: null }, answers);
+  const seen: string[][] = [];
+  await signInAndUse(undefined, undefined, () => { seen.push(calls.map(call => call.command)); });
+  assert.deepEqual(seen, [['jarvis_ai_status']], 'once, after the status and before account_sign_in');
+  assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status', 'account_sign_in', 'jarvis_ai_status', 'choose_ai']);
+  // What it throws ends the attempt before the browser opens.
+  calls = backend({ offered: true, signed_in: false, in_use: false, credit: null }, answers);
+  await assert.rejects(signInAndUse(undefined, undefined, () => { throw 'stopped'; }), error => error === 'stopped');
+  assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status']);
+  // Signed in: no browser, so nothing is told.
+  calls = backend({ offered: true, signed_in: true, in_use: false, credit: trial }, answers);
+  await signInAndUse(undefined, undefined, () => assert.fail('no sign-in starts'));
+  assert.deepEqual(calls.map(call => call.command), ['jarvis_ai_status', 'choose_ai']);
+  // Not offered: the same.
+  backend(NOT_OFFERED);
+  await assert.rejects(signInAndUse(undefined, undefined, () => assert.fail('no sign-in starts')), error => error === NOT_AVAILABLE);
+});
+
 test('cancelling a sign-in that waits for the browser: the wait ends, nothing is chosen, and it is not an error', async () => {
   // The backend holds account_sign_in until the cancel command arrives, then
   // ends it with its sentinel, as auth/cognito.rs does.
