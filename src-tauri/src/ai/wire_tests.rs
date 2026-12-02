@@ -3370,6 +3370,32 @@ pub(crate) mod jarvis_wire {
         assert_eq!(messages.len(), 3);
     }
 
+    /// A turn that failed saved no reply, so its text and the next message
+    /// reach this wire as one user message. When that turn failed for its
+    /// size, only the newer text, the one being answered, is sent: the old
+    /// paste does not make every later turn too long. One message too large
+    /// on its own is still refused.
+    #[tokio::test]
+    async fn a_paste_that_failed_does_not_make_the_next_turn_too_long() {
+        let reply = || Reply::sse(&[delta("Hello."), done("end_turn", 100, 10, 321)]);
+        let on = on(vec![reply(), reply()]).await;
+        let db = crate::db::test_database();
+        let paste = "x".repeat(600_000);
+        let short = json!([{"role": "user", "content": [{"text": "Hi"}]}]);
+
+        let turn = run_turn(&on.router, row(), &[("user", paste.as_str()), ("user", "Hi")], &db, Workload::Tools, false).await;
+        assert_eq!(turn.reply.as_deref(), Ok("Hello."));
+        // With an earlier exchange before the paste, too.
+        let turn = run_turn(&on.router, row(), &[("user", "Earlier"), ("assistant", "Yes?"), ("user", paste.as_str()), ("user", "Hi")], &db, Workload::Tools, false).await;
+        assert_eq!(turn.reply.as_deref(), Ok("Hello."));
+        let seen = on.server.seen();
+        assert_eq!((&seen[0].body["messages"], &seen[1].body["messages"]), (&short, &short));
+
+        let alone = run_turn(&on.router, row(), &[("user", "Earlier"), ("assistant", "Yes?"), ("user", paste.as_str())], &db, Workload::Tools, false).await;
+        assert_eq!(alone.reply, Err("JARVIS AI refused: too_long".to_string()));
+        assert_eq!(on.server.seen().len(), 2, "nothing more was sent");
+    }
+
     /// The sign-in service not reached when a newer token was asked for:
     /// the turn says the service could not be reached, and nothing of the
     /// account module's own message (it can name an address) is kept.
