@@ -9,7 +9,7 @@ import ConsentCard from './ConsentCard';
 import { aiModels, useAiModels, type AiModelCatalog } from '../lib/ai-models';
 import { localized, serviceFor, serviceLabel, setupOptions, splitSetupOptions, type SetupOption } from '../lib/ai-catalog';
 import { jarvisAiOffered } from '../lib/jarvis-ai-offered';
-import { defaultModelFor } from '../settings/ai-choice';
+import { setupDefaultModel } from '../settings/ai-choice';
 import LocalMailSetup from './LocalMailSetup';
 import Select from '../ui/Select';
 import '../styles/setup.css';
@@ -141,17 +141,18 @@ export default function ChooseAi({ onChosen, onBusyChange, onChooseJarvisAi }: {
   const baseUrl = service ? service.base_url : option === 'other' ? otherUrl.trim() : '';
   const needsModel = chosen?.model === 'required';
   // OpenAI, Gemini and Claude may pin a model. Left blank, OpenAI and Claude
-  // save their low-cost model, as Settings does (defaultModelFor), and Gemini
-  // follows the latest model JARVIS ships with.
+  // save their low-cost model, as Settings does (setupDefaultModel). Gemini,
+  // and the AI already in use on "latest", follow the latest model JARVIS
+  // ships with.
   const optionalModel = chosen?.model === 'optional';
-  const latest = option === 'gemini' ? catalog?.defaults.gemini_flash ?? '' : '';
+  const latest = !catalog ? '' : option === 'openai' ? catalog.defaults.openai : option === 'claude' ? catalog.defaults.claude : option === 'gemini' ? catalog.defaults.gemini_flash : '';
   const name = option === 'ollama' ? 'Ollama' : option === 'openai' ? 'OpenAI' : option === 'gemini' ? 'Gemini' : option === 'claude' ? 'Claude'
     : named ? named.name : /^https?:\/\/[^/\s]+/.test(otherUrl.trim()) ? serviceLabel(catalog, otherUrl.trim()) : text('this service', '該服務');
   // Chinese text puts spaces around Latin names only ("向 Kimi 傳送", "向該服務傳送").
   const zhName = /^[\x00-\x7F]+$/.test(name) ? ` ${name} ` : name;
   const keyPage = service?.key_page ?? chosen?.key_page ?? undefined;
   const provider: AiProvider | null = !option ? null : option === 'kimi' || option === 'qwen' || option === 'other' ? 'compatible' : option;
-  const lowCost = catalog && provider ? defaultModelFor(catalog, provider) : null;
+  const lowCost = catalog && provider ? setupDefaultModel(catalog, provider, current) : null;
 
   function pick(next: Option) {
     setOption(next); setModels(null); setModel(''); setApiKey(''); setConsent(false); setError(''); setNotice('');

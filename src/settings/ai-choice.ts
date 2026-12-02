@@ -39,6 +39,17 @@ export function defaultModelFor(catalog: AiModelCatalog, provider: string): Clou
   return provider === 'openai' || provider === 'claude' ? cheapestFor(catalog.cloud, provider) : null;
 }
 
+/**
+ * defaultModelFor, as setup applies it. The AI already in use with no model
+ * saved follows the latest model JARVIS ships with, and testing it again
+ * (the mail guide asks for that) must leave it so: null for it, as for
+ * Gemini. Someone choosing a service for the first time, or changing
+ * service, gets the default.
+ */
+export function setupDefaultModel(catalog: AiModelCatalog, provider: string, current: { provider: string; model: string | null } | null): CloudModel | null {
+  return current?.provider === provider && !current.model ? null : defaultModelFor(catalog, provider);
+}
+
 /** Choosing a main AI replaces the provider order, so more than one entry asks first. */
 export function needsChainConfirm(chain: ProviderChainEntry[]): boolean {
   return chain.length > 1;
