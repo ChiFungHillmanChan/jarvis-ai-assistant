@@ -58,6 +58,10 @@ pub struct UsageRow {
     pub funding_source: String,
     pub allowance_usd_micros: i64,
     pub topup_usd_micros: i64,
+    /// Above 0 when the request's credit was refunded before it finished:
+    /// that part of its cost is owed. A server from before this sends none.
+    #[serde(default)]
+    pub debt_usd_micros: i64,
     /// The request never finished and was charged an estimate.
     pub estimated: bool,
 }
@@ -217,7 +221,11 @@ mod tests {
         });
         let server = serve(vec![
             Reply::json(200, json!({ "items": [row], "next_cursor": "eyJ0IjoiMjAyNi0xMi0wMiJ9+/=" })),
-            Reply::json(200, json!({ "items": [], "next_cursor": null })),
+            // A row from before the server reported what is owed: read, with nothing owed.
+            Reply::json(200, json!({ "items": [{
+                "request_id": "req-0", "time": "2026-12-01T04:00:00.000Z", "feature": "voice", "model": "amazon.nova-lite-v1:0", "input_tokens": 10, "output_tokens": 0,
+                "billed_usd_micros": 5, "status": "error", "funding_source": "topup", "allowance_usd_micros": 0, "topup_usd_micros": 5, "estimated": true
+            }], "next_cursor": null })),
             Reply::json(500, json!({ "error": "history_unavailable" })),
             Reply::json(200, json!({ "items": [{ "request_id": "req-2" }], "next_cursor": null })),
         ])
@@ -229,10 +237,10 @@ mod tests {
         assert_eq!(first.items, vec![UsageRow {
             request_id: "req-1".into(), time: "2026-12-02T04:00:00.000Z".into(), feature: "chat".into(), model: "qwen.qwen3-32b-v1:0".into(),
             input_tokens: 1000, output_tokens: 500, billed_usd_micros: 1090, status: "ok".into(),
-            funding_source: "mixed".into(), allowance_usd_micros: 300, topup_usd_micros: 790, estimated: false,
+            funding_source: "mixed".into(), allowance_usd_micros: 300, topup_usd_micros: 790, debt_usd_micros: 0, estimated: false,
         }]);
         let last = usage_page(first.next_cursor.clone(), &session, generation).await.unwrap();
-        assert_eq!((last.items.len(), last.next_cursor), (0, None), "the last page");
+        assert_eq!((last.items.len(), last.items[0].debt_usd_micros, last.items[0].estimated, last.next_cursor), (1, 0, true, None), "the last page");
         assert_eq!(usage_page(None, &session, generation).await.unwrap_err(), CreditError::Failed);
         assert_eq!(usage_page(None, &session, generation).await.unwrap_err(), CreditError::Failed, "a row of a shape not expected is not shown as zeros");
 
