@@ -29,6 +29,14 @@ pub async fn account_sign_in(
     session.sign_in(provider).await.map_err(|e| e.to_string())
 }
 
+/// Stop waiting for a browser sign-in the user abandoned, such as a closed
+/// tab. `account_sign_in` then returns `SIGN_IN_CANCELLED` and its port is
+/// free at once. With no sign-in waiting, nothing happens.
+#[tauri::command]
+pub fn account_cancel_sign_in(session: State<'_, Arc<CognitoSession>>) {
+    session.cancel_sign_in();
+}
+
 #[tauri::command]
 pub async fn account_sign_out(session: State<'_, Arc<CognitoSession>>) -> Result<(), String> {
     session.sign_out().await.map_err(|e| e.to_string())

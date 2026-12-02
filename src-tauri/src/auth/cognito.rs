@@ -495,7 +495,14 @@ pub struct CognitoSession {
     refresh_lock: tokio::sync::Mutex<()>,
     /// Prevent concurrent /me responses from overwriting a newer result.
     status_lock: tokio::sync::Mutex<()>,
+    /// Sign-ins waiting for the browser. Closing the tab tells JARVIS
+    /// nothing, so without a cancel each one held its loopback port until
+    /// CALLBACK_DEADLINE, and three of them left no port for the next.
+    waiting: Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
 }
+
+/// Opens the sign-in page in the browser.
+type Browser = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -568,7 +575,25 @@ impl CognitoSession {
             tokens: Mutex::new(Tokens::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
             status_lock: tokio::sync::Mutex::new(()),
+            waiting: Mutex::new(Vec::new()),
         }
+    }
+
+    fn wait_for_cancel(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        // A finished sign-in dropped its receiver; forget it.
+        waiting.retain(|cancel| !cancel.is_closed());
+        waiting.push(cancel);
+        cancelled
+    }
+
+    /// Stop every sign-in that is waiting for the browser: each returns
+    /// `SIGN_IN_CANCELLED` and lets go of its port at once. Nothing is
+    /// stored and nobody is signed out. With none waiting, nothing happens.
+    pub fn cancel_sign_in(&self) -> bool {
+        let waiting = std::mem::take(&mut *self.waiting.lock().unwrap_or_else(|e| e.into_inner()));
+        waiting.into_iter().fold(false, |any, cancel| cancel.send(()).is_ok() || any)
     }
 
     pub fn available(&self) -> bool {
@@ -884,8 +909,10 @@ impl CognitoSession {
         &self,
         cfg: &CognitoConfig,
         provider: Option<&str>,
+        ports: &[u16],
+        open: &Browser,
     ) -> Result<TokenSet, FlowError> {
-        let (listener, port) = bind_first_free(&LOOPBACK_PORTS).await.ok_or_else(|| {
+        let (listener, port) = bind_first_free(ports).await.ok_or_else(|| {
             FlowError::Other(
                 "Ports 47821-47823 are all in use. Close the app using them and try again.".to_string(),
             )
@@ -893,7 +920,7 @@ impl CognitoSession {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let state = CsrfToken::new_random().secret().clone();
         let url = authorize_url(cfg, port, &state, challenge.as_str(), provider);
-        open::that(&url).map_err(|e| FlowError::Other(format!("Could not open the browser: {e}")))?;
+        open(&url).map_err(|e| FlowError::Other(format!("Could not open the browser: {e}")))?;
         let code = wait_for_code(listener, &state).await?;
         let redirect = redirect_uri(port);
         self.token_request(&[
@@ -910,15 +937,32 @@ impl CognitoSession {
     /// `provider` is `Some("Google")` to go straight to Google, `None` for the
     /// hosted page (which offers both email and Google).
     pub async fn sign_in(&self, provider: Option<&str>) -> Result<AccountStatus, AccountError> {
+        self.sign_in_with(provider, &LOOPBACK_PORTS, &|url| open::that(url).map_err(|e| e.to_string())).await
+    }
+
+    async fn sign_in_with(&self, provider: Option<&str>, ports: &[u16], open: &Browser) -> Result<AccountStatus, AccountError> {
         let cfg = self.config()?.clone();
         let generation = self.begin_auth_transition();
-        let mut result = self.run_browser_flow(&cfg, provider).await;
-        if let Err(FlowError::Denied(description)) = &result {
-            if is_linked_account_retry(description) {
-                log::info!("Google identity was just linked to an existing account; retrying sign-in once");
-                result = self.run_browser_flow(&cfg, provider).await;
+        let cancelled = self.wait_for_cancel();
+        let flow = async {
+            let mut result = self.run_browser_flow(&cfg, provider, ports, open).await;
+            if let Err(FlowError::Denied(description)) = &result {
+                if is_linked_account_retry(description) {
+                    log::info!("Google identity was just linked to an existing account; retrying sign-in once");
+                    result = self.run_browser_flow(&cfg, provider, ports, open).await;
+                }
             }
-        }
+            result
+        };
+        // A cancel drops the flow where it stands, and its listener with it:
+        // the port is free at once, and a code that arrived is not kept.
+        let result = tokio::select! {
+            result = flow => result,
+            Ok(()) = cancelled => {
+                self.finish_auth_transition(generation);
+                return Err(AccountError::Failed(SIGN_IN_CANCELLED.to_string()));
+            }
+        };
         let set = match result {
             Ok(set) => set,
             Err(error) => { self.finish_auth_transition(generation); return Err(error.into()); }
@@ -1279,12 +1323,126 @@ mod tests {
     /// Sends one raw HTTP/1.1 request line to a loopback listener under test
     /// and reads (and discards) whatever comes back, so the caller knows the
     /// other side has actually read the request before the next one is sent.
-    async fn send_and_drain(port: u16, request: &str) {
+    async fn send_and_drain(port: u16, request: &str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut buf = [0u8; 512];
-        let _ = stream.read(&mut buf).await;
+        let read = stream.read(&mut buf).await.unwrap_or(0);
+        String::from_utf8_lossy(&buf[..read]).to_string()
+    }
+
+    /// A port nothing is listening on.
+    async fn free_port() -> u16 {
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    }
+
+    type Waiting = tokio::task::JoinHandle<Result<AccountStatus, AccountError>>;
+
+    /// A sign-in waiting on `port`, with a browser that only hands the page
+    /// it was asked to open to the test.
+    fn start_sign_in(session: &std::sync::Arc<CognitoSession>, port: u16) -> (Waiting, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (opened, pages) = tokio::sync::mpsc::unbounded_channel();
+        let session = std::sync::Arc::clone(session);
+        let waiting = tokio::spawn(async move {
+            session
+                .sign_in_with(None, &[port], &move |url| {
+                    let _ = opened.send(url.to_string());
+                    Ok(())
+                })
+                .await
+        });
+        (waiting, pages)
+    }
+
+    /// The port can be bound again, within moments of the cancel and not at
+    /// the five-minute deadline. Not asserted on the first try: a child
+    /// process another test is starting holds a copy of every open socket
+    /// for the few milliseconds between its fork and its exec.
+    async fn freed(port: u16) {
+        let since = std::time::Instant::now();
+        while tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_err() {
+            assert!(since.elapsed() < std::time::Duration::from_secs(1), "port {port} is still held a second after the cancel");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    fn state_of(page: &str) -> String {
+        page.split_once("&state=").unwrap().1.split('&').next().unwrap().to_string()
+    }
+
+    async fn ended(waiting: Waiting) -> Result<AccountStatus, AccountError> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiting).await.expect("the sign-in ends at once").unwrap()
+    }
+
+    /// Closing the browser tab tells JARVIS nothing, so an abandoned sign-in
+    /// held its port for five minutes, and three of them left none. A
+    /// cancel ends the wait at once with the usual sentinel and frees the
+    /// port. Whoever was signed in still is, and nothing was stored.
+    #[tokio::test]
+    async fn cancelling_a_waiting_sign_in_ends_it_and_frees_its_port() {
+        let _guard = plan_guard();
+        let closed = free_port().await;
+        let session = std::sync::Arc::new(CognitoSession::new(Some(CognitoConfig { domain: format!("http://127.0.0.1:{closed}"), client_id: "client123".into(), api_base: format!("http://127.0.0.1:{closed}") })));
+        let generation = session.begin_auth_transition();
+        session.complete_sign_in(generation, &TokenSet { access_token: "kept-access".into(), id_token: None, refresh_token: Some("kept-refresh".into()), expires_in: 3600 }).unwrap();
+
+        let port = free_port().await;
+        let (waiting, mut pages) = start_sign_in(&session, port);
+        let page = pages.recv().await.expect("the browser was opened");
+        assert!(page.contains(&format!("redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fcallback")), "{page}");
+        assert!(tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_err(), "the port is held while waiting");
+
+        assert!(session.cancel_sign_in());
+        assert_eq!(ended(waiting).await, Err(AccountError::Failed(SIGN_IN_CANCELLED.to_string())));
+        freed(port).await;
+        assert_eq!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).as_deref(), Ok("kept-refresh"));
+        assert_eq!(session.access_token().await, Ok("kept-access".to_string()));
+        assert!(!session.cancel_sign_in(), "nothing is left waiting");
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+    }
+
+    #[test]
+    fn a_cancel_with_no_sign_in_waiting_does_nothing() {
+        assert!(!CognitoSession::new(Some(cfg())).cancel_sign_in());
+        assert!(!CognitoSession::new(None).cancel_sign_in());
+    }
+
+    /// After a cancel the next sign-in works, on the port just freed. The
+    /// browser tab of the cancelled attempt finishing late is refused: its
+    /// state is not the new attempt's, so its code is never exchanged.
+    #[tokio::test]
+    async fn a_sign_in_after_a_cancel_works_and_refuses_the_cancelled_ones_callback() {
+        let _guard = plan_guard();
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+        let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        // One token request is answered: a second one would be the stale code's.
+        let server = tokio::spawn(fake_server(token_listener, vec![(200, "OK", r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#.to_string())]));
+        let closed = free_port().await;
+        let session = std::sync::Arc::new(CognitoSession::new(Some(CognitoConfig { domain: format!("http://127.0.0.1:{token_port}"), client_id: "client123".into(), api_base: format!("http://127.0.0.1:{closed}") })));
+
+        let port = free_port().await;
+        let (cancelled, mut pages) = start_sign_in(&session, port);
+        let stale = state_of(&pages.recv().await.unwrap());
+        assert!(session.cancel_sign_in());
+        assert_eq!(ended(cancelled).await, Err(AccountError::Failed(SIGN_IN_CANCELLED.to_string())));
+        freed(port).await;
+
+        let (waiting, mut pages) = start_sign_in(&session, port);
+        let state = state_of(&pages.recv().await.expect("the port was free for the next sign-in"));
+        assert_ne!(state, stale);
+        let answer = send_and_drain(port, &req(&format!("/callback?code=stale-code&state={stale}"))).await;
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+        assert!(!waiting.is_finished(), "still waiting for its own callback");
+
+        send_and_drain(port, &req(&format!("/callback?code=good-code&state={state}"))).await;
+        let status = ended(waiting).await.expect("signed in");
+        assert!(status.signed_in);
+        assert_eq!(KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).as_deref(), Ok("new-refresh"));
+        assert!(!session.cancel_sign_in(), "a finished sign-in is not waiting");
+        server.await.unwrap();
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
     }
 
     #[tokio::test]
