@@ -444,6 +444,77 @@ test('a ledger failure answers non-2xx so Stripe retries, and the retry finishes
   assert.deepEqual(rows(h, 'pending#', 'pi#pi_cs_a'), []);
 });
 
+// ---- A change that could not be applied is never acknowledged (review I7) ----
+
+test('a refund or dispute for a lot that exists answers non-2xx when the ledger write fails, and the next delivery applies it once', async () => {
+  // Each case: the event, what to read afterwards, what it must be, and the records it leaves (refund, dispute).
+  const cases: [string, unknown, (h: any) => Promise<unknown>, unknown, [number, number]][] = [
+    ['refund.created', refund('re_1', 'cs_a', 2_000), async h => (await lot(h, 'cs_a')).remainingMicros, 6_410_256 - 2_564_102, [1, 0]],
+    ['refund.updated', refund('re_1', 'cs_a', 2_000), async h => (await lot(h, 'cs_a')).remainingMicros, 6_410_256 - 2_564_102, [1, 0]],
+    ['charge.dispute.created', dispute('dp_1', 'cs_a', 5_000, 'needs_response'), async h => (await state(h)).disputes, ['dp_1'], [0, 1]],
+    ['charge.dispute.closed', dispute('dp_1', 'cs_a', 5_000, 'lost'), async h => (await lot(h, 'cs_a')).remainingMicros, 0, [1, 1]],
+  ];
+  for (const [type, object, read, applied, records] of cases) {
+    const h = setup();
+    session(h, 'cs_a', 50); await paid(h, 'cs_a');
+    const before = JSON.stringify(h.ledger.all(TABLE));
+    // The lot is found, so the event goes straight to the ledger, whose write fails.
+    h.ledger.hooks.beforeWrite = (kind: string) => { if (kind === 'Transact') throw new Error('Synthetic temporary database failure'); };
+    const failed = await send(h, type, object);
+    assert.ok(failed.statusCode >= 500, `${type}: ${failed.statusCode}`);
+    assert.equal(JSON.stringify(h.ledger.all(TABLE)), before, `${type}: nothing was written`);
+    h.ledger.hooks.beforeWrite = null;
+    assert.equal((await send(h, type, object)).statusCode, 200, type);
+    assert.equal((await send(h, type, object)).statusCode, 200, type);
+    assert.deepEqual(await read(h), applied, type);
+    assert.deepEqual([rows(h, 'r#').length, rows(h, 'd#').length], records, `${type}: applied once`);
+  }
+});
+
+test('a failed refund that cannot be recorded answers non-2xx, so Stripe sends it again', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  h.ledger.hooks.failNext = new Error('Synthetic temporary database failure');
+  const failed = await send(h, 'refund.failed', refund('re_1', 'cs_a', 5_000, { status: 'failed' }));
+  assert.ok(failed.statusCode >= 500, String(failed.statusCode));
+  assert.equal((await send(h, 'refund.failed', refund('re_1', 'cs_a', 5_000, { status: 'failed' }))).statusCode, 200);
+  assert.equal(rows(h, 'failed#', 'pi#pi_cs_a').length, 1);
+});
+
+// ---- Checks on what an event is about (review M-g) ----
+
+test('a dispute in another currency is never converted: nothing is suspended or deducted, and a known payment is flagged', async () => {
+  const h = setup();
+  session(h, 'cs_a', 50); await paid(h, 'cs_a');
+  assert.equal((await send(h, 'charge.dispute.created', dispute('dp_1', 'cs_a', 5_000, 'needs_response', { currency: 'usd' }))).statusCode, 200);
+  assert.equal((await send(h, 'charge.dispute.closed', dispute('dp_1', 'cs_a', 5_000, 'lost', { currency: 'usd' }))).statusCode, 200);
+  const current = await state(h);
+  assert.deepEqual([current.disputes, current.lots[0].remainingMicros, current.lots[0].refundedCents, current.debtMicros], [[], 6_410_256, 0, 0]);
+  assert.deepEqual([rows(h, 'd#'), rows(h, 'r#'), rows(h, 'n#')], [[], [], []]);
+  // One flag per event; two events in the same millisecond share a row.
+  const raised = flags(h);
+  assert.ok(raised.length === 1 || raised.length === 2, String(raised.length));
+  for (const row of raised) assert.deepEqual([row.kind, row.ref, row.userId, row.details], ['currency_mismatch', 'dp_1', 'user_fixture', { disputeId: 'dp_1', lotId: 'cs_a', currency: 'usd', amount: 5_000 }]);
+  // On a payment JARVIS has no lot for, it is another product's dispute: nothing is kept at all.
+  const other = setup();
+  await send(other, 'charge.dispute.created', dispute('dp_2', 'cs_none', 5_000, 'needs_response', { currency: 'usd' }));
+  assert.deepEqual(other.ledger.all(TABLE), []);
+});
+
+test('only a session marked as a JARVIS top-up creates credit: a JARVIS payment of another kind, or none, creates nothing even when everything else matches', async () => {
+  for (const metadata of [
+    { project: 'jarvis', kind: 'gift', userId: 'user_fixture', pack: '50', rate: '7.8000' },
+    { project: 'jarvis', userId: 'user_fixture', pack: '50', rate: '7.8000' },
+    { project: 'jarvis', kind: 'TOPUP', userId: 'user_fixture' },
+    { project: 'other', kind: 'topup', userId: 'user_fixture' },
+  ]) {
+    const h = setup();
+    session(h, 'cs_a', 50, { metadata });
+    assert.equal((await paid(h, 'cs_a')).statusCode, 200);
+    assert.deepEqual(h.ledger.all(TABLE), [], JSON.stringify(metadata));
+  }
+});
+
 // ---- A change too large for one database transaction (review M-i) ----
 
 test('a refund that would have to take credit from more lots than one transaction can write changes nothing, is flagged for the founder and is acknowledged', async () => {

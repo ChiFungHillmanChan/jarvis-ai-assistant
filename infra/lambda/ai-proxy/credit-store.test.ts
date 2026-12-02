@@ -5,7 +5,7 @@ import { createFakeDynamo } from '../../test-support/fake-dynamo.cjs';
 
 const {
   CreditBusyError, CreditTooLargeError, CreditWriteRejectedError, DUE_INDEX, MAX_TRANSACTION_ITEMS, PENDING_TTL_DAYS, applyRefund, clearPending, closeDispute,
-  expireLots, expiredLots, failRefund, findLot, holdPending, loadState, markRefundFailed, mutate, openDispute, pendingFor, putFlag, readHistory,
+  expireLots, expiredLots, failRefund, findLot, holdPending, loadState, markRefundFailed, mutate, mutationItems, openDispute, pendingFor, putFlag, readHistory,
   readNotices, readRefund, recordPurchase, releaseCredit, reservationsBefore, reserveCredit, settleCredit, sweepReservation,
 } = loadTs('lambda/ai-proxy/credit-store.ts');
 const { EMPTY_STATE, STALE_RESERVATION_MS, spendableMicros } = loadTs('lambda/ai-proxy/credits.ts');
@@ -420,6 +420,73 @@ test('an event is held for its lot only when the lot is really absent; any other
   await assert.rejects(holdPending(store, 'pi_cs_a', pending, now), { name: 'TransactionCanceledException' });
   assert.deepEqual(db.all(TABLE), []);
   assert.equal(await holdPending(store, 'pi_cs_a', pending, now), true);
+});
+
+// ---- Each row's own condition, when the account version check passes (review M-h) ----
+// Each test changes a row behind the plan without touching the account version, as a stale read or a write
+// outside the ledger code would. The account check then passes, and only the row's own condition can refuse.
+
+const refused = (index: number, op: string) => (error: any) =>
+  error instanceof CreditWriteRejectedError && JSON.stringify(error.items) === JSON.stringify([{ index, op, table: TABLE, code: 'ConditionalCheckFailed', extra: false }]);
+
+test('the first write for a user requires that the account row is new: an account that appeared meanwhile is read again, never overwritten', async () => {
+  const { db, store } = setup();
+  // The user has no rows when the plan is made. Before the write, an account with a debt appears.
+  behindThePlan(db, () => db.seed(TABLE, { pk: 'user#u1', sk: 'a#acct', userId: 'u1', version: 5, debtMicros: 1_000_000, disputes: [] }));
+  assert.equal(await recordPurchase(store, 'u1', purchase('cs_a', 50), now), true);
+  assert.equal(transacts(db), 2);
+  const state = await loadState(store, 'u1');
+  // The purchase was planned again on the real account: the debt was paid from it, not wiped.
+  assert.deepEqual([state.version, state.debtMicros, state.lots[0].remainingMicros, state.lots[0].debtPaidMicros], [6, 0, 5_410_256, 1_000_000]);
+  assert.equal(mutationItems(TABLE, 'u1', 0, { debtMicros: 0, disputes: [], lots: [], createdLot: null, reserve: null, release: [], history: [], notices: [], flags: [], refund: null, refundFailed: null, dispute: null })[0].Put.ConditionExpression, 'attribute_not_exists(pk)');
+});
+
+test('a new lot requires that no lot row with its id exists', async () => {
+  const { db, store } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  const existing = { pk: 'user#u1', sk: 'a#lot#cs_b', userId: 'u1', lotId: 'cs_b', remainingMicros: 77 };
+  behindThePlan(db, () => db.seed(TABLE, existing));
+  await assert.rejects(recordPurchase(store, 'u1', purchase('cs_b', 100), later(1_000)), refused(1, 'Put'));
+  assert.equal(transacts(db), 2);
+  assert.deepEqual(db.item(TABLE, { pk: 'user#u1', sk: 'a#lot#cs_b' }), existing, 'the row that was there is not overwritten');
+  assert.deepEqual([db.item(TABLE, { pk: 'user#u1', sk: 'a#acct' }).version, rowsOf(db, 'h#').length], [1, 1]);
+});
+
+test('a refund requires that no record of it exists: a record a stale read missed stops the second deduction', async () => {
+  const { db, store } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  behindThePlan(db, () => db.seed(TABLE, { pk: 'user#u1', sk: 'r#re_1', userId: 'u1', refundId: 're_1', kind: 'refund' }));
+  const before = transacts(db);
+  await assert.rejects(applyRefund(store, 'u1', { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000 }, later(1_000)), (error: any) => error instanceof CreditWriteRejectedError && error.items.length === 1 && error.items[0].op === 'Put' && error.items[0].code === 'ConditionalCheckFailed' && error.items[0].extra === false);
+  assert.equal(transacts(db) - before, 1);
+  const state = await loadState(store, 'u1');
+  assert.deepEqual([state.lots[0].remainingMicros, state.lots[0].refundedCents, state.version], [6_410_256, 0, 1]);
+  // The next delivery reads the record and deducts nothing.
+  assert.equal(await applyRefund(store, 'u1', { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 2_000 }, later(2_000)), false);
+  assert.equal((await loadState(store, 'u1')).lots[0].remainingMicros, 6_410_256);
+});
+
+test('a hold requires that no hold row for the request exists', async () => {
+  const { db, store } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  const existing = { pk: 'user#u1', sk: 'a#res#r1', userId: 'u1', requestId: 'r1', createdAt: now.toISOString(), periodKey: 'm', allowanceMicros: 0, holds: [{ lotId: 'cs_a', micros: 9 }], totalMicros: 9, workload: 'chat', modelId: 'm', requestBytes: 1, maxTokens: 1, appVersion: null };
+  behindThePlan(db, () => db.seed(TABLE, existing));
+  await assert.rejects(reserveCredit(store, 'u1', request(), later(1_000)), refused(1, 'Put'));
+  assert.deepEqual(db.item(TABLE, { pk: 'user#u1', sk: 'a#res#r1' }), existing, 'the hold that was there is not replaced');
+});
+
+test('releasing a hold requires that its row is still there: a hold that vanished is never settled into a debit', async () => {
+  const { db, store } = setup();
+  await recordPurchase(store, 'u1', purchase('cs_a', 50), now);
+  await reserveCredit(store, 'u1', request({ lotMicros: 500_000 }), now);
+  behindThePlan(db, () => { db.delete({ TableName: TABLE, Key: { pk: 'user#u1', sk: 'a#res#r1' } }); });
+  // Writes: the account, the debited lot, then the removal of the hold.
+  await assert.rejects(settleCredit(store, 'u1', 'r1', 200_000, later(1_000), noExtra), refused(2, 'Delete'));
+  assert.equal((await loadState(store, 'u1')).lots[0].remainingMicros, 6_410_256, 'nothing was debited for a hold that no longer exists');
+  // The same for a plain release.
+  await reserveCredit(store, 'u1', request({ requestId: 'r2', lotMicros: 500_000 }), later(2_000));
+  behindThePlan(db, () => { db.delete({ TableName: TABLE, Key: { pk: 'user#u1', sk: 'a#res#r2' } }); });
+  await assert.rejects(releaseCredit(store, 'u1', 'r2', later(3_000)), refused(1, 'Delete'));
 });
 
 // ---- A failed refund that was never applied (review I4) ----

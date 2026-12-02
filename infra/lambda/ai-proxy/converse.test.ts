@@ -1097,20 +1097,77 @@ test('a settlement whose first attempt was written but not acknowledged is not w
   assert.equal(calls.logs[0].meterFailed, false);
 });
 
-test('a failure after the model was opened keeps the hold: AWS may have billed, so the sweep resolves it', async () => {
+test('a failure after the model was opened keeps the hold: AWS may have billed, so the hold is never given back and the sweep resolves it', async () => {
   const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
   let opened = false;
+  let failed = false;
+  let releases = 0;
   const { deps, calls } = fakeDeps({
-    ...TOPUP_ONLY, credits: fixture.credits,
+    ...TOPUP_ONLY,
+    // Giving the hold back works: if the proxy asked for it, the hold would be gone.
+    credits: { ...fixture.credits, release: async (...args: any[]) => { releases++; return (fixture.credits.release as any)(...args); } },
     openStream: async () => { opened = true; return from([text('答案'), stop('end_turn'), usage(1000, 500)]); },
-    // The clock fails once the reply has been relayed, before anything is written.
-    now: () => { if (opened) throw new Error('SECRET-CLOCK'); return now; },
+    // One failure, once the reply has been relayed and before anything is written. Everything after it works.
+    now: () => { if (opened && !failed) { failed = true; throw new Error('SECRET-CLOCK'); } return now; },
+  });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink).catch(() => {});
+  assert.equal(failed, true, 'the failure really happened after the model was opened');
+  assert.equal(out.events[0].type, 'delta', 'the reply was being served');
+  assert.equal(releases, 0, 'the hold was not given back');
+  assert.deepEqual(fixture.holds().map((row: any) => [row.requestId, row.totalMicros]), [[ID, MAX_COST]]);
+  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256);
+  assert.deepEqual(fixture.db.all('usage'), []);
+  assert.ok(!JSON.stringify(calls.logs).includes('SECRET'));
+});
+
+test('a request the model could not be opened for gives its hold back, since nothing can have been billed', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  let releases = 0;
+  let heldAtOpen = 0;
+  const { deps } = fakeDeps({
+    ...TOPUP_ONLY,
+    credits: { ...fixture.credits, release: async (...args: any[]) => { releases++; return (fixture.credits.release as any)(...args); } },
+    openStream: async () => { heldAtOpen = fixture.holds().length; throw new Error('model down'); },
+  });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 502);
+  assert.deepEqual([heldAtOpen, releases, fixture.holds(), fixture.lot('cs_a').remainingMicros], [1, 1, [], 6_410_256]);
+});
+
+test('the hold records the size of the request, its limit, its model and its period: the sweep charges a stale hold from these', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  let held: any = null;
+  const { deps } = fakeDeps({
+    ...TOPUP_ONLY, credits: fixture.credits,
+    openStream: async () => { [held] = fixture.holds(); return from([text('答案'), stop('end_turn'), usage(1000, 500)]); },
   });
   const { sink } = fakeSink();
-  await converse(deps, caller, body(), sink).catch(() => {});
-  assert.deepEqual(fixture.holds().map((row: any) => row.totalMicros), [MAX_COST]);
-  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256);
-  assert.ok(!JSON.stringify(calls.logs).includes('SECRET'));
+  await converse(deps, caller, body(), sink);
+  const bytes = Buffer.byteLength(body());
+  assert.ok(bytes > 0);
+  assert.deepEqual(
+    [held.requestBytes, held.maxTokens, held.modelId, held.workload, held.periodKey, held.allowanceMicros, held.appVersion, held.createdAt],
+    [bytes, 2048, 'qwen.qwen3-32b-v1:0', 'chat', 'm2026-11', 0, '0.6.0', now.toISOString()],
+  );
+  // The row reads back as the reservation the sweep works from (maintenance.test.ts pins the charge it makes from it).
+  const [reservation] = creditStore.stateFromRows([held]).reservations;
+  assert.deepEqual([reservation.requestBytes, reservation.maxTokens, reservation.modelId, reservation.totalMicros], [bytes, 2048, 'qwen.qwen3-32b-v1:0', MAX_COST]);
+});
+
+test('the HK$ rate of a period is fixed by the first request that uses it: a later change of the rate does not move it', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  const run = async (hkdPerUsdE4: number, requestId: string) => {
+    const { deps } = fakeDeps({ ...TOPUP_ONLY, loadConfig: async () => ({ ...NO_TRIALS, hkdPerUsdE4 }), credits: fixture.credits });
+    const { out, sink } = fakeSink();
+    await converse(deps, caller, body({ requestId }), sink);
+    assert.equal(out.status, 200);
+  };
+  await run(78_000, ID);
+  await run(77_500, ID.replace(/.$/, ID.endsWith('0') ? '1' : '0'));
+  const period = fixture.db.item('period', { userId: 'u1', periodKey: 'm2026-11' });
+  assert.deepEqual([period.requests, period.hkdRateE4], [2, 78_000]);
 });
 
 test('the credit table and the usage row never hold content from the request or the reply', async (t) => {

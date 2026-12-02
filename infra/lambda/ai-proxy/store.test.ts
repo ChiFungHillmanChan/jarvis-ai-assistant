@@ -195,3 +195,113 @@ test('the proxy reads grants eventually consistent on every request and strongly
     ['PutCommand', 'grants', { userId: 'u1', grantId: 'auto-trial' }],
   ]);
 });
+
+// ---- The proxy's own wiring of top-up credit (review I6, M-e) ----
+
+const { createFakeDynamo } = require('../../test-support/fake-dynamo.cjs');
+const ROUTES: Record<string, string> = { GetCommand: 'get', QueryCommand: 'query', PutCommand: 'put', DeleteCommand: 'delete', UpdateCommand: 'update', TransactWriteCommand: 'transact' };
+const ENV = { AI_LIMITS_TABLE: 'lim', AI_USAGE_TABLE: 'usage', AI_PERIOD_TABLE: 'period', AI_GRANTS_TABLE: 'grants', AI_CONFIG_TABLE: 'config', USER_META_TABLE: 'meta', AI_CREDITS_TABLE: 'credits', ENV: 'test' };
+const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
+
+/** createDeps as the Lambda builds it, with the DynamoDB client replaced by in-memory tables. */
+function wired(t: any, db = createFakeDynamo({
+  credits: { key: ['pk', 'sk'], indexes: { 'due-index': ['due', 'dueAt'] } }, usage: { key: ['userId', 'sk'] }, period: { key: ['userId', 'periodKey'] }, config: { key: ['config'] },
+})) {
+  const { DynamoDBDocumentClient } = require('@aws-sdk/lib-dynamodb');
+  t.mock.method(DynamoDBDocumentClient, 'from', () => ({ send: (command: any) => db[ROUTES[command.constructor.name]](command.input) }));
+  const deps = createDeps(ENV);
+  t.mock.restoreAll();
+  return { db, deps };
+}
+
+const AT = new Date('2026-11-15T04:00:00.000Z');
+const lotRow = (lotId: string, remainingMicros: number) => ({
+  pk: 'user#u1', sk: `a#lot#${lotId}`, userId: 'u1', lotId, paymentIntentId: `pi_${lotId}`, hkdPaidCents: 5_000, rateE4: 78_000, usdMicros: 6_410_256, remainingMicros,
+  refundedCents: 0, refundedMicros: 0, expiredMicros: 0, expiredReturnedMicros: 0, debtPaidMicros: 0, purchasedAt: '2026-11-01T00:00:00.000Z', expiresAt: '2027-11-01T00:00:00.000Z', due: 'lot', dueAt: '2027-11-01T00:00:00.000Z',
+});
+const hold = (requestId: string, over: Record<string, unknown> = {}) => ({ requestId, periodKey: 'm2026-11', allowanceMicros: 0, lotMicros: 100_000, exact: true, workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', requestBytes: 900, maxTokens: 2048, appVersion: '0.6.0', ...over });
+const record = (requestId: string, billedMicros: number, over: Record<string, unknown> = {}) => ({
+  userId: 'u1', requestId, ts: AT.toISOString(), periodKey: 'm2026-11', workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', region: 'ap-northeast-1',
+  inputTokens: 1000, outputTokens: 500, costMicros: Math.ceil(billedMicros / 2), billedMicros, status: 'ok', latencyMs: 12, appVersion: '0.6.0', ...over,
+});
+
+test('the proxy as wired charges a request its real cost: the lot falls by what was billed, the rest of the hold is freed, and the usage row and the period say the same', async (t) => {
+  const { db, deps } = wired(t);
+  db.seed('credits', { pk: 'user#u1', sk: 'a#acct', userId: 'u1', version: 1, debtMicros: 0, disputes: [] });
+  db.seed('credits', lotRow('cs_a', 6_410_256));
+  assert.equal((await deps.credits.load('u1')).lots[0].remainingMicros, 6_410_256);
+  const reserved = await deps.credits.reserve('u1', hold('r1'), AT);
+  assert.deepEqual([reserved.ok, reserved.reservation.totalMicros], [true, 100_000]);
+  assert.equal(db.all('credits').filter((row: any) => row.sk === 'a#res#r1').length, 1);
+
+  const split = await deps.credits.settle(record('r1', 1_090), 78_000, AT);
+  assert.deepEqual(split, { allowanceMicros: 0, topupMicros: 1_090, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 1_090 }] });
+  const state = await deps.credits.load('u1');
+  assert.deepEqual([state.lots[0].remainingMicros, state.reservations], [6_410_256 - 1_090, []]);
+  const { expiresAt, ...row } = db.item('usage', { userId: 'u1', sk: `${AT.toISOString()}#r1` });
+  assert.deepEqual(row, {
+    userId: 'u1', sk: `${AT.toISOString()}#r1`, requestId: 'r1', ts: AT.toISOString(), periodKey: 'm2026-11', workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', region: 'ap-northeast-1',
+    inputTokens: 1000, outputTokens: 500, costMicros: 545, billedMicros: 1_090, status: 'ok', latencyMs: 12, appVersion: '0.6.0',
+    allowanceMicros: 0, topupMicros: 1_090, unfundedMicros: 0, debtMicros: 0, estimated: false,
+  });
+  assert.ok(Number.isSafeInteger(expiresAt));
+  assert.deepEqual(db.item('period', { userId: 'u1', periodKey: 'm2026-11' }), {
+    userId: 'u1', periodKey: 'm2026-11', billedMicros: 0, topupMicros: 1_090, unfundedMicros: 0, debtMicros: 0, costMicros: 545, requests: 1, billed_chat: 1_090, requests_chat: 1,
+    updatedAt: AT.toISOString(), hkdRateE4: 78_000,
+  });
+  // The same settlement again finds no hold and writes nothing.
+  assert.equal(await deps.credits.settle(record('r1', 1_090), 78_000, AT), null);
+  assert.equal((await deps.credits.load('u1')).lots[0].remainingMicros, 6_410_256 - 1_090);
+  assert.equal(db.all('usage').length, 1);
+
+  // A dearer request, part of it on the allowance: each amount lands where it belongs.
+  await deps.credits.reserve('u1', hold('r2', { allowanceMicros: 300, exact: false }), AT);
+  assert.deepEqual(await deps.credits.settle(record('r2', 50_300), 77_500, AT), { allowanceMicros: 300, topupMicros: 50_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_a', micros: 50_000 }] });
+  assert.equal((await deps.credits.load('u1')).lots[0].remainingMicros, 6_410_256 - 1_090 - 50_000);
+  const period = db.item('period', { userId: 'u1', periodKey: 'm2026-11' });
+  assert.deepEqual([period.billedMicros, period.topupMicros, period.requests, period.billed_chat], [300, 51_090, 2, 51_390]);
+  // The period keeps the HK$ rate of its first request, though this one was settled at another.
+  assert.equal(period.hkdRateE4, 78_000);
+
+  // A hold given back unused costs nothing.
+  await deps.credits.reserve('u1', hold('r3'), AT);
+  await deps.credits.release('u1', 'r3', AT);
+  const after = await deps.credits.load('u1');
+  assert.deepEqual([after.lots[0].remainingMicros, after.reservations], [6_410_256 - 1_090 - 50_000, []]);
+  assert.equal(db.all('usage').length, 2);
+});
+
+test('the proxy as wired records a debt for cost whose held credit was refunded meanwhile, on the usage row and the period', async (t) => {
+  const { db, deps } = wired(t);
+  db.seed('credits', { pk: 'user#u1', sk: 'a#acct', userId: 'u1', version: 1, debtMicros: 0, disputes: [] });
+  db.seed('credits', lotRow('cs_a', 6_410_256));
+  await deps.credits.reserve('u1', hold('r1'), AT);
+  const creditStore = loadTs('lambda/ai-proxy/credit-store.ts');
+  await creditStore.applyRefund({ db, table: 'credits', sleep: async () => {} }, 'u1', { refundId: 're_1', kind: 'refund', lotId: 'cs_a', hkdCents: 5_000 }, AT);
+  assert.deepEqual(await deps.credits.settle(record('r1', 5_000), 78_000, AT), { allowanceMicros: 0, topupMicros: 0, unfundedMicros: 0, debtMicros: 5_000, lots: [] });
+  const state = await deps.credits.load('u1');
+  assert.deepEqual([state.lots[0].remainingMicros, state.debtMicros, state.reservations], [0, 5_000, []]);
+  const row = db.item('usage', { userId: 'u1', sk: `${AT.toISOString()}#r1` });
+  assert.deepEqual([row.billedMicros, row.allowanceMicros, row.topupMicros, row.unfundedMicros, row.debtMicros], [5_000, 0, 0, 0, 5_000]);
+  const period = db.item('period', { userId: 'u1', periodKey: 'm2026-11' });
+  assert.deepEqual([period.billedMicros, period.topupMicros, period.debtMicros, period.billed_chat], [0, 0, 5_000, 5_000]);
+  assert.deepEqual(db.all('credits').filter((r: any) => r.pk === 'user#u1' && /^[hn]#/.test(r.sk) && r.ref === 'r1').map((r: any) => [r.sk[0], r.kind, r.usdMicros ?? r.debtMicros]), [['h', 'debt', 5_000], ['n', 'debt', 5_000]]);
+});
+
+test('the allowance meter as wired fixes a period\'s HK$ rate at its first request: a later change of the setting does not move it', async (t) => {
+  const { db, deps } = wired(t);
+  await deps.meter(record('r1', 1_090));
+  assert.equal(db.item('period', { userId: 'u1', periodKey: 'm2026-11' }).hkdRateE4, DEFAULT_CONFIG.hkdPerUsdE4);
+  // The setting changes. A new instance reads it at once.
+  db.seed('config', { config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, hkdPerUsdE4: 77_500 }) });
+  const later = wired(t, db).deps;
+  assert.equal((await later.loadConfig()).hkdPerUsdE4, 77_500, 'the new rate is in force');
+  await later.meter(record('r2', 1_090));
+  await later.meter(record('r3', 1_090, { periodKey: 'm2026-12' }));
+  const period = db.item('period', { userId: 'u1', periodKey: 'm2026-11' });
+  assert.deepEqual([period.requests, period.billedMicros, period.hkdRateE4], [2, 2_180, 78_000]);
+  assert.equal(db.item('period', { userId: 'u1', periodKey: 'm2026-12' }).hkdRateE4, 77_500, 'a period first used after the change takes the new rate');
+  // The same record again is refused whole: the period is not counted twice.
+  await assert.rejects(later.meter(record('r2', 1_090)), { name: 'TransactionCanceledException' });
+  assert.equal(db.item('period', { userId: 'u1', periodKey: 'm2026-11' }).requests, 2);
+});
