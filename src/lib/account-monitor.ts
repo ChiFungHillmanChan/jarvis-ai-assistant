@@ -4,12 +4,20 @@ export const PAYMENT_WAIT_MS = 120_000;
 export const PAYMENT_POLL_MS = 5_000;
 export type PaymentState = 'waiting' | 'confirmed' | 'unconfirmed' | null;
 
-/** Bounded payment checks. Only /me can confirm the account's paid tier. */
+const paidTier = (status: AccountStatus) => status.tier === 'pro' || status.tier === 'team';
+
+/**
+ * Bounded payment checks. Only /me can confirm the account's paid tier.
+ * `confirmed` says what a payment being waited for looks like once the
+ * server has it; without it, a paid tier. A top-up is confirmed by its
+ * credit instead.
+ */
 export function createAccountMonitor(options: {
   fetchStatus: (force: boolean) => Promise<AccountStatus>;
   onStatus: (status: AccountStatus) => void;
   onPayment: (state: PaymentState) => void;
   onError: (error: unknown) => void;
+  confirmed?: (status: AccountStatus) => boolean;
   now?: () => number;
   schedule?: (run: () => void, delay: number) => () => void;
 }) {
@@ -44,7 +52,7 @@ export function createAccountMonitor(options: {
         if (disposed || current !== generation) return;
         options.onStatus(status);
         if (waiting && (now() >= deadline || !status.signed_in)) finish('unconfirmed');
-        else if (waiting && (status.tier === 'pro' || status.tier === 'team')) finish('confirmed');
+        else if (waiting && (options.confirmed ?? paidTier)(status)) finish('confirmed');
       } catch (error) {
         if (!disposed && current === generation) options.onError(error);
       } finally {
