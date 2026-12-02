@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { MAIN_PATH_MAX_INPUT_USD, cheapestFor, jarvisAiAvailable, mainPathModels, needsChainConfirm } from '../src/settings/ai-choice.ts';
 import { PROVIDER_GUIDES, guideFor } from '../src/settings/ai/providerGuides.ts';
 import { AWS_REGIONS } from '../src/lib/aws-regions.ts';
-import type { AiModelCatalog, CloudModel, SetupChoice } from '../src/lib/ai-models.ts';
+import type { CloudModel, SetupChoice } from '../src/lib/ai-models.ts';
 import type { ProviderChainEntry } from '../src/lib/types.ts';
 
 type Status = CloudModel['status'];
