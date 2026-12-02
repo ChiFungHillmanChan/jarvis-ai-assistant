@@ -157,7 +157,8 @@ export default function AccountPanel() {
   return (
     <div className="settings-panel">
       <h2 className="settings-heading">{t("accountSection")}</h2>
-      <p style={styles.hint}>{t("billingByok")}</p>
+      {/* A build with accounts but no paywall sells no subscription. */}
+      {!status.accounts_only && <p style={styles.hint}>{t("billingByok")}</p>}
       {status.signed_in ? (
         <>
           <p style={styles.hint}>{t("signedInAs", { email: status.email ?? "-" })}</p>
@@ -173,7 +174,7 @@ export default function AccountPanel() {
         </>
       ) : (
         <>
-          <p style={styles.hint}>{t("accountSignedOut")}</p>
+          <p style={styles.hint}>{t(status.accounts_only ? "accountSignedOutJarvisAi" : "accountSignedOut")}</p>
           <div style={styles.row}>
             <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void signIn("google")}>{t("signInGoogle")}</button>
             <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void signIn()}>{t("signInEmail")}</button>

@@ -1,0 +1,98 @@
+// JARVIS AI, the managed service: a signed-in user needs no API key of their
+// own. Everything Settings and first-run setup need of it is here.
+//
+// A build offers it only when it was made with the account settings and the
+// service's address, and the model registry lists it (commands/ai_choice.rs
+// jarvis_ai_status). In the free build `offered` is false and nothing is
+// asked of any server. The credit figures are the server's own (GET /me):
+// nothing here prices a request or keeps a balance.
+import { invoke } from '@tauri-apps/api/core';
+import { chooseAi, type AiChoice } from './ai-choice.ts';
+import { accountChanged, NOT_SIGNED_IN } from './account.ts';
+import { accountSignIn } from './commands.ts';
+
+type Text = (en: string, zh: string) => string;
+
+/** The account's credit as the server reports it, in whole micro-US$. */
+export interface JarvisAiCredit {
+  /** Whether the account may use JARVIS AI now. */
+  entitled: boolean;
+  /** "trial", "pro", "grant_trial", "complimentary", "suspended" or "none". */
+  state: string;
+  used_micros: number;
+  cap_micros: number;
+  /** The service is paused for everyone. */
+  paused: boolean;
+  period_ends_at: string | null;
+}
+
+/** Mirrors commands::ai_choice::JarvisAiStatus. */
+export interface JarvisAiStatus {
+  offered: boolean;
+  signed_in: boolean;
+  /** JARVIS AI is the one AI in use. */
+  in_use: boolean;
+  /** Null when the server has not reported it (signed out, offline). */
+  credit: JarvisAiCredit | null;
+}
+
+/** What every caller shows when the status cannot be read: no JARVIS AI. */
+export const NOT_OFFERED: JarvisAiStatus = { offered: false, signed_in: false, in_use: false, credit: null };
+
+/** JARVIS AI as it stands. `refresh` asks the server for the credit again. */
+export function status(refresh = false): Promise<JarvisAiStatus> {
+  return invoke<JarvisAiStatus>('jarvis_ai_status', { refresh });
+}
+
+/** Whether this build offers JARVIS AI at all. False in the free build, and when the status cannot be read. */
+export async function offered(): Promise<boolean> {
+  try { return (await status()).offered; } catch { return false; }
+}
+
+/**
+ * Signs in when nobody is (the browser opens, as for any JARVIS sign-in),
+ * then makes JARVIS AI the one AI in use. `use` is how the caller saves a
+ * choice: by default choose_ai, which sends one short test request first, so
+ * an account that may not use the service is told before anything is saved.
+ * Rejects with what went wrong; a cancelled sign-in rejects with
+ * SIGN_IN_CANCELLED (lib/account.ts).
+ */
+export async function signInAndUse(provider?: 'google', use: (choice: AiChoice) => Promise<unknown> = chooseAi): Promise<void> {
+  const now = await status();
+  if (!now.offered) throw new Error('JARVIS AI is not available in this build.');
+  if (!now.signed_in) {
+    const account = await accountSignIn(provider);
+    accountChanged(account);
+    if (!account.signed_in) throw NOT_SIGNED_IN;
+  }
+  await use({ provider: 'jarvis_ai' });
+}
+
+/** Micro-US$ as "US$1.50": the server's figure, to the cent. */
+function dollars(micros: number): string {
+  return `US$${(Math.max(0, micros) / 1_000_000).toFixed(2)}`;
+}
+
+/**
+ * The one line about the account's credit, from the server's figures only;
+ * empty when it reported none. The server stops the service once what was
+ * used reaches the limit, so what is left is the difference.
+ */
+export function creditLine(credit: JarvisAiCredit | null, text: Text): string {
+  if (!credit) return '';
+  if (credit.paused) return text('JARVIS AI is paused for now.', 'JARVIS AI 目前暫停服務。');
+  if (credit.state === 'suspended') return text('JARVIS AI is suspended on this account.', '這個帳戶的 JARVIS AI 已被暫停。');
+  if (!credit.entitled) return text('This account cannot use JARVIS AI yet.', '這個帳戶暫時未能使用 JARVIS AI。');
+  if (!(credit.cap_micros > 0)) return '';
+  const left = credit.cap_micros - credit.used_micros;
+  if (left <= 0) return text('Your JARVIS AI credit is used up.', '你的 JARVIS AI 額度已用完。');
+  return text(`${dollars(left)} of ${dollars(credit.cap_micros)} JARVIS AI credit left.`, `JARVIS AI 額度尚餘 ${dollars(left)}（共 ${dollars(credit.cap_micros)}）。`);
+}
+
+/** What using JARVIS AI sends where, said once before it is first used. */
+export function disclosure(text: Text): string {
+  return text(
+    'With JARVIS AI, your requests pass through JARVIS\'s server to AWS Bedrock; their content is not stored, and only usage figures are kept.',
+    '使用 JARVIS AI 時，你的請求會經 JARVIS 的伺服器傳送至 AWS Bedrock；內容不會被儲存，只會保留用量數字。',
+  );
+}

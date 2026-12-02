@@ -66,11 +66,10 @@ test('the provider order is only asked to confirm when there is more than one en
   assert.equal(needsChainConfirm([entry(0), entry(1)]), true);
 });
 
-test('JARVIS AI is available only when the registry offers it in setup', () => {
-  const choice = (id: string): SetupChoice => ({ id, name: { en: id, 'zh-HK': id }, hint: { en: '', 'zh-HK': '' }, key_page: null, model: 'optional' });
-  const catalog = (setup: SetupChoice[]) => ({ setup }) as AiModelCatalog;
-  assert.equal(jarvisAiAvailable(catalog([choice('openai')])), false);
-  assert.equal(jarvisAiAvailable(catalog([choice('openai'), choice('jarvis_ai')])), true);
+test('JARVIS AI is available only when the build offers it', () => {
+  assert.equal(jarvisAiAvailable(null), false);
+  assert.equal(jarvisAiAvailable({ offered: false }), false);
+  assert.equal(jarvisAiAvailable({ offered: true }), true);
 });
 
 test('the Gemini guide follows the spec: 4 steps, billing warned plainly', () => {

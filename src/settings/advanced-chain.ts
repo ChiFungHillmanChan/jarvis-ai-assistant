@@ -56,6 +56,7 @@ export function chainLabel(entry: ProviderChainEntry, catalog: AiModelCatalog | 
     case 'claude': return `Claude (${model})`;
     case 'openai': return `${entry.base_url ? serviceLabel(catalog, entry.base_url) : 'OpenAI'} (${model})`;
     case 'bedrock': return `Bedrock (${model})`;
+    case 'jarvis_ai': return 'JARVIS AI';
     default: return entry.provider_type;
   }
 }

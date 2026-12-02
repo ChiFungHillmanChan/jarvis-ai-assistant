@@ -1,8 +1,8 @@
-import { useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useUiLocale } from '../../i18n';
 import { useAiModels } from '../../lib/ai-models';
 import { chooseAi, type CurrentAi } from '../../lib/ai-choice';
-import { localized } from '../../lib/ai-catalog';
+import { NOT_OFFERED, status as jarvisAiStatus, type JarvisAiStatus } from '../../lib/jarvis-ai-service';
 import { confirmAction } from '../../components/ConfirmDialog';
 import ConsentCard from '../../components/ConsentCard';
 import { chosenNotice, useAiConsent } from '../../components/ChooseAi';
@@ -13,6 +13,7 @@ import { useProviderChain } from '../hooks/useProviderChain';
 import { useSettingsDialog } from '../SettingsContext';
 import { useSettingsLocalSetup } from '../LocalSetupContext';
 import GeminiCard from '../ai/GeminiCard';
+import JarvisAiCard from '../ai/JarvisAiCard';
 import LocalCard from '../ai/LocalCard';
 import OtherServiceCard from '../ai/OtherServiceCard';
 import { CANCELLED, type TestAndUse } from '../ai/save';
@@ -51,6 +52,10 @@ export default function YourAi() {
   const [picked, setPicked] = useState<Card | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  // JARVIS AI as this build offers it; a status that cannot be read is no offer.
+  const [jarvisAi, setJarvisAi] = useState<JarvisAiStatus | null>(null);
+  const reloadJarvisAi = useCallback(() => { void jarvisAiStatus(true).then(setJarvisAi, () => setJarvisAi(NOT_OFFERED)); }, []);
+  useEffect(reloadJarvisAi, [reloadJarvisAi]);
   const running = useRef(false);
   const cards = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -75,14 +80,13 @@ export default function YourAi() {
       {text('Could not load your AI settings.', '無法載入 AI 設定。')} <Button kind="quiet" onClick={reload}>{text('Retry', '重試')}</Button>
     </p>;
   }
-  if (!ready || !catalog) return <p className="ui-hint" role="status">{text('Loading settings…', '正在載入設定…')}</p>;
+  if (!ready || !catalog || !jarvisAi) return <p className="ui-hint" role="status">{text('Loading settings…', '正在載入設定…')}</p>;
 
-  const jarvis = jarvisAiAvailable(catalog);
-  const jarvisChoice = catalog.setup.find(choice => choice.id === 'jarvis_ai');
+  const jarvis = jarvisAiAvailable(jarvisAi);
   const unavailable = local.probe ? localUnavailable(local.probe) : null;
   const sortCost = sortCostPer1000(geminiEffectiveModel(catalog, current?.provider === 'gemini' ? current.model : null), catalog);
   const faces: Face[] = [
-    ...(jarvis && jarvisChoice ? [{ id: 'jarvis' as const, name: localized(jarvisChoice.name, text), blurb: localized(jarvisChoice.hint, text), cost: '' }] : []),
+    ...(jarvis ? [{ id: 'jarvis' as const, name: 'JARVIS AI', blurb: text('No API key needed. Sign in and JARVIS answers with its own AI service.', '無須 API 密鑰。登入後，JARVIS 會以自家的 AI 服務回覆你。'), cost: '' }] : []),
     { id: 'gemini', name: 'Google Gemini', blurb: text('Best for most people. Fast, and handles English and Chinese mail well.', '適合大多數人。速度快，能妥善處理中英文郵件。'),
       cost: sortCost ? text(`About US$${sortCost} to sort 1,000 emails`, `整理 1,000 封郵件約 US$${sortCost}`) : '' },
     { id: 'local', name: text('On this Mac', '在此 Mac 上'), blurb: text('Free and private. Nothing leaves your Mac, but replies are slower.', '免費且私密。資料不會離開你的 Mac，但回覆較慢。'),
@@ -120,7 +124,7 @@ export default function YourAi() {
       ))}
     </div>
 
-    {card === 'jarvis' && jarvisChoice && <div className="settings-ai-detail"><p className="ui-hint">{localized(jarvisChoice.hint, text)}</p></div>}
+    {card === 'jarvis' && jarvis && <JarvisAiCard status={jarvisAi} busy={busy} onTestAndUse={testAndUse} onChanged={reloadJarvisAi} />}
     {card === 'gemini' && <GeminiCard catalog={catalog} models={mainPathModels(catalog.cloud, 'gemini')} current={current} busy={busy} onTestAndUse={testAndUse} />}
     {card === 'local' && <LocalCard setup={local} blocked={localBlocked} unavailable={unavailable} current={current} busy={busy} onTestAndUse={testAndUse} />}
     {card === 'other' && <OtherServiceCard catalog={catalog} current={current} busy={busy} onTestAndUse={testAndUse} />}
