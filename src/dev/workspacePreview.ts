@@ -48,9 +48,11 @@ export function installWorkspacePreview() {
   // Add &first-run to the URL for the quick setup, with no AI chosen yet.
   const firstRun = homeFlags.has('first-run');
   // Add &jarvis for the JARVIS AI option, where the sign-in and its test succeed; &jarvis=refused for an
-  // account the service refuses, &jarvis=unavailable for one it has nothing for. No server is asked.
+  // account the service refuses, &jarvis=unavailable for one it has nothing for, &jarvis=unfinished for a
+  // sign-in the browser never finishes. Cancel sign-in ends the wait. No server is asked.
   const jarvisAi = homeFlags.get('jarvis');
   let jarvisAiSignedIn = false;
+  let endSignIn: (() => void) | null = null;
   const localDay = (iso: string) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
   const homeBrief = { date: shift(0), shown_at: day + ' 08:30:00', trigger: 'scheduled', local: [now.toDateString(), 'Meetings: 4 today', '  09:30　Standup', '  11:00　Evoke pilot check-in', 'Tasks: 1 overdue, 1 due today', 'Mail: 3 unread'].join('\n'), summary: 'Four meetings today. **Reply to Jordan about the quote** before the onboarding review.', summary_pending: false, summary_error: null };
   // Settings > Voice (Task 14). Nothing is spoken or downloaded.
@@ -114,7 +116,11 @@ export function installWorkspacePreview() {
       case 'check_onboarding_status': return !firstRun;
       case 'account_status': return { available: false, signed_in: false, email: null, tier: null, subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false };
       case 'jarvis_ai_status': return { offered: jarvisAi !== null && !(jarvisAi === 'unavailable' && jarvisAiSignedIn), signed_in: jarvisAiSignedIn, in_use: currentAiValue?.provider === 'jarvis_ai', credit: null };
-      case 'account_sign_in': await new Promise(done => setTimeout(done, 2500)); jarvisAiSignedIn = true; return { available: true, signed_in: true, email: 'alex@example.com', tier: 'free', subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false, trial_days: 0, plan_checked: 'live', accounts_only: true };
+      case 'account_sign_in':
+        // The backend ends a cancelled sign-in and one it gave up waiting for the same way.
+        await new Promise<void>((done, cancelled) => { const wait = setTimeout(jarvisAi === 'unfinished' ? () => cancelled('sign_in_cancelled') : done, 2500); endSignIn = () => { clearTimeout(wait); cancelled('sign_in_cancelled'); }; }).finally(() => { endSignIn = null; });
+        jarvisAiSignedIn = true; return { available: true, signed_in: true, email: 'alex@example.com', tier: 'free', subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false, trial_days: 0, plan_checked: 'live', accounts_only: true };
+      case 'account_cancel_sign_in': endSignIn?.(); return null;
       case 'get_settings': return { values: { ai_provider: 'gemini_primary', google_email: 'alex@example.com', ...saved, ...(firstRun ? { onboarding_intro_complete: 'true' } : {}) } };
       case 'update_setting': case 'set_user_preference': saved[args.key] = args.value; localStorage.setItem('jarvis-workspace-preview', JSON.stringify(saved)); return null;
       case 'get_user_preference': if (args.key in saved) return saved[args.key]; throw 'db read: Query returned no rows';
