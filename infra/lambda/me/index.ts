@@ -6,7 +6,11 @@ import { clientInfo, meBody } from './body';
 import { readTrialDays } from '../stripe-checkout/trial';
 import { effectiveConfig } from '../ai-proxy/config';
 import { autoTrialPut, autoTrialSlotUpdate, ensureTrial, jarvisAiStatus, resolvePlan } from '../ai-proxy/entitlement';
-import type { Grant, GrantItem, JarvisAiStatus } from '../ai-proxy/entitlement';
+import type { Grant, GrantItem } from '../ai-proxy/entitlement';
+import { creditDb } from '../ai-proxy/credit-db';
+import { loadState, readNotices } from '../ai-proxy/credit-store';
+import { jarvisAiWithCredit, MAX_NOTICES_SHOWN, usagePeriodKey } from '../ai-proxy/credit-view';
+import type { JarvisAiWithCredit } from '../ai-proxy/credit-view';
 
 const cognito = new CognitoIdentityProviderClient({});
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -93,7 +97,7 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
     aiReads,
     touch(sub, event.headers ?? {}, now),
   ]);
-  let jarvisAi: JarvisAiStatus | null = null;
+  let jarvisAi: JarvisAiWithCredit | null = null;
   try {
     if (!reads) throw new Error('ai reads failed');
     const [stored, configRow] = reads;
@@ -104,10 +108,15 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
       : stored;
     // The period key comes only from resolvePlan, so /me and the proxy always count the same month.
     const plan = resolvePlan(row.Item, grants, config, now);
-    const used = plan.periodKey
-      ? ((await ddb.send(new GetCommand({ TableName: process.env.AI_PERIOD_TABLE!, Key: { userId: sub, periodKey: plan.periodKey } }))).Item?.billedMicros as number | undefined) ?? 0
-      : 0;
-    jarvisAi = jarvisAiStatus(plan, used, config.globalPause, row.Item);
+    // Top-up credit is read with strong consistency, as the proxy reads it, so a purchase shows as soon as it is recorded.
+    const credits = { db: creditDb(ddb), table: process.env.AI_CREDITS_TABLE! };
+    const [period, credit, notices] = await Promise.all([
+      ddb.send(new GetCommand({ TableName: process.env.AI_PERIOD_TABLE!, Key: { userId: sub, periodKey: usagePeriodKey(plan, now) } })),
+      loadState(credits, sub),
+      readNotices(credits, sub, MAX_NOTICES_SHOWN),
+    ]);
+    const used = plan.periodKey ? ((period.Item?.billedMicros as number | undefined) ?? 0) : 0;
+    jarvisAi = jarvisAiWithCredit(jarvisAiStatus(plan, used, config.globalPause, row.Item), plan, credit, period.Item, notices, config, now);
   } catch {
     console.log(JSON.stringify({ event: 'me_ai_unavailable' }));
   }

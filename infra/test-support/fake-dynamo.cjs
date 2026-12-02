@@ -142,10 +142,15 @@ exports.createFakeDynamo = function createFakeDynamo(schemas) {
       if (range) found.sort((a, b) => (a[range] < b[range] ? -1 : a[range] > b[range] ? 1 : 0));
       if (input.ScanIndexForward === false) found.reverse();
       if (input.ExclusiveStartKey) {
+        // As DynamoDB does: the start key is a position, whether or not a row with that key exists.
         const startId = keyOf(input.TableName, input.ExclusiveStartKey);
         const at = found.findIndex(item => keyOf(input.TableName, item) === startId);
-        if (at < 0) throw new Error('fake dynamo: ExclusiveStartKey is not in the result');
-        found = found.slice(at + 1);
+        if (at >= 0) found = found.slice(at + 1);
+        else {
+          const from = input.ExclusiveStartKey[range];
+          if (typeof from !== 'string') throw new Error('fake dynamo: ExclusiveStartKey lacks the sort key');
+          found = found.filter(item => (input.ScanIndexForward === false ? item[range] < from : item[range] > from));
+        }
       }
       const page = input.Limit ? found.slice(0, input.Limit) : found;
       const last = page.length < found.length ? page.at(-1) : undefined;

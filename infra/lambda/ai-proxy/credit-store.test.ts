@@ -258,7 +258,8 @@ test('history is read newest first in pages, and a cursor can only ever read the
   const third = await readHistory(store, 'u1', 2, second.next);
   assert.deepEqual([third.entries.map((entry: any) => entry.ref), third.next], [['cs_0'], null]);
   // The partition key always comes from the signed-in user, never from the cursor.
-  await readHistory(store, 'u1', 2, 'h#2026-12-02T04:00:00.000Z#purchase#cs_theirs').catch(() => {});
+  // Another user's line as a cursor is only a position among the caller's own lines: here, after their oldest.
+  assert.deepEqual((await readHistory(store, 'u1', 5, 'h#2026-12-02T04:00:00.000Z#purchase#cs_theirs')).entries.map((entry: any) => entry.ref), ['cs_0']);
   const sent = db.log.at(-1).input;
   assert.deepEqual(sent.ExclusiveStartKey, { pk: 'user#u1', sk: 'h#2026-12-02T04:00:00.000Z#purchase#cs_theirs' });
   assert.deepEqual(sent.ExpressionAttributeValues, { ':pk': 'user#u1', ':prefix': 'h#' });
