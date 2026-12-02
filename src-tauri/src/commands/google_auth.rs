@@ -1,4 +1,4 @@
-use crate::auth::google::{GoogleAuth, GMAIL_SCOPE};
+use crate::auth::google::{GoogleAuth, SignIn, GMAIL_SCOPE, WRONG_ACCOUNT};
 use crate::db::Database;
 use crate::integrations::gmail;
 use crate::mail::{additional, models::MailAccount, store};
@@ -96,13 +96,20 @@ pub async fn google_connect(
     app: tauri::AppHandle,
 ) -> Result<String, String> {
     let mut plan = connect_plan(auth.is_linked(), force.unwrap_or(false));
-    if plan == ConnectPlan::Reuse
-        && (!auth.calendar_granted() || auth.ensure_access_token().await.is_err())
-    {
-        // Linked, but the stored grant no longer yields a token (revoked at
-        // Google, refresh token expired), or Calendar was left unticked on
-        // Google's consent screen. Re-running the flow is the repair.
-        plan = ConnectPlan::Fresh;
+    // The main account's address, while a grant that no longer yields a token
+    // is being repaired: that sign-in is for this account and no other.
+    let mut reconnecting = None;
+    if plan == ConnectPlan::Reuse {
+        let dead = auth.ensure_access_token().await.is_err();
+        if dead || !auth.calendar_granted() {
+            // Linked, but the stored grant no longer yields a token (revoked
+            // at Google, refresh token expired), or Calendar was left unticked
+            // on Google's consent screen. Re-running the flow is the repair.
+            plan = ConnectPlan::Fresh;
+        }
+        if dead {
+            reconnecting = additional::main_email(&db);
+        }
     }
     match plan {
         ConnectPlan::Reuse => return Ok(ALREADY_CONNECTED.to_string()),
@@ -112,7 +119,11 @@ pub async fn google_connect(
 
     // After Relink the old grant's scopes are gone; after Fresh from a dead
     // grant they are still what the user had.
-    auth.start_auth_flow(connect_scopes(auth.gmail_granted())).await?;
+    let scopes = connect_scopes(auth.gmail_granted());
+    match reconnecting {
+        Some(main) => reconnect_main(&auth, &db, scopes, &main).await?,
+        None => auth.start_auth_flow(scopes).await?,
+    }
     // Google's last page says JARVIS is back in front; make it so.
     crate::payments::return_link::bring_forward(&app);
     // A Keychain write that fails silently leaves the user looking connected
@@ -162,6 +173,61 @@ pub async fn google_connect(
     Ok("Connected to Google".to_string())
 }
 
+/// Sign the main account in again after Google stopped honouring its grant.
+/// Google's page opens on that account. The sign-in runs on a separate
+/// session, as in `google_connect_gmail`, so choosing another account in the
+/// browser cannot replace the main one: Switch account is how it changes, and
+/// that also clears the old account's mail and events from this Mac.
+async fn reconnect_main(auth: &GoogleAuth, db: &Database, scopes: Vec<String>, main: &str) -> Result<(), String> {
+    let session = auth.fresh_session();
+    session.start_reconnect_flow(scopes, main, SignIn::Assistant).await?;
+    let token = session.ensure_access_token().await?;
+    let chosen = signed_in_email(&session, &token).await;
+    take_reconnect(auth, db, &session, token, main, chosen.as_deref()).await
+}
+
+/// Adopt a finished reconnect of `main`, unless it is known to be for another
+/// account. An address Google did not report (offline, say) is taken as the
+/// account its page opened on, so a reconnect does not fail on a profile call.
+async fn take_reconnect(
+    auth: &GoogleAuth,
+    db: &Database,
+    session: &GoogleAuth,
+    token: String,
+    main: &str,
+    chosen: Option<&str>,
+) -> Result<(), String> {
+    if let Some(chosen) = chosen.filter(|chosen| !main.eq_ignore_ascii_case(chosen)) {
+        discard_sign_in(db, session, token, chosen).await;
+        return Err(WRONG_ACCOUNT.to_string());
+    }
+    auth.adopt(session);
+    Ok(())
+}
+
+/// The address a finished sign-in is for, or None when Google did not say.
+async fn signed_in_email(session: &GoogleAuth, token: &str) -> Option<String> {
+    match userinfo(token).await.ok().as_ref().and_then(profile_email) {
+        Some(email) => Some(email),
+        // userinfo did not answer: Gmail's profile, if Gmail was granted.
+        None if session.gmail_granted() => gmail::profile_email(token).await.ok(),
+        None => None,
+    }
+}
+
+/// A sign-in ended on `chosen`, not the account it was for, and JARVIS keeps
+/// no token from it. Revoke what it just granted, unless a Mail mailbox is on
+/// that account: Google revokes per app and account, and that would sign the
+/// mailbox out.
+async fn discard_sign_in(db: &Database, session: &GoogleAuth, token: String, chosen: &str) {
+    if !shares_grant(&connected_mailboxes(db), Some(chosen)) {
+        let grant = session.refresh_token.lock().unwrap().clone().unwrap_or(token);
+        if let Err(e) = crate::auth::google::revoke_grant(&grant).await {
+            log::warn!("{}", e);
+        }
+    }
+}
+
 /// Stop waiting for a browser sign-in the user abandoned, such as a closed
 /// tab. `google_connect` then returns `SIGN_IN_CANCELLED`.
 #[tauri::command]
@@ -195,23 +261,11 @@ pub async fn google_connect_gmail(
     let upgrade = auth.fresh_session();
     upgrade.start_incremental_auth_flow(gmail_scopes(), &main).await?;
     let token = upgrade.ensure_access_token().await?;
-    let email = match userinfo(&token).await.ok().as_ref().and_then(profile_email) {
-        Some(email) => Some(email),
-        // userinfo did not answer: Gmail's profile, if Gmail was granted.
-        None if upgrade.gmail_granted() => gmail::profile_email(&token).await.ok(),
-        None => None,
-    }
-    .ok_or("Could not confirm which Google account was chosen. Please try again.")?;
+    let email = signed_in_email(&upgrade, &token)
+        .await
+        .ok_or("Could not confirm which Google account was chosen. Please try again.")?;
     if !main.eq_ignore_ascii_case(&email) {
-        // JARVIS keeps no token for that account. Revoke what it just granted,
-        // unless a Mail mailbox is on that account: Google revokes per app and
-        // account, and that would sign the mailbox out.
-        if !shares_grant(&connected_mailboxes(&db), Some(&email)) {
-            let grant = upgrade.refresh_token.lock().unwrap().clone().unwrap_or(token);
-            if let Err(e) = crate::auth::google::revoke_grant(&grant).await {
-                log::warn!("{}", e);
-            }
-        }
+        discard_sign_in(&db, &upgrade, token, &email).await;
         return Err(GMAIL_WRONG_ACCOUNT.to_string());
     }
     if !upgrade.gmail_granted() {
@@ -452,8 +506,8 @@ pub async fn google_accounts(
 
 #[cfg(test)]
 mod tests {
-    use super::{connect_plan, connect_scopes, gmail_scopes, mailbox_shares_grant, save_profile, shares_grant, ConnectPlan, REQUESTED_SCOPES};
-    use crate::auth::google::{GoogleAuth, GMAIL_SCOPE};
+    use super::{connect_plan, connect_scopes, gmail_scopes, mailbox_shares_grant, save_profile, shares_grant, take_reconnect, ConnectPlan, REQUESTED_SCOPES};
+    use crate::auth::google::{GoogleAuth, CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE, REVOKED_IN_TESTS, WRONG_ACCOUNT};
 
     /// Google OAuth verification, stage 1: the first connect is reviewed for
     /// the sensitive Calendar scope only. Any Gmail scope here is restricted
@@ -543,6 +597,73 @@ mod tests {
         let switching = GoogleAuth::signed_in_for_tests(&[GMAIL_SCOPE]);
         switching.disconnect(&db, false).await.unwrap();
         assert!(!has_gmail(&connect_scopes(switching.gmail_granted())), "switch account");
+    }
+
+    /// Google refuses a Testing app's grant every week. The reconnect asks
+    /// again for what that grant had, so the mail tools come back with it;
+    /// auth::google's tests show the scopes also survive a restart.
+    #[test]
+    fn a_grant_google_refused_asks_again_for_what_it_had() {
+        let has_gmail = |scopes: &[String]| scopes.iter().any(|s| s.contains("gmail"));
+        let with_gmail = GoogleAuth::signed_in_for_tests(&[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE]);
+        with_gmail.refuse_for_tests();
+        assert!(with_gmail.needs_reconnect());
+        assert_eq!(connect_scopes(with_gmail.gmail_granted()), gmail_scopes());
+
+        let calendar_only = GoogleAuth::signed_in_for_tests(&[CALENDAR_EVENTS_SCOPE]);
+        calendar_only.refuse_for_tests();
+        assert!(!has_gmail(&connect_scopes(calendar_only.gmail_granted())), "Gmail is never added by a reconnect");
+    }
+
+    /// A finished reconnect, as it comes back from Google: a session of its
+    /// own with a new grant.
+    fn reconnected(refresh: &str, scopes: &[&str]) -> GoogleAuth {
+        let session = GoogleAuth::signed_in_for_tests(scopes);
+        *session.refresh_token.lock().unwrap() = Some(refresh.to_string());
+        session
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_of_the_main_account_is_taken_and_brings_gmail_back() {
+        let db = crate::db::test_database();
+        let auth = GoogleAuth::signed_in_for_tests(&[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE]);
+        auth.refuse_for_tests();
+        let session = reconnected("1//new-grant", &[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE]);
+
+        take_reconnect(&auth, &db, &session, "token".to_string(), "me@example.com", Some("Me@Example.com")).await.unwrap();
+        assert!(!auth.needs_reconnect());
+        assert!(auth.gmail_granted());
+        assert_eq!(auth.refresh_token.lock().unwrap().as_deref(), Some("1//new-grant"));
+
+        // Google did not say which account: the one its page opened on.
+        let unconfirmed = GoogleAuth::signed_in_for_tests(&[CALENDAR_EVENTS_SCOPE]);
+        unconfirmed.refuse_for_tests();
+        take_reconnect(&unconfirmed, &db, &session, "token".to_string(), "me@example.com", None).await.unwrap();
+        assert!(!unconfirmed.needs_reconnect());
+    }
+
+    /// Another account chosen in the browser must not become the main
+    /// account: the dead grant stays as it was, and what was just granted is
+    /// revoked unless a Mail mailbox still uses that account.
+    #[tokio::test]
+    async fn a_reconnect_that_ended_on_another_account_changes_nothing() {
+        let db = crate::db::test_database();
+        crate::mail::store::upsert_account(&db, "work", "work@example.com", true).unwrap();
+        let auth = GoogleAuth::signed_in_for_tests(&[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE]);
+        auth.refuse_for_tests();
+        let (stranger, mailbox) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+
+        let session = reconnected(&stranger, &[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE]);
+        let result = take_reconnect(&auth, &db, &session, "token".to_string(), "me@example.com", Some("other@example.com")).await;
+        assert_eq!(result, Err(WRONG_ACCOUNT.to_string()));
+        assert!(auth.needs_reconnect(), "the main account is still the one to reconnect");
+        assert_eq!(auth.refresh_token.lock().unwrap().as_deref(), Some("1//test"));
+        assert!(REVOKED_IN_TESTS.lock().unwrap().contains(&stranger), "JARVIS keeps no grant for that account");
+
+        let session = reconnected(&mailbox, &[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE]);
+        let result = take_reconnect(&auth, &db, &session, "token".to_string(), "me@example.com", Some("work@example.com")).await;
+        assert_eq!(result, Err(WRONG_ACCOUNT.to_string()));
+        assert!(!REVOKED_IN_TESTS.lock().unwrap().contains(&mailbox), "a connected mailbox is on that account");
     }
 
     #[test]
