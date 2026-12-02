@@ -964,6 +964,58 @@ fn decode_html_entities(text: &str) -> String {
 
 /// Remove CR/LF (and surrounding whitespace) from a value destined for an
 /// email header, defeating header-injection via newline characters.
+/// Who a reply to a message is addressed to, and what keeps it in the thread.
+/// Read from the message itself so the model never chooses a reply's recipient.
+#[derive(Debug, PartialEq)]
+pub struct ReplyTarget {
+    pub to: String,
+    pub thread_id: Option<String>,
+    pub message_id: Option<String>,
+    pub references: Option<String>,
+}
+
+/// Reply-To, else From. For mail the user sent (label SENT) the reply follows
+/// up with the original recipients instead of going back to the user.
+fn reply_target(thread_id: Option<String>, labels: &[String], headers: &[Header]) -> Option<ReplyTarget> {
+    let find = |name: &str| {
+        headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let to = if labels.iter().any(|l| l == "SENT") {
+        find("To")
+    } else {
+        find("Reply-To").or_else(|| find("From"))
+    }?;
+    Some(ReplyTarget { to, thread_id, message_id: find("Message-ID"), references: find("References") })
+}
+
+/// Fetch only the headers a reply needs from the message being answered.
+pub async fn get_reply_target(access_token: &str, message_id: &str) -> Result<ReplyTarget, String> {
+    let url = format!(
+        "{}/messages/{}?format=metadata&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=To&metadataHeaders=Message-ID&metadataHeaders=References",
+        GMAIL_API, message_id
+    );
+    let resp = HTTP
+        .get(&url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| format!("Gmail read error: {}", e))?;
+    if resp.status() == 401 {
+        return Err("UNAUTHORIZED".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Gmail API error: {}", resp.status()));
+    }
+    let detail: MessageDetail = resp.json().await.map_err(|e| e.to_string())?;
+    let headers = detail.payload.and_then(|p| p.headers).unwrap_or_default();
+    reply_target(detail.thread_id, &detail.label_ids.unwrap_or_default(), &headers)
+        .ok_or_else(|| format!("Email {} has no sender to reply to.", message_id))
+}
+
 fn strip_header_value(value: &str) -> String {
     value.replace(['\r', '\n'], " ").trim().to_string()
 }
@@ -971,13 +1023,27 @@ fn strip_header_value(value: &str) -> String {
 /// Build the base64url-encoded RFC 822 payload shared by send and draft.
 /// Header fields have CR/LF stripped so AI- or content-derived values cannot
 /// inject extra headers (e.g. a hidden Bcc) into the raw message.
-fn encode_raw_message(to: &str, subject: &str, body: &str, cc: Option<&str>) -> String {
+fn encode_raw_message(
+    to: &str,
+    subject: &str,
+    body: &str,
+    cc: Option<&str>,
+    reply: Option<&ReplyTarget>,
+) -> String {
     let to = strip_header_value(to);
     let subject = strip_header_value(subject);
     let mut raw_msg = format!(
         "To: {}\r\nSubject: {}\r\nContent-Type: text/plain; charset=utf-8\r\n",
         to, subject
     );
+    if let Some(message_id) = reply.and_then(|r| r.message_id.as_deref()) {
+        let message_id = strip_header_value(message_id);
+        let references = match reply.and_then(|r| r.references.as_deref()) {
+            Some(earlier) => format!("{} {}", strip_header_value(earlier), message_id),
+            None => message_id.clone(),
+        };
+        raw_msg.push_str(&format!("In-Reply-To: {}\r\nReferences: {}\r\n", message_id, references));
+    }
     if let Some(cc_addr) = cc {
         let cc_addr = strip_header_value(cc_addr);
         if !cc_addr.is_empty() {
@@ -993,18 +1059,25 @@ fn encode_raw_message(to: &str, subject: &str, body: &str, cc: Option<&str>) -> 
 /// Create a Gmail draft. This is the only compose path exposed to the model:
 /// a draft lands in the user's own account for review, so a prompt-injected
 /// email cannot turn JARVIS into an outbound channel.
+///
+/// With `reply`, the draft joins that message's thread; the caller passes
+/// `reply.to` as `to`.
 pub async fn create_draft(
     access_token: &str,
     to: &str,
     subject: &str,
     body: &str,
     cc: Option<&str>,
+    reply: Option<&ReplyTarget>,
 ) -> Result<String, String> {
-    let encoded = encode_raw_message(to, subject, body, cc);
+    let encoded = encode_raw_message(to, subject, body, cc, reply);
 
     let client = &*HTTP;
     let url = format!("{}/drafts", GMAIL_API);
-    let payload = serde_json::json!({ "message": { "raw": encoded } });
+    let mut payload = serde_json::json!({ "message": { "raw": encoded } });
+    if let Some(thread_id) = reply.and_then(|r| r.thread_id.as_deref()) {
+        payload["message"]["threadId"] = thread_id.into();
+    }
     let resp = client
         .post(&url)
         .bearer_auth(access_token)
@@ -1128,6 +1201,77 @@ mod tests {
     #[test]
     fn mail_html_decodes_numeric_entities_once_and_keeps_unknown_entities() {
         assert_eq!(strip_html("<p>&#25991;&#x4EF6; &amp;lt; &unknown;</p>"), "文件 &lt; &unknown;");
+    }
+
+    fn header(name: &str, value: &str) -> Header {
+        Header { name: name.into(), value: value.into() }
+    }
+
+    /// The bug this guards: a reply draft was addressed to whatever the model
+    /// put in `to`, and it picked the mailbox's own address from the To header.
+    #[test]
+    fn a_reply_goes_to_the_sender_not_to_the_mailbox_that_received_it() {
+        let headers = [
+            header("From", "Sam Lee <sam@client.example>"),
+            header("To", "me@mine.example"),
+            header("Message-ID", "<abc@mail.client.example>"),
+        ];
+        let target = reply_target(Some("thread-1".into()), &["INBOX".to_string()], &headers).unwrap();
+        assert_eq!(target.to, "Sam Lee <sam@client.example>");
+        assert_eq!(target.thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(target.message_id.as_deref(), Some("<abc@mail.client.example>"));
+    }
+
+    #[test]
+    fn a_reply_honours_reply_to_and_matches_header_names_in_any_case() {
+        let headers = [
+            header("from", "Billing <no-reply@client.example>"),
+            header("reply-to", "accounts@client.example"),
+            header("Message-Id", "<m1@client.example>"),
+        ];
+        let target = reply_target(None, &[], &headers).unwrap();
+        assert_eq!(target.to, "accounts@client.example");
+        assert_eq!(target.message_id.as_deref(), Some("<m1@client.example>"));
+    }
+
+    /// Following up on mail the user sent: the reply goes to the people it was
+    /// sent to, not back to the user.
+    #[test]
+    fn a_reply_to_the_users_own_sent_mail_goes_to_its_recipients() {
+        let headers = [header("From", "me@mine.example"), header("To", "sam@client.example")];
+        let target = reply_target(None, &["SENT".to_string()], &headers).unwrap();
+        assert_eq!(target.to, "sam@client.example");
+    }
+
+    #[test]
+    fn a_message_with_nobody_to_reply_to_has_no_reply_target() {
+        assert!(reply_target(None, &[], &[header("Subject", "Hi")]).is_none());
+    }
+
+    fn decode_raw(raw: &str) -> String {
+        use base64::Engine;
+        String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_reply_draft_carries_the_headers_that_keep_it_in_the_thread() {
+        let target = ReplyTarget {
+            to: "sam@client.example".into(),
+            thread_id: Some("thread-1".into()),
+            message_id: Some("<m2@client.example>".into()),
+            references: Some("<m1@client.example>".into()),
+        };
+        let raw = decode_raw(&encode_raw_message("sam@client.example", "Re: Invoice", "Hello", None, Some(&target)));
+        assert!(raw.contains("In-Reply-To: <m2@client.example>\r\n"), "{raw}");
+        assert!(raw.contains("References: <m1@client.example> <m2@client.example>\r\n"), "{raw}");
+        assert!(raw.ends_with("\r\n\r\nHello"), "{raw}");
+    }
+
+    #[test]
+    fn a_new_draft_has_no_threading_headers() {
+        let raw = decode_raw(&encode_raw_message("sam@client.example", "Hi", "Hello", None, None));
+        assert!(!raw.contains("In-Reply-To"), "{raw}");
+        assert!(!raw.contains("References"), "{raw}");
     }
 
     #[test]

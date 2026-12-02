@@ -128,16 +128,17 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         },
         Tool {
             name: "draft_email".into(),
-            description: "Create a Gmail draft for the user to review and send. JARVIS never sends mail on its own -- always tell the user the draft is waiting in Gmail.".into(),
+            description: "Create a Gmail draft for the user to review and send. To reply to an email, pass reply_to_email_id instead of to. JARVIS never sends mail on its own -- always tell the user the draft is waiting in Gmail.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "to": { "type": "string", "description": "Recipient email address" },
+                    "reply_to_email_id": { "type": "string", "description": "When replying: the Gmail message ID of the email being answered. JARVIS addresses the draft to that email's sender and keeps it in the same thread, so leave `to` out." },
+                    "to": { "type": "string", "description": "Recipient email address. Only for a new email that is not a reply." },
                     "subject": { "type": "string", "description": "Email subject line" },
                     "body": { "type": "string", "description": "Plain text email body" },
                     "cc": { "type": "string", "description": "CC email address (optional)" }
                 },
-                "required": ["to", "subject", "body"]
+                "required": ["subject", "body"]
             }),
         },
         Tool {
@@ -939,6 +940,22 @@ fn execute_local_data_tool(
 /// not to keep trying: nothing here starts a sign-in.
 pub(crate) const GMAIL_TOOLS_OFF: &str = "Gmail is not connected for the Assistant, so mail in the main Google account cannot be searched, read, drafted or archived. Tell the user they can turn this on with Connect Gmail in Settings > Assistant Google. Do not retry for the main account unless the user says they connected it.";
 
+/// A reply goes to whoever the answered email names; the model's `to` is used
+/// only for a new email. Asked to reply, a model has put the mailbox's own
+/// address there.
+fn draft_recipient<'a>(
+    args: &'a serde_json::Value,
+    reply: Option<&'a crate::integrations::gmail::ReplyTarget>,
+) -> Result<&'a str, String> {
+    match reply {
+        Some(target) => Ok(target.to.as_str()),
+        None => match args["to"].as_str().map(str::trim) {
+            Some(to) if !to.is_empty() => Ok(to),
+            _ => Err("draft_email needs `to`, or `reply_to_email_id` when replying to an email.".to_string()),
+        },
+    }
+}
+
 async fn execute_gmail_tool(
     name: &str,
     args: &serde_json::Value,
@@ -973,12 +990,16 @@ async fn execute_gmail_tool(
             Ok(full_text)
         }
         "draft_email" => {
-            let to = args["to"].as_str().unwrap_or("");
             let subject = args["subject"].as_str().unwrap_or("");
             let body = args["body"].as_str().unwrap_or("");
             let cc = args["cc"].as_str();
+            let reply = match args["reply_to_email_id"].as_str().map(str::trim) {
+                Some(id) if !id.is_empty() => Some(gmail::get_reply_target(token, id).await?),
+                _ => None,
+            };
+            let to = draft_recipient(args, reply.as_ref())?;
 
-            let draft_id = gmail::create_draft(token, to, subject, body, cc).await?;
+            let draft_id = gmail::create_draft(token, to, subject, body, cc, reply.as_ref()).await?;
             if !draft_id.is_empty() && draft_id != "unknown" {
                 crate::chat_session::tool_result(name, json!({"view":"email","store":"legacy","accountId":"legacy-google","draftId":draft_id}), json!({"to":to,"subject":subject,"body":body,"state":"saved_to_gmail"}));
             }
@@ -2413,6 +2434,37 @@ mod outbound_approval_tests {
             let out = run(tool, args, &db, &after_email()).await;
             assert!(!out.starts_with("The user did not allow"), "{tool} must not wait for a click: {out}");
         }
+    }
+
+    /// The bug this guards: asked to reply, the model put the mailbox's own
+    /// address in `to`. For a reply the code picks the recipient, not the model.
+    #[test]
+    fn a_reply_draft_ignores_the_recipient_the_model_typed() {
+        let target = crate::integrations::gmail::ReplyTarget {
+            to: "Sam Lee <sam@client.example>".into(),
+            thread_id: None,
+            message_id: None,
+            references: None,
+        };
+        let args = serde_json::json!({"to": "me@mine.example", "reply_to_email_id": "m1", "subject": "Re: Hi", "body": "Hello"});
+        assert_eq!(super::draft_recipient(&args, Some(&target)), Ok("Sam Lee <sam@client.example>"));
+    }
+
+    #[test]
+    fn a_new_draft_uses_the_recipient_given_and_refuses_to_have_none() {
+        let args = serde_json::json!({"to": "kenny@example.com", "subject": "Hi", "body": "Hello"});
+        assert_eq!(super::draft_recipient(&args, None), Ok("kenny@example.com"));
+        let none = serde_json::json!({"subject": "Hi", "body": "Hello"});
+        assert!(super::draft_recipient(&none, None).is_err());
+    }
+
+    #[test]
+    fn draft_email_offers_a_reply_path_that_needs_no_recipient() {
+        let tools = super::get_tool_definitions();
+        let draft = tools.iter().find(|t| t.name == "draft_email").unwrap();
+        assert!(draft.parameters["properties"]["reply_to_email_id"].is_object());
+        let required: Vec<&str> = draft.parameters["required"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(required, ["subject", "body"]);
     }
 
     /// The card names what the action touches, not an ID.
