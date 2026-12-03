@@ -26,13 +26,19 @@ export interface AiProxyStackProps extends cdk.StackProps {
   billingAlertEmail: string;
 }
 
-/** Monthly Bedrock budget in whole US$ when no `bedrockBudgetUsd` context is given; the kill switch acts at 150% of it. */
-export const DEFAULT_BEDROCK_BUDGET_USD = 100;
+/**
+ * Monthly Bedrock budget in whole US$ per env when no `bedrockBudgetUsd` context is given; the kill switch acts at
+ * 150% of it. Sandbox keeps the US$100 it was deployed with; prod's is the founder's launch budget (2026-12-02).
+ */
+export const DEFAULT_BEDROCK_BUDGET_USD: Record<string, number> = { sandbox: 100, dev: 20, prod: 200 };
 const MAX_BEDROCK_BUDGET_USD = 10_000;
 
-/** The `bedrockBudgetUsd` context as whole US$; synthesis stops on a value that is not a whole number from 1 to 10,000. */
-export function bedrockBudgetUsd(raw: unknown): number {
-  if (raw === undefined) return DEFAULT_BEDROCK_BUDGET_USD;
+/** The `bedrockBudgetUsd` context as whole US$, else the env's default; synthesis stops on a value that is not a whole number from 1 to 10,000. */
+export function bedrockBudgetUsd(raw: unknown, envName: string): number {
+  if (raw === undefined) {
+    if (!Object.hasOwn(DEFAULT_BEDROCK_BUDGET_USD, envName)) throw new Error(`no default Bedrock budget for env ${JSON.stringify(envName)}; pass --context bedrockBudgetUsd`);
+    return DEFAULT_BEDROCK_BUDGET_USD[envName];
+  }
   const value = typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : raw;
   if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > MAX_BEDROCK_BUDGET_USD) {
     throw new Error(`bedrockBudgetUsd must be a whole number of US dollars from 1 to ${MAX_BEDROCK_BUDGET_USD}; got ${JSON.stringify(raw)}`);
@@ -254,7 +260,7 @@ export class AiProxyStack extends cdk.Stack {
     // Every env owns its own budget, kill switch and action, and the action attaches the kill switch to this env's
     // proxy role only, so one env's kill switch never stops another. Bedrock spend carries no env, so every budget
     // measures the whole account's Bedrock spend. Sandbox keeps the names it was first deployed with.
-    const budgetUsd = bedrockBudgetUsd(this.node.tryGetContext('bedrockBudgetUsd'));
+    const budgetUsd = bedrockBudgetUsd(this.node.tryGetContext('bedrockBudgetUsd'), props.envName);
     const budgetName = props.envName === 'sandbox' ? 'jarvis-bedrock-monthly' : `jarvis-${props.envName}-bedrock-monthly`;
 
     const killSwitch = new iam.ManagedPolicy(this, 'BedrockKillSwitch', {

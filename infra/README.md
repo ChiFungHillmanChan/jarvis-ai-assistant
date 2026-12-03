@@ -335,7 +335,7 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 | 每名用戶同時進行 | 8 個請求 |
 | 單次請求時限 | 300 秒（Lambda timeout） |
 | 全域每日上限 | 已收費 US$10（`globalDailyCapMicros`，可在設定列更改） |
-| Bedrock 月度預算 | 每個環境各一個，預設 US$100（部署時以 `--context bedrockBudgetUsd=<美元>` 更改）；實際花費達 150% 時該環境的 kill switch 自動啟動。預算計算的是整個 AWS 帳戶的 Bedrock 花費，見「JARVIS AI 營運」 |
+| Bedrock 月度預算 | 每個環境各一個，預設 sandbox US$100、dev US$20、prod US$200（部署時以 `--context bedrockBudgetUsd=<美元>` 更改）；實際花費達 150% 時該環境的 kill switch 自動啟動。預算計算的是整個 AWS 帳戶的 Bedrock 花費，見「JARVIS AI 營運」 |
 
 ### `GET /me` 的 `jarvisAi`
 
@@ -727,7 +727,7 @@ Pro 訂閱的月度額度是 `includedMicros`，預設 12820512 微美元，即 
 
 **每個指令都要 Stripe id。** 每次合成都會建立 Payment stack，所以即使只部署 Data 或 AiProxy，亦要先匯出三個 Stripe id 及增值面額的 Price id（見上文「Stripe id 與合成」）。**其後每次部署 Payment stack 都要再提供全部四個值**，否則缺少的會被空字串取代：三個訂閱 id 缺少時合成停止，增值 id 缺少時增值即時停售。
 
-**Bedrock 預算。** 部署 AiProxy 時以 `--context bedrockBudgetUsd=<整數美元>` 設定該環境的預算（預設 US$100）；其後每次部署 AiProxy 都要再提供同一個值。預算計算的是整個帳戶的 Bedrock 花費，見「JARVIS AI 營運」。
+**Bedrock 預算。** 每個環境有自己的預設預算：dev US$20（kill switch 在 US$30）、prod US$200（kill switch 在 US$300），sandbox 維持 US$100。下面的指令不加 `--context bedrockBudgetUsd`，即使用預設值。如要用其他金額，部署 AiProxy 時加 `--context bedrockBudgetUsd=<整數美元>`；其後每次部署該環境的 AiProxy 都要再提供同一個值，否則會回到預設值。預算計算的是整個帳戶的 Bedrock 花費，見「JARVIS AI 營運」。
 
 ### 準備（每個環境一次）
 
@@ -760,8 +760,8 @@ npx cdk diff --profile jarvis-deploy --method template --context env=dev --exclu
 caffeinate -i npm run deploy:dev -- --exclusively Jarvis-dev-Data
 
 # 2. AiProxy：代理、警報、dev 的 Bedrock 預算及 kill switch
-npx cdk diff --profile jarvis-deploy --method template --context env=dev --context bedrockBudgetUsd=100 --exclusively Jarvis-dev-AiProxy
-caffeinate -i npm run deploy:dev -- --context bedrockBudgetUsd=100 --exclusively Jarvis-dev-AiProxy
+npx cdk diff --profile jarvis-deploy --method template --context env=dev --exclusively Jarvis-dev-AiProxy
+caffeinate -i npm run deploy:dev -- --exclusively Jarvis-dev-AiProxy
 
 # 3. Payment：增值、用量、帳目、排程及自動試用
 npx cdk diff --profile jarvis-deploy --method template --context env=dev --exclusively Jarvis-dev-Payment
@@ -790,9 +790,9 @@ echo "$STRIPE_PRO_PRICE_ID $STRIPE_TEAM_PRICE_ID $STRIPE_PORTAL_CONFIGURATION_ID
 npx cdk diff --profile jarvis-deploy --method template --context env=prod --exclusively Jarvis-prod-Data
 caffeinate -i npm run deploy:prod -- --exclusively Jarvis-prod-Data
 
-# 2. AiProxy（預算按下文「全域每日上限的設定」與上限一併決定）
-npx cdk diff --profile jarvis-deploy --method template --context env=prod --context bedrockBudgetUsd=100 --exclusively Jarvis-prod-AiProxy
-caffeinate -i npm run deploy:prod -- --context bedrockBudgetUsd=100 --exclusively Jarvis-prod-AiProxy
+# 2. AiProxy：prod 的 Bedrock 預算預設 US$200，提示在 50%、80%、100%，kill switch 在 150%（US$300）
+npx cdk diff --profile jarvis-deploy --method template --context env=prod --exclusively Jarvis-prod-AiProxy
+caffeinate -i npm run deploy:prod -- --exclusively Jarvis-prod-AiProxy
 
 # 3. Payment
 npx cdk diff --profile jarvis-deploy --method template --context env=prod --exclusively Jarvis-prod-Payment
@@ -847,9 +847,9 @@ out Jarvis-prod-AiProxy AiProxyUrl; out Jarvis-prod-Registry RegistryUrl
 | dev | `jarvis-dev-bedrock-monthly` | `jarvis-dev-bedrock-kill-switch` |
 | prod | `jarvis-prod-bedrock-monthly` | `jarvis-prod-bedrock-kill-switch` |
 
-sandbox 沿用首次部署時的名稱。預算金額預設 US$100，部署 AiProxy stack 時以 `--context bedrockBudgetUsd=<1 至 10000 的整數美元>` 更改；之後每次部署該環境的 AiProxy stack 都要再提供同一個值，否則會回到 US$100。
+sandbox 沿用首次部署時的名稱。預算金額的預設值按環境而定：sandbox US$100、dev US$20、prod US$200（`lib/ai-proxy-stack.ts` 的 `DEFAULT_BEDROCK_BUDGET_USD`）。部署 AiProxy stack 時以 `--context bedrockBudgetUsd=<1 至 10000 的整數美元>` 更改；之後每次部署該環境的 AiProxy stack 都要再提供同一個值，否則會回到該環境的預設值。
 
-**三個預算計算的都是整個 AWS 帳戶的 Bedrock 花費。** 三個環境在同一個帳戶（`759626151650`），而 Bedrock 的帳單沒有環境之分，預算只能以服務（`Amazon Bedrock`）篩選。所以 prod 的花費會計入 dev 及 sandbox 的預算，反之亦然：預算較低的環境會較早觸發 kill switch，但只會停止它自己。例如 dev 的預算是 US$20 而 prod 一個月用了 US$30，dev 的 kill switch 便會觸發，prod 不受影響；各預算的提示電郵亦會因其他環境的花費而發出。每個環境自己的花費另有該環境的全域每日上限（見下文）限制。
+**三個預算計算的都是整個 AWS 帳戶的 Bedrock 花費。** 三個環境在同一個帳戶（`759626151650`），而 Bedrock 的帳單沒有環境之分，預算只能以服務（`Amazon Bedrock`）篩選。所以 prod 的花費會計入 dev 及 sandbox 的預算，反之亦然：預算較低的環境會較早觸發 kill switch，但只會停止它自己。例如 dev 的預算是 US$20 而 prod 一個月用了 US$30，dev 的 kill switch 便會觸發，prod 不受影響；各預算的提示電郵亦會因其他環境的花費而發出。上線後 prod 有正常用量時，dev 的 US$20 預算（US$30 觸發）每月很早便會觸發 dev 的 kill switch；要在 dev 測試時，先以較高的 `--context bedrockBudgetUsd` 部署 dev 的 AiProxy，或按下文卸下 dev 的 kill switch。每個環境自己的花費另有該環境的全域每日上限（見下文）限制。
 
 確認超支原因並決定恢復後（把 `<env>` 換成環境名稱；sandbox 的 policy 及預算名稱見上表）：
 

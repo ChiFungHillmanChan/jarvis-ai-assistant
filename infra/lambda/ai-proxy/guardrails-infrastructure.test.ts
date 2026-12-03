@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { synthStack } from '../../test-support/stack-template.cjs';
+import { loadTs } from '../../test-support/load-ts.cjs';
+
+const { bedrockBudgetUsd } = loadTs('lib/ai-proxy-stack.ts');
 
 const proxy = (envName: string, context: Record<string, unknown> = {}) => synthStack('lib/ai-proxy-stack.ts', 'AiProxyStack', (base: any, cdk: any) => ({
   envName,
@@ -109,7 +112,8 @@ test('dev and prod each own a Bedrock budget and kill switch under their own nam
     assert.equal(Budget.BudgetName, `jarvis-${env}-bedrock-monthly`);
     assert.equal(Budget.BudgetType, 'COST');
     assert.equal(Budget.TimeUnit, 'MONTHLY');
-    assert.deepEqual(Budget.BudgetLimit, { Amount: 100, Unit: 'USD' });
+    // Without the context: prod's launch budget is US$200 (kill switch at US$300), dev's is US$20.
+    assert.deepEqual(Budget.BudgetLimit, { Amount: env === 'prod' ? 200 : 20, Unit: 'USD' });
     // Bedrock spend carries no env, so this measures the whole account's Bedrock spend (infra/README.md says so).
     assert.deepEqual(Budget.CostFilters, { Service: ['Amazon Bedrock'] });
     assert.deepEqual([Budget.CostTypes.IncludeCredit, Budget.CostTypes.IncludeRefund], [false, false]);
@@ -163,6 +167,16 @@ test('the bedrockBudgetUsd context sets the budget of the env being synthesized;
   for (const odd of [0, -5, 1.5, 10_001, '', 'abc', '100usd', '1e3', true, null]) {
     assert.throws(() => proxy('prod', { bedrockBudgetUsd: odd }), /bedrockBudgetUsd must be a whole number of US dollars from 1 to 10000/, JSON.stringify(odd));
   }
+});
+
+test('each env has its own default Bedrock budget: sandbox US$100 as deployed, dev US$20, prod US$200', () => {
+  const amount = (env: string) => ofType(proxy(env), 'AWS::Budgets::Budget')[0].Properties.Budget.BudgetLimit;
+  assert.deepEqual(['sandbox', 'dev', 'prod'].map(amount), [100, 20, 200].map(Amount => ({ Amount, Unit: 'USD' })));
+  assert.equal(bedrockBudgetUsd(undefined, 'prod'), 200);
+  // An env with no default must be given a budget; it never gets another env's.
+  assert.throws(() => bedrockBudgetUsd(undefined, 'staging'), /no default Bedrock budget for env "staging"/);
+  assert.throws(() => bedrockBudgetUsd(undefined, 'constructor'), /no default Bedrock budget/);
+  assert.equal(bedrockBudgetUsd(75, 'staging'), 75);
 });
 
 test('every env alarms on the per-user daily metric and notifies the AI alerts topic', () => {
