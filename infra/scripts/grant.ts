@@ -3,7 +3,7 @@
 //   node scripts/grant.ts list   <email-or-userId>
 //   node scripts/grant.ts create <email-or-userId> --type trial|complimentary_pro --usd <billed dollars> --days <n>
 //   node scripts/grant.ts revoke <email-or-userId> <grantId>
-//   node scripts/grant.ts pending      (read-only: access requests from users with no active grant)
+//   node scripts/grant.ts pending      (read-only: access requests not yet answered by a grant)
 //   Options: --env sandbox|dev|prod (default sandbox), --profile <aws profile> (default jarvis-deploy)
 //
 // Run from infra/ with Node 24, after `npm ci` in lambda/me (the AWS SDK is loaded from there).
@@ -256,16 +256,22 @@ export async function run(args: Args, io: Io): Promise<number> {
 export const approveCommand = (env: string, userId: string): string =>
   `node infra/scripts/grant.ts create ${userId} --type trial --usd 20 --days 30 --env ${env}`;
 
-/** Read-only: users who asked for access and have no active grant, oldest request first, each with its approve command. */
+/**
+ * Read-only: users who asked for access and have no active grant made since, oldest request first, each with its
+ * approve command. A user who asked again while holding an in-date grant is listed with a note.
+ */
 async function pending(env: string, table: string, io: Io): Promise<number> {
   const now = io.now();
   const requests = (await io.accessRequests(`jarvis-${env}-user-meta`)).sort((a, b) => a.aiAccessRequestedAt.localeCompare(b.aiAccessRequestedAt));
   let shown = 0;
   for (const request of requests) {
     const grants = await io.query({ TableName: table, KeyConditionExpression: 'userId = :u', ExpressionAttributeValues: { ':u': request.userId }, ConsistentRead: true });
-    if (grants.some(g => stateOf(g, now) === 'active')) continue;
+    // A request made before the user's in-date grant was answered by it; one made after it means they want more.
+    const active = grants.filter(g => stateOf(g, now) === 'active');
+    if (active.some(g => g.createdAt >= request.aiAccessRequestedAt)) continue;
     const [user] = await io.users(`sub = "${request.userId}"`);
     io.print(`${request.aiAccessRequestedAt}  ${request.userId}  ${user?.email ?? '(no account)'}${user && !user.enabled ? '  DISABLED' : ''}`);
+    for (const g of active) io.print(`  asked again while holding an in-date ${g.type} grant (until ${g.validUntil}); it may be used up`);
     io.print(`  ${approveCommand(env, request.userId)}`);
     shown++;
   }

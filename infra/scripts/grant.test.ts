@@ -345,6 +345,19 @@ test('pending lists requests from users with no active grant, oldest first, each
   assert.equal(calls.asked.length, 0);
 });
 
+test('pending lists a user who asked again after their in-date grant was made, with a note, and not one who asked before it', async () => {
+  // The grant was made a day before NOW; OTHER asked an hour before NOW, so after it.
+  const active = grantItem(OTHER, { type: 'trial', creditMicros: 20_000_000, days: 30 }, new Date(NOW.getTime() - 86_400_000), 'aa11');
+  const { io, text } = fake({ rows: [active], requests: [{ userId: OTHER, aiAccessRequestedAt: '2026-12-02T08:30:00.000Z' }] });
+  assert.equal(await run(args('pending --env prod'), io), 0);
+  assert.equal(text(), [
+    `2026-12-02T08:30:00.000Z  ${OTHER}  ${EMAIL}`,
+    `  asked again while holding an in-date trial grant (until ${active.validUntil}); it may be used up`,
+    `  node infra/scripts/grant.ts create ${OTHER} --type trial --usd 20 --days 30 --env prod`,
+    '1 pending access request(s) in prod. Nothing was written.',
+  ].join('\n'));
+});
+
 test('pending with no requests says so', async () => {
   const { io, text } = fake();
   assert.equal(await run(args('pending'), io), 0);

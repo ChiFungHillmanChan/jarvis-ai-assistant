@@ -47,7 +47,10 @@ DynamoDBDocumentClient.from = () => ({
     throw new Error(`unexpected ${command.constructor.name}`);
   },
 });
-CognitoIdentityProviderClient.prototype.send = async (command: any) => {
+// The Cognito client's resolved settings, read inside send.
+let cognitoSettings: any[] = [];
+CognitoIdentityProviderClient.prototype.send = async function (this: any, command: any) {
+  cognitoSettings.push({ maxAttempts: await this.config.maxAttempts(), requestTimeout: (await this.config.requestHandler.configProvider).requestTimeout });
   emailLookups.push(command.input);
   if (failEmail) throw Object.assign(new Error('lookup failed for a@example.com'), { name: 'TooManyRequestsException' });
   return { UserAttributes: [{ Name: 'sub', Value: 'u1' }, { Name: 'email', Value: 'a@example.com' }] };
@@ -61,7 +64,7 @@ SNSClient.prototype.send = async function (this: any, command: any) {
   return { MessageId: 'm1' };
 };
 
-const { handler, ALERT_CLIENT_CONFIG, ALERT_DEADLINE_MS } = loadTs('lambda/me/access-request.ts');
+const { handler, ALERT_CLIENT_CONFIG, EMAIL_LOOKUP_CONFIG, ALERT_DEADLINE_MS } = loadTs('lambda/me/access-request.ts');
 const { userHash } = loadTs('lambda/ai-proxy/log.ts');
 
 /** The failure line: closed fields, plus the EMF envelope that the env's alarm counts. */
@@ -77,7 +80,7 @@ const event: any = { requestContext: { authorizer: { jwt: { claims: { sub: 'u1',
 
 function reset() {
   stored = undefined; published = []; emailLookups = []; failPublish = false; failEmail = false;
-  grants = []; failGrants = false; clientSettings = []; hangPublish = false;
+  grants = []; failGrants = false; clientSettings = []; cognitoSettings = []; hangPublish = false;
 }
 
 test('a new request is recorded and emails the founder exactly the env, time, user id, account email and approve command', async () => {
@@ -161,32 +164,46 @@ test('without an identity nothing is written or sent', async () => {
 
 const grantRow = (over: Record<string, unknown> = {}) => ({ userId: 'u1', grantId: 'g1', type: 'trial', creditMicros: 20_000_000, validFrom: '2026-01-01T00:00:00.000Z', validUntil: '2999-01-01T00:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z', ...over });
 
-test('a user who already has an active grant is recorded but not announced', async () => {
+test('a user who already has an in-date grant is still announced (they may have used it up), with one line saying so', async () => {
   reset();
   grants = [grantRow()];
   const res = await handler(event);
   assert.equal(res.statusCode, 200);
-  assert.equal(stored, JSON.parse(res.body).requestedAt);
-  assert.deepEqual([published.length, emailLookups.length], [0, 0]);
+  const { requestedAt } = JSON.parse(res.body);
+  assert.equal(stored, requestedAt);
+  assert.equal(published.length, 1);
+  assert.equal(published[0].input.Message, [
+    '環境：prod',
+    `申請時間：${requestedAt}`,
+    'Cognito user id：u1',
+    '電郵：a@example.com',
+    '注意：此用戶已有有效額度（trial，至 2999-01-01T00:00:00.000Z），可能已用完；新批出的額度會取代它。',
+    '',
+    '批准（US$20 已收費用量、30 日），在 repo 根目錄執行：',
+    'node infra/scripts/grant.ts create u1 --type trial --usd 20 --days 30 --env prod',
+  ].join('\n'));
 });
 
-test('an expired or revoked grant does not count, and a failed grants read still announces the request', async () => {
+test('an expired or revoked grant, or a failed grants read, announces the request without the grant line', async () => {
   for (const setup of [() => { grants = [grantRow({ validUntil: '2026-02-01T00:00:00.000Z' })]; }, () => { grants = [grantRow({ revokedAt: '2026-01-02T00:00:00.000Z' })]; }, () => { failGrants = true; }]) {
     reset();
     setup();
     assert.equal((await handler(event)).statusCode, 200);
     assert.equal(published.length, 1);
+    assert.doesNotMatch(published[0].input.Message, /注意：/);
   }
 });
 
-test('the alert clients try at most twice and give up an attempt after 1.5 s', async () => {
+test('the publish tries at most twice (1.5 s an attempt); the email lookup tries once (1 s), so a hung lookup leaves time to publish', async () => {
   assert.deepEqual(ALERT_CLIENT_CONFIG, { maxAttempts: 2, requestHandler: { requestTimeout: 1_500 } });
+  assert.deepEqual(EMAIL_LOOKUP_CONFIG, { maxAttempts: 1, requestHandler: { requestTimeout: 1_000 } });
   reset();
   await handler(event);
   assert.deepEqual(clientSettings, [{ maxAttempts: 2, requestTimeout: 1_500 }]);
+  assert.deepEqual(cognitoSettings, [{ maxAttempts: 1, requestTimeout: 1_000 }]);
 });
 
-test('an alert that hangs is given up after 3 s: the request is still answered 200, and the failure is logged and counted', async (t) => {
+test('an alert that hangs is given up after 3 s: the request is still answered 200, and the failure is logged and counted', { timeout: 5_000 }, async (t) => {
   assert.equal(ALERT_DEADLINE_MS, 3_000);
   reset();
   hangPublish = true;

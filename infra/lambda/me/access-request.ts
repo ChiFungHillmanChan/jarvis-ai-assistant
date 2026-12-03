@@ -8,13 +8,15 @@ import { activeGrant } from '../ai-proxy/entitlement';
 import type { Grant } from '../ai-proxy/entitlement';
 import { userHash } from '../ai-proxy/log';
 
-/** The alert's Cognito and SNS calls: at most one retry, each attempt given up after 1.5 s without an answer. */
+/** The alert's SNS publish: at most one retry, each attempt given up after 1.5 s without an answer. */
 export const ALERT_CLIENT_CONFIG = { maxAttempts: 2, requestHandler: { requestTimeout: 1_500 } };
+/** The email lookup gets one attempt only, so a hung Cognito call still leaves time for the publish. */
+export const EMAIL_LOOKUP_CONFIG = { maxAttempts: 1, requestHandler: { requestTimeout: 1_000 } };
 /** The whole alert gives up after this, so the 5 s function always answers once the request is recorded. */
 export const ALERT_DEADLINE_MS = 3_000;
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
-const cognito = new CognitoIdentityProviderClient(ALERT_CLIENT_CONFIG);
+const cognito = new CognitoIdentityProviderClient(EMAIL_LOOKUP_CONFIG);
 const sns = new SNSClient(ALERT_CLIENT_CONFIG);
 
 /** An AWS error's name when it is a plain identifier, else "Error": never a message, which could hold user data. */
@@ -37,22 +39,23 @@ function alertFailed(sub: string, step: 'email' | 'publish' | 'deadline', error:
   }));
 }
 
-/** True when the user already has an active grant. A failed read answers false, so the founder is still told. */
-async function hasActiveGrant(sub: string): Promise<boolean> {
+/** The user's in-date grant, if any. A failed read answers null: the email then simply leaves that line out. */
+async function currentGrant(sub: string): Promise<Grant | null> {
   try {
     const out = await ddb.send(new QueryCommand({ TableName: process.env.AI_GRANTS_TABLE!, KeyConditionExpression: 'userId = :u', ExpressionAttributeValues: { ':u': sub } }));
-    return activeGrant((out.Items ?? []) as Grant[], new Date()) !== null;
+    return activeGrant((out.Items ?? []) as Grant[], new Date());
   } catch {
-    return false;
+    return null;
   }
 }
 
 /**
- * Emails the founder about a newly recorded request (the env's credit-alerts topic), unless the user already has an
- * active grant. Never throws: the request is already recorded, so a failure only logs (see alertFailed).
+ * Emails the founder about a newly recorded request (the env's credit-alerts topic). A user who already holds an
+ * in-date grant is still announced (they may have used it up), with a line saying so. Never throws: the request is
+ * already recorded, so a failure only logs (see alertFailed).
  */
 async function alertFounder(sub: string, username: string, requestedAt: string): Promise<void> {
-  if (await hasActiveGrant(sub)) return;
+  const grant = await currentGrant(sub);
   const env = process.env.ENV_NAME!;
   let email: string | null = null;
   try {
@@ -62,7 +65,7 @@ async function alertFounder(sub: string, username: string, requestedAt: string):
     alertFailed(sub, 'email', errorName(error));
   }
   try {
-    await sns.send(new PublishCommand({ TopicArn: process.env.ACCESS_ALERT_TOPIC_ARN!, ...accessAlert(env, requestedAt, sub, email) }));
+    await sns.send(new PublishCommand({ TopicArn: process.env.ACCESS_ALERT_TOPIC_ARN!, ...accessAlert(env, requestedAt, sub, email, grant) }));
   } catch (error) {
     alertFailed(sub, 'publish', errorName(error));
   }
