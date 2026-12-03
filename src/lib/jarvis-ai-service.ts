@@ -354,14 +354,17 @@ export function historyPage(cursor: string | null): Promise<Page<HistoryRow>> {
 
 /**
  * Whether a top-up started when the account stood at `before` has reached
- * it at `after`: a purchase not listed before, a higher balance, or a
- * smaller amount owing (a top-up pays that off first).
+ * it at `after`: a purchase not listed before, or a higher balance. A
+ * smaller amount owing alone is not one: a top-up pays the debt off first,
+ * but so does the hold a request releases when it finishes. A top-up that
+ * only paid off a debt is still listed as a purchase, so it is found by its
+ * new id. The caller compares readings of one account only.
  */
 export function topUpArrived(before: JarvisAiCredit | null | undefined, after: JarvisAiCredit | null | undefined): boolean {
   if (!before || !after) return false;
   const known = new Set((before.lots ?? []).map(lot => lot.id));
   if ((after.lots ?? []).some(lot => !known.has(lot.id))) return true;
-  return (after.balance?.usd_micros ?? 0) > (before.balance?.usd_micros ?? 0) || debtMicros(after) < debtMicros(before);
+  return (after.balance?.usd_micros ?? 0) > (before.balance?.usd_micros ?? 0);
 }
 
 /** The line for a top-up that could not be started (payments::credit::CreditError); never the error as it came. */

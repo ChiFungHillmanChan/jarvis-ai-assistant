@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useUiLocale } from '../../i18n';
+import { onAccountChanged } from '../../lib/account';
 import { createAccountMonitor, type PaymentState } from '../../lib/account-monitor';
 import { accountStatus, paymentsReopenUrl } from '../../lib/commands';
 import { NOT_OFFERED, TOP_UP_PACKS_HKD, creditLine, historyPage, startTopUp, status as jarvisAiStatus, topUpArrived, topUpErrorLine, usagePage, type HistoryRow, type JarvisAiCredit as Credit, type JarvisAiStatus, type UsageRow } from '../../lib/jarvis-ai-service';
@@ -31,23 +32,29 @@ export default function JarvisAiCredit({ id, title }: { id: string; title: strin
   const [listError, setListError] = useState<'requests' | 'history' | null>(null);
   const live = useRef(true);
   // What the account stood at when the top-up started: its credit has arrived once the account shows more.
+  // It is kept for that sign-in only, and until the top-up is confirmed: then nothing is compared with it again.
   const before = useRef<Credit | null>(null);
+  const forget = () => { before.current = null; };
   const monitor = useRef<ReturnType<typeof createAccountMonitor> | null>(null);
 
   // `refresh` asks the server again; without it a figure read in the last minute is shown.
   const read = (refresh = true) => jarvisAiStatus(refresh).then(next => {
     if (!live.current) return;
+    if (!next.signed_in) forget();
     setStatus(next);
     // Read after the wait ran out, or on coming back from the browser: the credit may be there now.
-    if (topUpArrived(before.current, next.credit)) { monitor.current?.cancelPayment(); setPayment('confirmed'); }
+    if (topUpArrived(before.current, next.credit)) { forget(); monitor.current?.cancelPayment(); setPayment('confirmed'); }
   }, () => { if (live.current) setStatus(afterFailedRead); });
 
   useEffect(() => {
     live.current = true;
     const watcher = createAccountMonitor({
       fetchStatus: accountStatus,
-      onStatus: next => setStatus(now => ({ ...now, signed_in: next.signed_in, credit: next.jarvis_ai ?? null })),
-      onPayment: setPayment,
+      onStatus: next => {
+        if (!next.signed_in) forget();
+        setStatus(now => ({ ...now, signed_in: next.signed_in, credit: next.jarvis_ai ?? null }));
+      },
+      onPayment: state => { if (state === 'confirmed') forget(); setPayment(state); },
       onError: () => {},
       confirmed: next => topUpArrived(before.current, next.jarvis_ai),
     });
@@ -56,8 +63,11 @@ export default function JarvisAiCredit({ id, title }: { id: string; title: strin
     // The payment page sends the user back to JARVIS: the account is read again.
     const resume = () => { if (document.visibilityState !== 'hidden') void read(false); };
     window.addEventListener('focus', resume);
+    // A sign-in or sign-out anywhere in the app: a top-up started before belongs to that session, so the wait for it ends.
+    const unsubscribe = onAccountChanged(() => { forget(); watcher.cancelPayment(); setPage(null); });
     return () => {
       live.current = false;
+      unsubscribe();
       window.removeEventListener('focus', resume);
       watcher.dispose();
       monitor.current = null;
@@ -132,7 +142,7 @@ export default function JarvisAiCredit({ id, title }: { id: string; title: strin
       </div>
 
       <div className="settings-credit-actions">
-        {TOP_UP_PACKS_HKD.map(pack => <Button key={pack} kind="secondary" disabled={blocked !== null || busy} onClick={() => topUp(pack)} onError={failed}>{text(`Top up HK$${pack}`, `增值 HK$${pack}`)}</Button>)}
+        {TOP_UP_PACKS_HKD.map(pack => <Button key={pack} kind="secondary" disabled={blocked !== null || busy || payment === 'waiting'} onClick={() => topUp(pack)} onError={failed}>{text(`Top up HK$${pack}`, `增值 HK$${pack}`)}</Button>)}
         {page && payment !== 'confirmed' && <Button kind="quiet" onClick={reopen} onError={failed}>{t('reopenCheckout')}</Button>}
         {payment === 'unconfirmed' && <Button kind="quiet" onClick={() => read()}>{t('refresh')}</Button>}
       </div>

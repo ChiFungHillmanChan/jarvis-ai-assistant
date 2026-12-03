@@ -325,8 +325,12 @@ test('a top-up: the three amounts, the command, and when it has arrived', async 
   assert.equal(topUpArrived(both, { ...both, balance: { usd_micros: 7_000_000, hkd: '54.60' } }), false, 'a lower balance is not one either');
   assert.equal(topUpArrived(both, { ...both, lots: [...lots, bought] }), true);
   assert.equal(topUpArrived(both, { ...both, balance: { usd_micros: 20_923_076, hkd: '163.20' } }), true);
-  // A top-up smaller than what is owed adds no balance: the debt falls.
-  assert.equal(topUpArrived({ ...inDebt, debt_usd_micros: 12_820_512 }, { ...inDebt, debt_usd_micros: 6_410_256 }), true);
+  // A top-up smaller than what is owed adds no balance: the debt falls, and the purchase is listed by its new id.
+  const payingOff = { ...bought, remaining_usd_micros: 0, remaining_hkd: '0.00', status: 'depleted' };
+  assert.equal(topUpArrived({ ...inDebt, debt_usd_micros: 12_820_512 }, { ...inDebt, debt_usd_micros: 6_410_256, lots: [...inDebt.lots!, payingOff] }), true);
+  // The debt falls with no new purchase: a hold released when a request finished paid it, not a top-up.
+  assert.equal(topUpArrived({ ...inDebt, debt_usd_micros: 12_820_512 }, { ...inDebt, debt_usd_micros: 6_410_256 }), false);
+  assert.equal(topUpArrived({ ...inDebt, debt_usd_micros: 1_282_051 }, { ...zeroBalance, debt_usd_micros: 0 }), false);
   assert.equal(topUpArrived(inDebt, { ...zeroBalance, lots: [...zeroBalance.lots!, { ...bought, remaining_hkd: '90.00' }], balance: { usd_micros: 11_538_461, hkd: '90.00' } }), true);
   // What the account stood at is not known, or the server reported nothing: nothing is claimed.
   assert.equal(topUpArrived(null, both), false);
@@ -425,7 +429,9 @@ test('Settings, Usage shows the JARVIS AI section first, from the server\'s figu
   assert.match(section, /\} else if \(!credit\) \{\s*body = <p className="settings-usage-empty">\s*\{text\('Your JARVIS AI credit could not be read just now\.'/);
   // The figures, the buttons, what a top-up is, the purchases, the notices, the features and the two lists.
   assert.match(section, /creditFigures\(credit, locale, text\)\.map\(/);
-  assert.match(section, /TOP_UP_PACKS_HKD\.map\(pack => <Button key=\{pack\} kind="secondary" disabled=\{blocked !== null \|\| busy\} onClick=\{\(\) => topUp\(pack\)\} onError=\{failed\}>\{text\(`Top up HK\$\$\{pack\}`, `增值 HK\$\$\{pack\}`\)\}<\/Button>\)/);
+  // While a top-up is waited for, no second one can be started (its arrival would confirm the wrong one); opening the page again stays.
+  assert.match(section, /TOP_UP_PACKS_HKD\.map\(pack => <Button key=\{pack\} kind="secondary" disabled=\{blocked !== null \|\| busy \|\| payment === 'waiting'\} onClick=\{\(\) => topUp\(pack\)\} onError=\{failed\}>\{text\(`Top up HK\$\$\{pack\}`, `增值 HK\$\$\{pack\}`\)\}<\/Button>\)/);
+  assert.match(section, /\{page && payment !== 'confirmed' && <Button kind="quiet" onClick=\{reopen\} onError=\{failed\}>\{t\('reopenCheckout'\)\}<\/Button>\}/);
   assert.match(section, /<p className="ui-hint">\{topUpTerms\(text\)\}<\/p>/);
   assert.match(section, /lots\.map\(lot => lotLine\(lot, locale, text\)\)/);
   assert.match(section, /featureLines\(credit, text\)/);
@@ -438,7 +444,16 @@ test('Settings, Usage shows the JARVIS AI section first, from the server\'s figu
   assert.match(section, /confirmed: next => topUpArrived\(before\.current, next\.jarvis_ai\),/);
   assert.match(section, /if \(opened\.browser_opened\) monitor\.current\?\.waitForPayment\(\);/);
   // Read again by hand, or on coming back: credit that is there now ends the wait as received.
-  assert.match(section, /if \(topUpArrived\(before\.current, next\.credit\)\) \{ monitor\.current\?\.cancelPayment\(\); setPayment\('confirmed'\); \}/);
+  assert.match(section, /if \(topUpArrived\(before\.current, next\.credit\)\) \{ forget\(\); monitor\.current\?\.cancelPayment\(\); setPayment\('confirmed'\); \}/);
+  // What the account stood at is dropped once the top-up is confirmed, once nobody is signed in, and on any sign-in or
+  // sign-out in the app (the status read here carries no account id to compare), so another account is never "received".
+  assert.match(section, /const forget = \(\) => \{ before\.current = null; \};/);
+  assert.match(section, /if \(!live\.current\) return;\s*if \(!next\.signed_in\) forget\(\);\s*setStatus\(next\);/);
+  assert.match(section, /onStatus: next => \{\s*if \(!next\.signed_in\) forget\(\);/);
+  assert.match(section, /onPayment: state => \{ if \(state === 'confirmed'\) forget\(\); setPayment\(state\); \},/);
+  assert.match(section, /const unsubscribe = onAccountChanged\(\(\) => \{ forget\(\); watcher\.cancelPayment\(\); setPage\(null\); \}\);/);
+  assert.match(section, /return \(\) => \{\s*live\.current = false;\s*unsubscribe\(\);/);
+  assert.equal(section.match(/before\.current = /g)?.length, 2, 'set when a top-up starts, and cleared in one place');
   assert.match(section, /paymentsReopenUrl\(page\.url, page\.session_generation\)/);
   assert.match(section, /window\.addEventListener\('focus', resume\);/, 'coming back from the browser reads the account again');
   // The shared controls, no figure of its own, and written Chinese.
