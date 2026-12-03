@@ -149,6 +149,13 @@ pub fn mail_set_auto_triage(db: State<Arc<Database>>, enabled: bool) -> Result<(
     store::set_auto_triage(&db, enabled)
 }
 
+/// "Try again" for mail that sorting gave up on after
+/// store::MAX_PAID_ATTEMPTS paid attempts: the next run picks it again.
+#[tauri::command]
+pub fn mail_retry_failed_triage(db: State<Arc<Database>>) -> Result<usize, String> {
+    store::clear_triage_failures(&db)
+}
+
 #[tauri::command]
 pub fn mail_set_attention(db: State<Arc<Database>>, message_id: i64, attention: bool) -> Result<(), String> {
     store::set_attention(&db, message_id, attention)

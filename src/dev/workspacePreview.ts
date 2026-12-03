@@ -27,7 +27,7 @@ export function installWorkspacePreview() {
   let mailItems = MAIL.flatMap(({ subject, sender, dueDays, evidence, followUp }, index) => followUp && evidence ? [{ id: index + 1, message_id: index + 1, kind: followUp.kind, title_i18n: followUp.title, title: '', due_date: dueDays === null ? null : shift(dueDays), due_time: followUp.time, end_time: followUp.end, location: null, evidence, evidence_verified: index !== 2, status: 'open', remind_at: null as string | null, reminded_at: null, calendar_event_id: null as string | null, subject, sender, superseded_by: null as number | null }] : []);
   const localItem = (i: typeof mailItems[number]) => ({ ...i, title: tr(i.title_i18n) });
   let triageEnabled = true;
-  const triageStatus = () => ({ enabled: triageEnabled, typesafe_key: true, openai_key: true, chosen_ai: homeNeedsAi ? null : currentAiValue?.label ?? null, untriaged: 3, attention: messages.filter(m => m.triage.attention).length, open_items: mailItems.filter(i => i.status === 'open').length, categories: ['work', 'jobs', 'finance', 'schedule', 'account', 'personal', 'promotions'].map(c => [c, messages.filter(m => m.triage.category === c).length]) });
+  const triageStatus = () => ({ enabled: triageEnabled, typesafe_key: true, openai_key: true, chosen_ai: homeNeedsAi ? null : currentAiValue?.label ?? null, untriaged: 3, given_up: 0, attention: messages.filter(m => m.triage.attention).length, open_items: mailItems.filter(i => i.status === 'open').length, categories: ['work', 'jobs', 'finance', 'schedule', 'account', 'personal', 'promotions'].map(c => [c, messages.filter(m => m.triage.category === c).length]) });
   let tasks = TASKS.map(([title, days], index) => ({ id: index + 1, title_i18n: title, deadline: shift(days), priority: 1, status: 'pending', source: 'manual', created_at: null }));
   const localTasks = () => tasks.map(({ title_i18n, ...t }) => ({ ...t, title: tr(title_i18n), description: null }));
   // Events added in this page (New event, or by asking the assistant) keep the title they were given.
@@ -329,6 +329,7 @@ export function installWorkspacePreview() {
       case 'list_bedrock_models': return { source: 'fallback', region: aws.region, reason: 'no_credentials', missing_permissions: [], default_model: { id: 'sample-bedrock', name: 'Sample Bedrock model' }, models: [] };
       case 'mail_save_settings': Object.assign(mailSettings, args.input); return null;
       case 'mail_set_auto_triage': triageEnabled = args.enabled; return null;
+      case 'mail_retry_failed_triage': return 0;
       case 'add_local_endpoint': { const ep = { ...endpoints[0], id: `sample-${endpoints.length + 1}`, name: args.name, url: args.url, backend_type: args.backendType ?? 'generic', last_health_status: false }; endpoints = [...endpoints, ep]; return ep; }
       case 'remove_local_endpoint': endpoints = endpoints.filter(e => e.id !== args.id); return null;
       case 'test_endpoint_connection': return { reachable: true, model_count: 1, latency_ms: 42 };

@@ -65,6 +65,10 @@ const messages = {
   dailyBriefingNext: ['The next briefing comes at the next {time}.', '下一次簡報會在下一個 {time} 顯示。'],
   briefTitle: ['Today’s briefing', '今日簡報'], briefSummaryPending: ['The AI summary will be added when the network is available.', '網絡可用時會補上 AI 摘要。'],
   briefSummaryFailed: ['The AI summary could not be prepared: {reason}', '未能準備 AI 摘要：{reason}'], briefShownLate: ['Shown after its scheduled time, so it was not read aloud.', '顯示時間晚於排程時間，因此沒有朗讀。'],
+  // Mail that AI sorting gave up on after its paid tries (src/pages/EmailPage.tsx; store::MAX_PAID_ATTEMPTS).
+  mailSortGaveUpOne: ['1 email could not be sorted after {tries} tries.', '有 1 封郵件嘗試整理 {tries} 次仍未成功。'],
+  mailSortGaveUp: ['{count} emails could not be sorted after {tries} tries.', '有 {count} 封郵件嘗試整理 {tries} 次仍未成功。'],
+  mailSortTryAgain: ['Try again', '再試一次'], mailSortRetrying: ['Retry sorting', '重新嘗試整理'],
   // The consent card (src/components/ConsentCard.tsx). The keys are named by the model registry (providers[].consent_copy_keys).
   consentGeminiBillingBlocked: ['Email, calendar content and voice recordings are not sent to {label} yet. Gemini’s free tier may use what it receives to improve Google’s products; the paid tier does not. Check that billing is set up for your Gemini API key, then confirm.', '電郵、日曆內容及語音錄音暫未傳送至 {label}。Gemini 免費方案可能會以收到的內容改進 Google 的產品，付費方案則不會。請先確認你的 Gemini API 密鑰已設定付費，然後按確認。'],
   consentGeminiBillingConfirm: ['My Gemini API key has billing set up. Send email, calendar content and voice to {label}', '我的 Gemini API 密鑰已設定付費，可傳送電郵、日曆內容及語音至 {label}'],

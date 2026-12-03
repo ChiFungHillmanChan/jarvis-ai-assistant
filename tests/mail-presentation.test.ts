@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analysisSource, fileSize, mailSourceUrl, parseSender, readableBody, revealMailSource } from '../src/lib/mail-presentation.ts';
+import { analysisSource, fileSize, gaveUpText, MAIL_SORT_MAX_TRIES, mailSourceUrl, parseSender, readableBody, revealMailSource } from '../src/lib/mail-presentation.ts';
+import { translate, type MessageKey } from '../src/i18n/catalog.ts';
 
 test('Gmail source links target the message and its owning account', () => {
   const href = mailSourceUrl({ provider_id: '18afe12b09', account_email: 'first+work@example.test' });
@@ -119,4 +120,16 @@ test('a group analysis names the AI that answered and says Ollama only when it w
   assert.equal(analysisSource({ mode: 'bedrock', model: 'amazon.nova-lite-v1:0' }, text), 'AWS Bedrock amazon.nova-lite-v1:0');
   assert.equal(analysisSource({ mode: 'local', model: 'qwen3:8b' }, text), 'Local Ollama qwen3:8b');
   assert.equal(analysisSource({ mode: 'local', model: 'qwen3:8b' }, (_en, zh) => zh), '本機 Ollama qwen3:8b');
+});
+
+test('mail that sorting gave up on is reported in both languages, and nothing is said when there is none', () => {
+  const en = (key: MessageKey, params?: Record<string, number>) => translate('en', key, params);
+  const zh = (key: MessageKey, params?: Record<string, number>) => translate('zh-HK', key, params);
+  assert.equal(MAIL_SORT_MAX_TRIES, 3);
+  assert.equal(gaveUpText(0, en), null);
+  assert.equal(gaveUpText(1, en), '1 email could not be sorted after 3 tries.');
+  assert.equal(gaveUpText(2, en), '2 emails could not be sorted after 3 tries.');
+  assert.equal(gaveUpText(2, zh), '有 2 封郵件嘗試整理 3 次仍未成功。');
+  assert.equal(translate('en', 'mailSortTryAgain'), 'Try again');
+  assert.equal(translate('zh-HK', 'mailSortTryAgain'), '再試一次');
 });

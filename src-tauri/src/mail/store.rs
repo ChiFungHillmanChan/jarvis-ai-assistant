@@ -566,11 +566,22 @@ pub struct NewItem {
     pub same_as: Vec<i64>,
 }
 
+/// Paid attempts (a model answered, so the request was billed) after which a
+/// message that still could not be sorted is no longer picked, so one bad
+/// email cannot be charged on every run. "Try again" gives it as many more.
+pub const MAX_PAID_ATTEMPTS: i64 = 3;
+
+/// SQL: message `m` has used up its paid attempts.
+fn gave_up() -> String {
+    format!("EXISTS(SELECT 1 FROM mail_triage_failures f WHERE f.message_id=m.id AND f.paid_attempts>={MAX_PAID_ATTEMPTS})")
+}
+
 /// Newest untriaged messages first, so a capped run covers what the user is
-/// most likely to be looking at.
+/// most likely to be looking at. Messages that used up their paid attempts
+/// are left out.
 pub fn untriaged_messages(db: &Database, limit: usize) -> Result<Vec<TriageInput>, String> {
     let conn = db.conn.lock().map_err(err)?;
-    let mut stmt = conn.prepare("SELECT m.id,m.thread_id,m.sender,m.subject,m.snippet,m.body,m.received_at FROM mail_messages m LEFT JOIN mail_triage t ON t.message_id=m.id WHERE t.message_id IS NULL ORDER BY m.received_at DESC,m.id DESC LIMIT ?1").map_err(err)?;
+    let mut stmt = conn.prepare(&format!("SELECT m.id,m.thread_id,m.sender,m.subject,m.snippet,m.body,m.received_at FROM mail_messages m LEFT JOIN mail_triage t ON t.message_id=m.id WHERE t.message_id IS NULL AND NOT {} ORDER BY m.received_at DESC,m.id DESC LIMIT ?1", gave_up())).map_err(err)?;
     let rows = stmt
         .query_map([limit as i64], |r| {
             Ok(TriageInput {
@@ -591,7 +602,29 @@ pub fn untriaged_messages(db: &Database, limit: usize) -> Result<Vec<TriageInput
 
 pub fn untriaged_count(db: &Database) -> Result<i64, String> {
     db.conn.lock().map_err(err)?
-        .query_row("SELECT COUNT(*) FROM mail_messages m LEFT JOIN mail_triage t ON t.message_id=m.id WHERE t.message_id IS NULL", [], |r| r.get(0))
+        .query_row(&format!("SELECT COUNT(*) FROM mail_messages m LEFT JOIN mail_triage t ON t.message_id=m.id WHERE t.message_id IS NULL AND NOT {}", gave_up()), [], |r| r.get(0))
+        .map_err(err)
+}
+
+/// Counts one paid attempt that did not sort `message_id`. `error` is
+/// JARVIS's own error text, never mail content; it is cut short.
+pub fn record_paid_failure(db: &Database, message_id: i64, error: Option<&str>) -> Result<(), String> {
+    let error: Option<String> = error.map(|e| e.chars().take(300).collect());
+    db.conn.lock().map_err(err)?
+        .execute(
+            "INSERT INTO mail_triage_failures(message_id,paid_attempts,last_error,last_attempt_at) VALUES (?1,1,?2,datetime('now'))
+             ON CONFLICT(message_id) DO UPDATE SET paid_attempts=paid_attempts+1,last_error=excluded.last_error,last_attempt_at=excluded.last_attempt_at",
+            params![message_id, error],
+        )
+        .map(|_| ())
+        .map_err(err)
+}
+
+/// "Try again": forgets every failed attempt, so the next run picks those
+/// messages again, each with MAX_PAID_ATTEMPTS more. Returns how many.
+pub fn clear_triage_failures(db: &Database) -> Result<usize, String> {
+    db.conn.lock().map_err(err)?
+        .execute("DELETE FROM mail_triage_failures", [])
         .map_err(err)
 }
 
@@ -735,6 +768,8 @@ pub fn save_triage(
     tx.execute("INSERT INTO mail_triage(message_id,category,category_confidence,needs_reply,action_required,has_date,importance,sent_by_owner,attention,summary,decided_by,jev_model,luna_model,corrects_earlier) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
       ON CONFLICT(message_id) DO UPDATE SET category=excluded.category,category_confidence=excluded.category_confidence,needs_reply=excluded.needs_reply,action_required=excluded.action_required,has_date=excluded.has_date,importance=excluded.importance,sent_by_owner=excluded.sent_by_owner,attention=excluded.attention,summary=excluded.summary,decided_by=excluded.decided_by,jev_model=excluded.jev_model,luna_model=excluded.luna_model,corrects_earlier=excluded.corrects_earlier,triaged_at=datetime('now')",
       params![message_id,triage.category,triage.category_confidence,triage.needs_reply,triage.action_required,triage.has_date,triage.importance,triage.sent_by_owner,triage.attention,triage.summary,triage.decided_by,jev_model,luna_model,corrects_earlier]).map_err(err)?;
+    // Sorted: earlier failed attempts no longer matter.
+    tx.execute("DELETE FROM mail_triage_failures WHERE message_id=?1", [message_id]).map_err(err)?;
     // A re-triage replaces untouched suggestions but keeps anything the user
     // has acted on (done, dismissed, reminded or added to the calendar).
     tx.execute("DELETE FROM mail_items WHERE message_id=?1 AND status='open' AND remind_at IS NULL AND calendar_event_id IS NULL", [message_id]).map_err(err)?;
@@ -842,7 +877,8 @@ pub fn triage_status(db: &Database, account_id: Option<&str>, typesafe_key: bool
     let conn = db.conn.lock().map_err(err)?;
     let count = |sql: &str| -> Result<i64, String> { conn.query_row(sql, [account_id], |r| r.get(0)).map_err(err) };
     let enabled: bool = conn.query_row("SELECT auto_triage FROM mail_settings WHERE id=1", [], |r| r.get(0)).map_err(err)?;
-    let untriaged = count("SELECT COUNT(*) FROM mail_messages m LEFT JOIN mail_triage t ON t.message_id=m.id WHERE t.message_id IS NULL AND (?1 IS NULL OR m.account_id=?1)")?;
+    let untriaged = count(&format!("SELECT COUNT(*) FROM mail_messages m LEFT JOIN mail_triage t ON t.message_id=m.id WHERE t.message_id IS NULL AND NOT {} AND (?1 IS NULL OR m.account_id=?1)", gave_up()))?;
+    let given_up = count(&format!("SELECT COUNT(*) FROM mail_messages m LEFT JOIN mail_triage t ON t.message_id=m.id WHERE t.message_id IS NULL AND {} AND (?1 IS NULL OR m.account_id=?1)", gave_up()))?;
     let attention = count("SELECT COUNT(*) FROM mail_triage t JOIN mail_messages m ON m.id=t.message_id WHERE t.attention=1 AND (?1 IS NULL OR m.account_id=?1)")?;
     let open_items = count("SELECT COUNT(*) FROM mail_items i JOIN mail_messages m ON m.id=i.message_id WHERE i.status='open' AND (?1 IS NULL OR m.account_id=?1)")?;
     let mut categories = Vec::with_capacity(MAIL_CATEGORIES.len());
@@ -850,7 +886,7 @@ pub fn triage_status(db: &Database, account_id: Option<&str>, typesafe_key: bool
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM mail_triage t JOIN mail_messages m ON m.id=t.message_id WHERE t.category=?1 AND (?2 IS NULL OR m.account_id=?2)", params![category, account_id], |r| r.get(0)).map_err(err)?;
         categories.push((category.to_string(), n));
     }
-    Ok(MailTriageStatus { enabled, typesafe_key, openai_key, chosen_ai, untriaged, attention, open_items, categories })
+    Ok(MailTriageStatus { enabled, typesafe_key, openai_key, chosen_ai, untriaged, given_up, attention, open_items, categories })
 }
 
 const ITEM_SELECT: &str = "SELECT i.id,i.message_id,i.kind,i.title,i.due_date,i.due_time,i.end_time,i.location,i.evidence,i.evidence_verified,i.status,i.remind_at,i.reminded_at,i.calendar_event_id,m.subject,m.sender,i.superseded_by FROM mail_items i JOIN mail_messages m ON m.id=i.message_id";
@@ -1151,6 +1187,67 @@ mod tests {
         assert_eq!(triage_status(&db, None, true, true, None).unwrap().attention, 1);
         update_item(&db, items[1].id, "dismissed", None).unwrap();
         assert_eq!(triage_status(&db, None, true, true, None).unwrap().attention, 0);
+    }
+
+    /// Mail sorting gives up on a message after MAX_PAID_ATTEMPTS paid
+    /// failures: it is no longer picked or counted as remaining, the status
+    /// counts it as given up, and "Try again" or a successful save clears it.
+    #[test]
+    fn mail_that_failed_its_paid_attempts_is_no_longer_picked_until_try_again() {
+        let db = crate::db::test_database();
+        upsert_account(&db, "a", "me@example.com", true).unwrap();
+        db.conn.lock().unwrap().execute_batch("INSERT INTO mail_messages(id,account_id,provider_id,sender,received_at) VALUES
+            (1,'a','p1','x@y.com','2026-09-20T10:00:00Z'),
+            (2,'a','p2','x@y.com','2026-09-21T10:00:00Z');").unwrap();
+        let picked = || untriaged_messages(&db, 100).unwrap().iter().map(|m| m.id).collect::<Vec<_>>();
+        let counts = || { let s = triage_status(&db, None, true, false, None).unwrap(); (untriaged_count(&db).unwrap(), s.untriaged, s.given_up) };
+
+        for _ in 1..MAX_PAID_ATTEMPTS {
+            record_paid_failure(&db, 1, Some("did not reply with valid JSON")).unwrap();
+        }
+        assert_eq!(picked(), [2, 1], "still picked below the cap");
+        assert_eq!(counts(), (2, 2, 0));
+        record_paid_failure(&db, 1, Some("did not reply with valid JSON")).unwrap();
+        assert_eq!(picked(), [2], "not picked at the cap");
+        assert_eq!(counts(), (1, 1, 1));
+        assert_eq!(triage_status(&db, Some("other"), true, false, None).unwrap().given_up, 0, "per mailbox");
+        // The "Not sorted yet" list still shows it: it is not sorted.
+        assert_eq!(message_ids(&list_messages(&db, None, None, "", 0, Some("untriaged")).unwrap()), [2, 1]);
+
+        // "Try again": picked again, with as many paid attempts again.
+        assert_eq!(clear_triage_failures(&db).unwrap(), 1);
+        assert_eq!(picked(), [2, 1]);
+        assert_eq!(counts(), (2, 2, 0));
+
+        // A successful save clears the count.
+        record_paid_failure(&db, 2, None).unwrap();
+        let triage = MailTriage { category: "work".into(), category_confidence: 0.9, needs_reply: 0.1, action_required: 0.1, has_date: 0.0, importance: 1.0, sent_by_owner: false, attention: false, summary: None, decided_by: "jev".into() };
+        save_triage(&db, 2, "x@y.com", &triage, "jev", None, false, &[]).unwrap();
+        let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM mail_triage_failures", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+        assert_eq!(picked(), [1]);
+    }
+
+    /// V38 on a database from before it: existing mail is still waiting to
+    /// be sorted, and failed attempts can be counted on it.
+    #[test]
+    fn file_triage_failures_migration_applies_to_an_existing_database() {
+        let file = FileWorkspace::new();
+        let db = crate::db::test_database_at_version(&file.path(), 37);
+        upsert_account(&db, "a", "me@example.com", true).unwrap();
+        db.conn.lock().unwrap().execute("INSERT INTO mail_messages(id,account_id,provider_id,sender,received_at) VALUES (5,'a','p5','x@y.com','2026-09-20T10:00:00Z')", []).unwrap();
+        drop(db);
+
+        let db = file.open();
+        assert_eq!(untriaged_count(&db).unwrap(), 1);
+        for _ in 0..MAX_PAID_ATTEMPTS {
+            record_paid_failure(&db, 5, None).unwrap();
+        }
+        assert_eq!(triage_status(&db, None, true, false, None).unwrap().given_up, 1);
+        // Removing the message removes its count.
+        db.conn.lock().unwrap().execute("DELETE FROM mail_messages WHERE id=5", []).unwrap();
+        let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM mail_triage_failures", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
     }
 
     use super::*;

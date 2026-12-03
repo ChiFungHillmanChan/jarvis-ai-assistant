@@ -70,7 +70,14 @@ export function sortedByText(triage: Pick<MailTriageStatus, 'typesafe_key' | 'ch
     ? text(`${chosenAi}, the AI you chose, decides the category, writes a summary and finds dates.`, `由你選擇的 ${chosenAi} 判斷分類、撰寫摘要及找出日期。`)
     : text("Choose your AI in Settings → Your AI first.", "請先到「設定 → 你的 AI」選擇 AI。");
 }
-export const MAIL_CATEGORIES = ['work', 'jobs', 'finance', 'schedule', 'account', 'personal', 'promotions'] as const;
+/** Paid tries before AI sorting gives up on an email (store::MAX_PAID_ATTEMPTS in src-tauri/src/mail/store.rs). */
+export const MAIL_SORT_MAX_TRIES = 3;
+/** The line for emails AI sorting gave up on, or null when there are none. */
+export function gaveUpText(givenUp: number, t: (key: 'mailSortGaveUp' | 'mailSortGaveUpOne', params: Record<string, number>) => string): string | null {
+  if (givenUp <= 0) return null;
+  return givenUp === 1 ? t('mailSortGaveUpOne', { tries: MAIL_SORT_MAX_TRIES }) : t('mailSortGaveUp', { count: givenUp, tries: MAIL_SORT_MAX_TRIES });
+}
+export const MAIL_CATEGORIES = ['work','jobs', 'finance', 'schedule', 'account', 'personal', 'promotions'] as const;
 export type Category = typeof MAIL_CATEGORIES[number];
 
 export function categoryLabel(category: string, text: Text): string {
