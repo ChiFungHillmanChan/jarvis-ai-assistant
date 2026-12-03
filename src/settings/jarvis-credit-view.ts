@@ -58,6 +58,9 @@ export function creditFigures(credit: JarvisAiCredit, locale: UiLocale, text: Te
     const used = inHkd ? hkd(inHkd.used) : usd(allowance.used_usd_micros);
     const included = inHkd ? hkd(inHkd.included) : usd(allowance.included_usd_micros);
     const resets = allowance.resets_at ? dayLabel(allowance.resets_at, locale) : null;
+    // A trial is one credit for its whole life: it ends on that date, it is never refilled.
+    const trial = credit.state === 'grant_trial' || credit.state === 'trial';
+    const ending = !resets ? '' : trial ? text(` Ends ${resets}.`, `將於 ${resets} 結束。`) : text(` Resets ${resets}.`, `${resets} 重設。`);
     // In the server's HK$, what is left is its own figure. In US$ it is rounded down to the cent, like the credit line: never more than there is.
     const some = inHkd
       ? (nothing(inHkd.left) ? text('Less than HK$0.01', '不足 HK$0.01') : hkd(inHkd.left))
@@ -66,7 +69,7 @@ export function creditFigures(credit: JarvisAiCredit, locale: UiLocale, text: Te
       key: 'allowance',
       label: text('Allowance left', '本期額度尚餘'),
       value: left <= 0 ? text('Used up', '已用完') : some,
-      hint: text(`${used} of ${included} used.`, `已使用 ${used}（共 ${included}）。`) + (resets ? text(` Resets ${resets}.`, `${resets} 重設。`) : ''),
+      hint: text(`${used} of ${included} used.`, `已使用 ${used}（共 ${included}）。`) + ending,
     });
   }
   if (credit.state === 'debt' || debtMicros(credit) > 0) {

@@ -88,6 +88,14 @@ test('the figures: the allowance and the amount owing in the server\'s HK$, or i
   assert.deepEqual(creditFigures(withHkd, 'en', en)[1], { key: 'allowance', label: 'Allowance left', value: 'HK$32.76', hint: 'HK$123.24 of HK$156.00 used. Resets 1 Jan 2027.' });
   assert.deepEqual(creditFigures(withHkd, 'zh-HK', zh)[1], { key: 'allowance', label: '本期額度尚餘', value: 'HK$32.76', hint: '已使用 HK$123.24（共 HK$156.00）。2027年1月1日 重設。' });
   assert.deepEqual(creditFigures(before, 'en', en)[1], { key: 'allowance', label: 'Allowance left', value: 'US$4.20', hint: 'US$15.80 of US$20.00 used. Resets 1 Jan 2027.' });
+  // A trial is one credit for its whole life: its date is when it ends, not when it is refilled.
+  for (const state of ['grant_trial', 'trial']) {
+    assert.deepEqual(creditFigures({ ...withHkd, state }, 'en', en)[1].hint, 'HK$123.24 of HK$156.00 used. Ends 1 Jan 2027.', state);
+    assert.deepEqual(creditFigures({ ...withHkd, state }, 'zh-HK', zh)[1].hint, '已使用 HK$123.24（共 HK$156.00）。將於 2027年1月1日 結束。', state);
+    assert.doesNotMatch(creditFigures({ ...before, state }, 'en', en)[1].hint + creditFigures({ ...before, state }, 'zh-HK', zh)[1].hint, /Resets|重設/, state);
+  }
+  // No date sent: nothing is said about one.
+  assert.equal(creditFigures({ ...withHkd, state: 'grant_trial', allowance: { ...withHkd.allowance!, resets_at: null } }, 'en', en)[1].hint, 'HK$123.24 of HK$156.00 used.');
   // What is left is the server's string as sent: it is not subtracted here.
   assert.equal(creditFigures(used(15_800_000, '123.24', '32.75'), 'en', en)[1].value, 'HK$32.75');
   assert.equal(creditFigures(used(20_000_000, '156.00', '0.00'), 'en', en)[1].value, 'Used up');
