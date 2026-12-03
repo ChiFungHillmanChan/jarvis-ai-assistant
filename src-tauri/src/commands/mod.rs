@@ -26,6 +26,7 @@ pub mod storage;
 pub mod system;
 pub mod system_check;
 pub mod tasks;
+pub mod update;
 pub mod voice_setup;
 
 pub mod setup;

@@ -401,6 +401,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::update::update_check,
+            commands::update::update_download,
+            commands::update::update_install,
             commands::mail::mail_workspace,
             commands::mail::mail_connect_account,
             commands::mail::mail_cancel_connect,
@@ -722,6 +725,19 @@ mod tests {
             "commands::payments::jarvis_ai_billing_history",
             "commands::payments::jarvis_ai_request_access",
         ] {
+            assert!(handler_block.contains(command), "{command} must be registered in generate_handler!");
+        }
+    }
+
+    /// The update toast is the only way to update JARVIS; an unregistered
+    /// command would leave every user on the version they have.
+    #[test]
+    fn update_commands_are_registered() {
+        let lib_rs = include_str!("lib.rs");
+        let handler_start = lib_rs.find("tauri::generate_handler![").expect("generate_handler! block must exist in lib.rs");
+        let handler_len = lib_rs[handler_start..].find(']').expect("generate_handler! block must be closed");
+        let handler_block = &lib_rs[handler_start..handler_start + handler_len];
+        for command in ["commands::update::update_check", "commands::update::update_download", "commands::update::update_install"] {
             assert!(handler_block.contains(command), "{command} must be registered in generate_handler!");
         }
     }

@@ -1,9 +1,11 @@
 // How JARVIS updates itself, and when the update toast is on screen.
 //
-// An update downloads in the background as soon as a check finds one. The toast
-// appears only when it is ready, and its one action restarts into the new
-// version. The toast is the only update affordance in the app, so these rules
-// decide whether a user can update at all.
+// An update downloads as soon as a check finds one, and the toast shows its
+// progress from the start; once it is ready, the toast's one action restarts
+// into the new version. A finished download is kept on disk (see
+// src-tauri/src/commands/update.rs), so a relaunch offers it again at once
+// instead of downloading it a second time. The toast is the only update
+// affordance in the app, so these rules decide whether a user can update at all.
 
 /** How often a long-running session checks again when no update was found. */
 export const RECHECK_MS = 6 * 60 * 60 * 1000;
@@ -21,22 +23,26 @@ export const RESTART_GRACE_MS = 15 * 1000;
 /** The updater handle for one found version. */
 export interface PendingUpdate {
   version: string;
-  download(): Promise<void>;
+  /** `progress` gets the fraction done, 0 to 1, or null while the size is unknown. */
+  download(progress: (fraction: number | null) => void): Promise<void>;
   install(): Promise<void>;
   close(): Promise<void>;
 }
 
-// idle: nothing to show (no update yet, or still downloading in the background).
+// idle: nothing to show (no update found, or a failed download waiting to retry).
+// downloading: an update was found and is downloading; `progress` says how far.
 // download-failed: every download this session failed; the next launch tries again.
 // ready: downloaded; Restart installs and relaunches.
 // restarting: installing and relaunching.
 // install-failed: the install was refused; Restart tries again.
 // restart-failed: installed, but JARVIS did not restart; reopening finishes it.
-export type UpdatePhase = 'idle' | 'download-failed' | 'ready' | 'restarting' | 'install-failed' | 'restart-failed';
+export type UpdatePhase = 'idle' | 'downloading' | 'download-failed' | 'ready' | 'restarting' | 'install-failed' | 'restart-failed';
 
 export interface UpdateState {
   version: string | null;
   phase: UpdatePhase;
+  /** While downloading: the fraction done, 0 to 1, in whole percent; null while the size is unknown. */
+  progress: number | null;
   dismissed: boolean;
   message: string | null;
 }
@@ -58,7 +64,7 @@ export function createUpdateRunner(options: {
     const timer = setTimeout(run, delay);
     return () => clearTimeout(timer);
   });
-  let state: UpdateState = { version: null, phase: 'idle', dismissed: false, message: null };
+  let state: UpdateState = { version: null, phase: 'idle', progress: null, dismissed: false, message: null };
   let pending: PendingUpdate | null = null;
   let started = false;
   let failedDownloads = 0;
@@ -83,21 +89,27 @@ export function createUpdateRunner(options: {
       schedule(() => void run(), RECHECK_MS);
       return;
     }
+    set({ version: found.version, phase: 'downloading', progress: null });
     try {
-      await found.download();
+      await found.download(fraction => {
+        // Whole percent only: a 16 MB download reports hundreds of chunks.
+        const progress = fraction === null ? null : Math.floor(Math.min(Math.max(fraction, 0), 1) * 100) / 100;
+        if (progress !== state.progress) set({ progress });
+      });
     } catch (error) {
       console.warn('update download failed', error);
       void found.close().catch(() => {});
       failedDownloads += 1;
       if (failedDownloads >= MAX_DOWNLOAD_ATTEMPTS) {
-        set({ version: found.version, phase: 'download-failed' });
+        set({ phase: 'download-failed', progress: null });
         return;
       }
+      set({ phase: 'idle', progress: null });
       schedule(() => void run(), RETRY_MS);
       return;
     }
     pending = found;
-    set({ version: found.version, phase: 'ready' });
+    set({ phase: 'ready', progress: null });
   }
 
   return {
