@@ -171,6 +171,11 @@ test('a day\'s trial place is one conditional update on the counter row: true wh
   // The SDK sends the one-user set as a DynamoDB string set, which is what ADD and contains() need.
   const { marshall } = require('@aws-sdk/util-dynamodb');
   assert.deepEqual(marshall(sent[0][1].ExpressionAttributeValues), { ':user': { SS: ['u1'] }, ':id': { S: 'u1' }, ':max': { N: '5' } });
+  // The total's counter is the same update on its own row of the same partition.
+  sent.length = 0;
+  assert.equal(await reserveTrialSlot(async (c: any) => { sent.push([c.constructor.name, c.input]); return {}; }, 'grants', 'u1', 'total', 100), true);
+  assert.deepEqual([sent[0][1].Key, sent[0][1].ExpressionAttributeValues[':max']], [{ userId: '#auto-trial-day', grantId: 'total' }, 100]);
+  assert.equal(await reserveTrialSlot(async () => { throw ccf(); }, 'grants', 'u1', 'total', 100), false);
 });
 
 test('the proxy reads grants eventually consistent on every request and strongly consistent only before a trial is written', async (t) => {

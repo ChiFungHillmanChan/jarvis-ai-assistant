@@ -114,10 +114,14 @@ export function denial(plan: Plan, usedMicros: number, paused: boolean): Denial 
 export const AUTO_TRIAL_GRANT_ID = 'auto-trial';
 const AUTO_TRIAL_CLOCK_MARGIN_MS = 60_000;
 /**
- * Partition of the grants table that holds one counter row per Hong Kong day (the day is the sort key). It is
- * never a Cognito user id, so no user's grants query can return a counter row.
+ * Partition of the grants table that holds the automatic-trial counter rows: one per Hong Kong day (the day is the
+ * sort key) and one for the environment's total (AUTO_TRIAL_TOTAL_SLOT). It is never a Cognito user id, so no
+ * user's grants query can return a counter row. The proxy's and /me's IAM policies allow UpdateItem on this
+ * partition only, so the total lives here too.
  */
 export const AUTO_TRIAL_COUNTER_USER = '#auto-trial-day';
+/** Sort key of the total's counter row. It can never be a day, which is written YYYY-MM-DD. */
+export const AUTO_TRIAL_TOTAL_SLOT = 'total';
 
 const hkDay = (now: Date): string => new Date(now.getTime() + HK_OFFSET_MS).toISOString().slice(0, 10);
 
@@ -126,7 +130,7 @@ export type GrantItem = Grant & { userId: string };
 
 /** The one automatic trial a user can ever have, or null when automatic trials are off. */
 export function autoTrialGrant(userId: string, config: AiConfig, now: Date): GrantItem | null {
-  if (!(config.autoTrialCreditMicros > 0) || !(config.autoTrialMaxPerDay > 0)) return null;
+  if (!(config.autoTrialCreditMicros > 0) || !(config.autoTrialMaxPerDay > 0) || !(config.autoTrialMaxTotal > 0)) return null;
   const at = now.getTime();
   return {
     userId, grantId: AUTO_TRIAL_GRANT_ID, type: 'trial', creditMicros: config.autoTrialCreditMicros,
@@ -143,14 +147,15 @@ export function autoTrialPut(table: string, item: GrantItem): { TableName: strin
 }
 
 /**
- * UpdateCommand input that takes one of a Hong Kong day's automatic trials for a user. The counter row holds the
- * set of user ids counted that day: a user already in it passes again without being counted twice (a parallel
- * first request, or a retry after a failed write), and a new user is refused once the set holds `max` users.
+ * UpdateCommand input that takes one automatic trial for a user from a counter: a Hong Kong day's (`slot` is the
+ * day) or the environment's total (`slot` is AUTO_TRIAL_TOTAL_SLOT). The counter row holds the set of user ids
+ * counted: a user already in it passes again without being counted twice (a parallel first request, or a retry
+ * after a failed write), and a new user is refused once the set holds `max` users. A refused user is not added.
  */
-export function autoTrialSlotUpdate(table: string, userId: string, day: string, max: number) {
+export function autoTrialSlotUpdate(table: string, userId: string, slot: string, max: number) {
   return {
     TableName: table,
-    Key: { userId: AUTO_TRIAL_COUNTER_USER, grantId: day },
+    Key: { userId: AUTO_TRIAL_COUNTER_USER, grantId: slot },
     UpdateExpression: 'ADD #u :user',
     ConditionExpression: 'attribute_not_exists(#u) OR contains(#u, :id) OR size(#u) < :max',
     ExpressionAttributeNames: { '#u': 'userIds' },
@@ -161,8 +166,8 @@ export function autoTrialSlotUpdate(table: string, userId: string, day: string, 
 export interface TrialIo {
   /** Every grant of the user, read with strong consistency. */
   reload(): Promise<Grant[]>;
-  /** Runs autoTrialSlotUpdate for the user; false when the conditional update found the day full. */
-  reserve(day: string, max: number): Promise<boolean>;
+  /** Runs autoTrialSlotUpdate for the user on `slot`; false when the conditional update found that counter full. */
+  reserve(slot: string, max: number): Promise<boolean>;
   /** Writes the trial row; false when the conditional write found the row already there. */
   create(item: GrantItem): Promise<boolean>;
 }
@@ -171,8 +176,8 @@ export interface TrialIo {
  * Gives a signed-in user who has no grant of any kind (none ever, revoked and expired ones included) their one
  * automatic trial, and returns the grants to resolve the plan from. Nothing is written while trials are off,
  * the service is paused (which includes an invalid config row), the user is suspended, or a subscription
- * already gives them access. At most config.autoTrialMaxPerDay trials are created per Hong Kong day: past that
- * a new user gets none that day and stays not entitled.
+ * already gives them access. At most config.autoTrialMaxPerDay trials are created per Hong Kong day, and at most
+ * config.autoTrialMaxTotal ever: past either, a new user gets none (that day, or for good) and stays not entitled.
  */
 export async function ensureTrial(userId: string, meta: Record<string, unknown> | undefined, grants: Grant[], config: AiConfig, now: Date, io: TrialIo): Promise<Grant[]> {
   // Only for a user who has no access at all: a suspended user gets nothing, and a subscriber keeps their allowance.
@@ -186,6 +191,13 @@ export async function ensureTrial(userId: string, meta: Record<string, unknown> 
   const day = hkDay(now);
   if (!(await io.reserve(day, config.autoTrialMaxPerDay))) {
     writeTrialLog({ event: 'auto_trial_refused', reason: 'daily_limit', userHash: userHash(userId), hkDay: day });
+    return fresh;
+  }
+  // The total is taken after the day, so a user the day refuses never uses up one of the total's places. A user
+  // the total refuses keeps the day's place, which costs nothing once the total is full; if the founder raises the
+  // total later, that user passes the day again (already counted) and gets the trial.
+  if (!(await io.reserve(AUTO_TRIAL_TOTAL_SLOT, config.autoTrialMaxTotal))) {
+    writeTrialLog({ event: 'auto_trial_refused', reason: 'total_limit', userHash: userHash(userId), hkDay: day });
     return fresh;
   }
   // Losing the conditional write means a parallel request created the trial: use that row.

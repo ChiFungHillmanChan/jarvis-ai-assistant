@@ -78,26 +78,29 @@ test('a row built from the shipped defaults with the two runbook overrides is va
   assert.deepEqual(config.models, DEFAULT_CONFIG.models);
 });
 
-test('automatic trials ship at US$1 for 30 days, at most 5 new ones per Hong Kong day', () => {
-  assert.deepEqual([DEFAULT_CONFIG.autoTrialCreditMicros, DEFAULT_CONFIG.autoTrialDays, DEFAULT_CONFIG.autoTrialMaxPerDay], [1_000_000, 30, 5]);
+test('automatic trials ship at US$20 for 30 days, at most 50 new ones per Hong Kong day and 100 in total', () => {
+  assert.deepEqual([DEFAULT_CONFIG.autoTrialCreditMicros, DEFAULT_CONFIG.autoTrialDays, DEFAULT_CONFIG.autoTrialMaxPerDay, DEFAULT_CONFIG.autoTrialMaxTotal], [20_000_000, 30, 50, 100]);
   assert.deepEqual(effectiveConfig(undefined).config, DEFAULT_CONFIG, 'only a missing row uses the shipped trial');
 });
 
 test('a stored row sets the trial, and 0 turns it off', () => {
   assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 }).autoTrialCreditMicros, 0);
   assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialMaxPerDay: 0 }).autoTrialMaxPerDay, 0);
-  const custom = { ...DEFAULT_CONFIG, autoTrialCreditMicros: 500_000, autoTrialDays: 7, autoTrialMaxPerDay: 20 };
+  assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialMaxTotal: 0 }).autoTrialMaxTotal, 0);
+  const custom = { ...DEFAULT_CONFIG, autoTrialCreditMicros: 500_000, autoTrialDays: 7, autoTrialMaxPerDay: 20, autoTrialMaxTotal: 250 };
   assert.deepEqual(parseConfig(custom), custom);
 });
 
 test('a stored row that lacks any trial field means automatic trials are off, never the shipped trial', () => {
   // A row written before automatic trials existed, or by an operator who left a field out, must not start giving credit.
-  const { autoTrialCreditMicros, autoTrialDays, autoTrialMaxPerDay, ...old } = DEFAULT_CONFIG;
+  const { autoTrialCreditMicros, autoTrialDays, autoTrialMaxPerDay, autoTrialMaxTotal, ...old } = DEFAULT_CONFIG;
   const rows = [
     old,
-    { ...old, autoTrialDays, autoTrialMaxPerDay },
-    { ...old, autoTrialCreditMicros, autoTrialMaxPerDay },
-    { ...old, autoTrialCreditMicros, autoTrialDays },
+    { ...old, autoTrialDays, autoTrialMaxPerDay, autoTrialMaxTotal },
+    { ...old, autoTrialCreditMicros, autoTrialMaxPerDay, autoTrialMaxTotal },
+    { ...old, autoTrialCreditMicros, autoTrialDays, autoTrialMaxTotal },
+    // A row written before the total existed: it had the daily limit only, and now gives no trial.
+    { ...old, autoTrialCreditMicros, autoTrialDays, autoTrialMaxPerDay },
     { ...old, autoTrialCreditMicros },
   ];
   for (const row of rows) {
@@ -105,7 +108,7 @@ test('a stored row that lacks any trial field means automatic trials are off, ne
     assert.equal(invalid, false, JSON.stringify(Object.keys(row)));
     assert.equal(config.globalPause, false, 'the service itself keeps running');
     assert.equal(config.autoTrialCreditMicros, 0, JSON.stringify(Object.keys(row)));
-    assert.deepEqual({ ...config, autoTrialCreditMicros, autoTrialDays, autoTrialMaxPerDay }, DEFAULT_CONFIG, 'nothing else changes');
+    assert.deepEqual({ ...config, autoTrialCreditMicros, autoTrialDays, autoTrialMaxPerDay, autoTrialMaxTotal }, DEFAULT_CONFIG, 'nothing else changes');
   }
 });
 
@@ -115,6 +118,7 @@ test('trial fields outside their bounds make the row invalid, which pauses the s
     ['autoTrialCreditMicros', [-1, 1.5, 20_000_001, 2 ** 53, '1000000', null, true, {}]],
     ['autoTrialDays', [0, -1, 1.5, 367, '30', null, true, {}]],
     ['autoTrialMaxPerDay', [-1, 1.5, 1001, 2 ** 53, '5', null, true, {}]],
+    ['autoTrialMaxTotal', [-1, 1.5, 1001, 2 ** 53, '100', null, true, {}]],
   ];
   for (const [field, values] of bad) {
     for (const odd of values) {
@@ -126,6 +130,7 @@ test('trial fields outside their bounds make the row invalid, which pauses the s
   assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialCreditMicros: 20_000_000 }).autoTrialCreditMicros, 20_000_000);
   assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialDays: 366 }).autoTrialDays, 366);
   assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialMaxPerDay: 1000 }).autoTrialMaxPerDay, 1000);
+  assert.equal(parseConfig({ ...DEFAULT_CONFIG, autoTrialMaxTotal: 1000 }).autoTrialMaxTotal, 1000);
 });
 
 test('top-ups ship at HK$7.80 per US$1, packs of HK$50, HK$100 and HK$200, and 12 months to expiry', () => {
