@@ -4,8 +4,8 @@ process.env.TZ = 'Asia/Hong_Kong';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { allowanceHkd, billedHkd, creditLine, debtHkd, hkdFor, type CreditNotice, type HistoryRow, type JarvisAiCredit, type UsageRow } from '../src/lib/jarvis-ai-service.ts';
-import { creditFigures, featureLines, historyLine, noticeLine, rateNote, requestLine } from '../src/settings/jarvis-credit-view.ts';
+import { allowanceHkd, balanceLabel, billedHkd, creditLine, debtHkd, hkd, hkdFor, isHkd, type CreditNotice, type HistoryRow, type JarvisAiCredit, type UsageRow } from '../src/lib/jarvis-ai-service.ts';
+import { creditFigures, featureLines, historyLine, lotLine, noticeLine, rateNote, requestLine } from '../src/settings/jarvis-credit-view.ts';
 
 // The HK$ amounts the server sends beside its micro-US$ figures (GET /me:
 // allowance.included_hkd, used_hkd, remaining_hkd; debt_hkd;
@@ -180,4 +180,47 @@ test('a refund that took no more credit back is a plain history line, and a noti
       assert.doesNotMatch(sentence, COLLOQUIAL);
     }
   }
+});
+
+test('a server string that is not an HK$ amount is never shown as money', () => {
+  // The one form the server writes: digits, a point, two decimals.
+  for (const amount of ['0.00', '5.00', '63.20', '1000.00']) assert.equal(isHkd(amount), true, amount);
+  const malformed = ['abc', '-5.00', '1e9', '', ' 1.00', '5', '1,000.00', '1.5', '1.000', '+1.00', '1.00 '];
+  for (const bad of malformed) {
+    assert.equal(isHkd(bad), false, JSON.stringify(bad));
+    // No US$ figure beside it: "–", not "HK$abc".
+    assert.equal(hkd(bad), '–', JSON.stringify(bad));
+    // With the server's micro-US$ figure beside it, that figure is shown instead.
+    assert.deepEqual([hkdFor(6_410_256, bad, en), hkdFor(6_410_256, bad, zh)], ['US$6.41', 'US$6.41'], JSON.stringify(bad));
+    assert.equal(hkdFor(1_090, bad, en), 'US$0.0011', JSON.stringify(bad));
+    assert.equal(balanceLabel({ usd_micros: 8_102_564, hkd: bad }, en), 'US$8.10', JSON.stringify(bad));
+    // Each HK$ reader treats it as not sent, so its caller shows the US$ figure.
+    assert.equal(allowanceHkd({ ...withHkd, allowance: { ...withHkd.allowance!, used_hkd: bad } }), null, JSON.stringify(bad));
+    assert.equal(debtHkd({ ...withHkd, debt_hkd: bad }), null, JSON.stringify(bad));
+    assert.equal(billedHkd({ billed_hkd: bad }), null, JSON.stringify(bad));
+    const shown = [
+      creditLine({ ...withHkd, allowance: { ...withHkd.allowance!, remaining_hkd: bad } }, en),
+      ...creditFigures({ ...withHkd, balance: { usd_micros: 8_102_564, hkd: bad }, allowance: { ...withHkd.allowance!, included_hkd: bad }, entitled: false, state: 'debt', debt_usd_micros: 1_282_051, debt_hkd: bad }, 'en', en).map(figure => `${figure.value} ${figure.hint}`),
+      featureLines({ ...withHkd, usage_by_feature: { chat: { requests: 1, billed_usd_micros: 13_080, billed_hkd: bad } } }, en)[0].billed,
+      historyLine({ kind: 'purchase', at: '2026-12-01T04:00:00.000Z', hkd: bad, usd_micros: 6_410_256 }, 'en', en).amount,
+      lotLine({ id: 'cs_test_a', hkd_paid: bad, remaining_usd_micros: 6_410_256, remaining_hkd: bad, purchased_at: '2026-12-01T04:00:00.000Z', expires_at: '2027-12-01T04:00:00.000Z', status: 'active' }, 'en', en).paid,
+      ...['refund', 'refund_failed', 'debt', 'expiry', 'dispute_opened', 'dispute_won', 'dispute_lost'].flatMap(kind => {
+        const notice: CreditNotice = { kind, at: '2026-12-02T04:00:00.000Z', lot_id: 'cs_test_a', hkd: bad, taken_hkd: bad, debt_usd_micros: 384_615, debt_hkd: bad };
+        return [noticeLine(notice, en), noticeLine(notice, zh)];
+      }),
+    ];
+    for (const line of shown) {
+      assert.doesNotMatch(line, /HK\$(?!\d)|abc|1e9|HK\$-|HK\$1,000\.00/, `${JSON.stringify(bad)}: ${line}`);
+      if (bad) assert.equal(line.includes(`HK$${bad}`), false, `${JSON.stringify(bad)}: ${line}`);
+    }
+  }
+  // The amounts themselves: US$ where the server gave one, "–" where it gave none.
+  const figures = creditFigures({ ...withHkd, balance: { usd_micros: 8_102_564, hkd: '1e9' }, entitled: false, state: 'debt', debt_usd_micros: 1_282_051, debt_hkd: '1e9' }, 'en', en);
+  assert.deepEqual(figures.map(figure => figure.value), ['US$8.10', 'HK$32.76', 'US$1.28']);
+  assert.deepEqual(figures.map(figure => figure.key), ['balance', 'allowance', 'debt']);
+  // A notice whose amount owing is not an HK$ amount still says one was recorded, without a figure.
+  const refund: CreditNotice = { kind: 'refund', at: '2026-12-02T04:00:00.000Z', lot_id: 'cs_test_a', hkd: '50.00', taken_hkd: 'abc', debt_usd_micros: 384_615, debt_hkd: '1,000.00' };
+  assert.deepEqual([noticeLine(refund, en), noticeLine(refund, zh)], ['HK$50.00 was refunded. An amount owing was recorded then.', '已退款 HK$50.00。當時記下一筆欠款。']);
+  assert.deepEqual([noticeLine({ ...refund, debt_hkd: null }, en), noticeLine({ ...refund, debt_hkd: null }, zh)], ['HK$50.00 was refunded. An amount owing was recorded then.', '已退款 HK$50.00。當時記下一筆欠款。']);
+  assert.doesNotMatch('當時記下一筆欠款。', COLLOQUIAL);
 });

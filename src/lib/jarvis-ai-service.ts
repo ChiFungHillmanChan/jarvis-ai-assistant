@@ -11,6 +11,7 @@ import { chooseAi, type AiChoice } from './ai-choice.ts';
 import { accountChanged, NOT_SIGNED_IN, SIGN_IN_CANCELLED } from './account.ts';
 import { accountCancelSignIn, accountSignIn } from './commands.ts';
 import type { PaymentPage } from './types.ts';
+import { formatUsd } from './usage.ts';
 
 type Text = (en: string, zh: string) => string;
 
@@ -162,21 +163,36 @@ export function dollars(micros: number): string {
   return `US$${(Math.floor(Math.max(0, micros) / 10_000) / 100).toFixed(2)}`;
 }
 
+/** Micro-US$ as the request table shows US$: small amounts keep their decimals. */
+export function usd(micros: number): string {
+  return formatUsd(Math.max(0, micros) / 1_000_000);
+}
+
+/**
+ * Whether the server sent an HK$ amount in the one form it writes them:
+ * digits, a point and two decimals ("63.20"). Anything else (a sign, an
+ * exponent, a separator, a space, nothing) is not shown as money.
+ */
+export function isHkd(amount: string | null | undefined): amount is string {
+  return typeof amount === 'string' && /^\d+\.\d{2}$/.test(amount);
+}
+
 /**
  * An HK$ amount as the server wrote it ("1280.00"), shown as "HK$1,280.00":
- * the same digits, grouped. Anything else the server sent is shown as it
- * came. Nothing is converted or rounded here.
+ * the same digits, grouped. Anything else the server sent is not an amount
+ * and reads "–". Nothing is converted or rounded here.
  */
 export function hkd(amount: string): string {
-  const grouped = /^\d+\.\d{2}$/.test(amount) ? amount.replace(/\B(?=(\d{3})+\.)/g, ',') : amount;
-  return `HK$${grouped}`;
+  return isHkd(amount) ? `HK$${amount.replace(/\B(?=(\d{3})+\.)/g, ',')}` : '–';
 }
 
 /**
  * An HK$ amount the server sent for a micro-US$ figure. One above zero that
  * its two decimals show as nothing is "less than HK$0.01", not "HK$0.00".
+ * One that is not an HK$ amount gives way to the server's US$ figure.
  */
-export function hkdFor(micros: number, amount: string, text: Text): string {
+export function hkdFor(micros: number, amount: string | null | undefined, text: Text): string {
+  if (!isHkd(amount)) return usd(micros);
   if (micros > 0 && /^0+\.00$/.test(amount)) return text('less than HK$0.01', '不足 HK$0.01');
   return hkd(amount);
 }
@@ -193,13 +209,14 @@ export function hkdFor(micros: number, amount: string, text: Text): string {
  */
 export function allowanceHkd(credit: JarvisAiCredit | null | undefined): { included: string; used: string; left: string } | null {
   const allowance = credit?.allowance;
-  if (!allowance?.included_hkd || !allowance.used_hkd || !allowance.remaining_hkd) return null;
+  if (!allowance || !isHkd(allowance.included_hkd) || !isHkd(allowance.used_hkd) || !isHkd(allowance.remaining_hkd)) return null;
   return { included: allowance.included_hkd, used: allowance.used_hkd, left: allowance.remaining_hkd };
 }
 
 /** What the account owes in HK$, which the server rounds up: the least a top-up must be to clear it. "0.00" when nothing is owed. */
 export function debtHkd(credit: JarvisAiCredit | null | undefined): string | null {
-  return credit?.debt_hkd || null;
+  const amount = credit?.debt_hkd;
+  return isHkd(amount) ? amount : null;
 }
 
 /**
@@ -208,7 +225,8 @@ export function debtHkd(credit: JarvisAiCredit | null | undefined): string | nul
  * figure for the feature.
  */
 export function billedHkd(billed: { billed_hkd?: string | null }): string | null {
-  return billed.billed_hkd || null;
+  const amount = billed.billed_hkd;
+  return isHkd(amount) ? amount : null;
 }
 
 /** The debt the server reports, or 0 when it reports none. */

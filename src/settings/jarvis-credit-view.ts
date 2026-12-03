@@ -1,8 +1,8 @@
 import type { Text } from '../lib/mail-presentation';
 import type { UiLocale } from '../i18n/catalog';
 import type { PaymentState } from '../lib/account-monitor.ts';
-import { allowanceHkd, balanceLabel, billedHkd, debtHkd, debtMicros, dollars, hkd, hkdFor, type CreditLot, type CreditNotice, type HistoryRow, type JarvisAiCredit, type Page, type UsageRow } from '../lib/jarvis-ai-service.ts';
-import { featureLabel, formatUsd } from '../lib/usage.ts';
+import { allowanceHkd, balanceLabel, billedHkd, debtHkd, debtMicros, dollars, hkd, hkdFor, isHkd, usd, type CreditLot, type CreditNotice, type HistoryRow, type JarvisAiCredit, type Page, type UsageRow } from '../lib/jarvis-ai-service.ts';
+import { featureLabel } from '../lib/usage.ts';
 
 // Settings > Usage, the JARVIS AI part: what the account's credit reads as,
 // from the server's own figures (GET /me, /usage, /billing/history). An HK$
@@ -11,10 +11,7 @@ import { featureLabel, formatUsd } from '../lib/usage.ts';
 // them) is shown in US$. No amount is converted between the two here, none
 // is added to or taken from another, and no price is worked out on this Mac.
 
-/** Micro-US$ as the request table shows US$: small amounts keep their decimals. */
-export function usd(micros: number): string {
-  return formatUsd(Math.max(0, micros) / 1_000_000);
-}
+export { usd };
 
 function localeTag(locale: UiLocale): string {
   return locale === 'zh-HK' ? 'zh-HK' : 'en-GB';
@@ -50,7 +47,7 @@ export function creditFigures(credit: JarvisAiCredit, locale: UiLocale, text: Te
     figures.push({
       key: 'balance',
       label: text('Top-up balance', '增值餘額'),
-      value: credit.balance.usd_micros > 0 ? balanceLabel(credit.balance, text) : hkd(credit.balance.hkd),
+      value: credit.balance.usd_micros > 0 ? balanceLabel(credit.balance, text) : hkdFor(0, credit.balance.hkd, text),
       hint: text('Top-up credit that has not expired.', '尚未到期的增值額度。'),
     });
   }
@@ -150,13 +147,18 @@ export function lotLine(lot: CreditLot, locale: UiLocale, text: Text): LotLine {
  * and reads "0.00" for a small one), never as what is owed now.
  */
 export function noticeLine(notice: CreditNotice, text: Text): string {
+  // A string that is not an HK$ amount is no amount: the sentence is said without it.
+  const { hkd: sent, taken_hkd: takenHkd, debt_hkd: owedHkd } = notice;
   // A small debt's own notice can carry "0.00": said without an amount.
-  const amount = notice.hkd && !(notice.kind === 'debt' && nothing(notice.hkd)) ? hkd(notice.hkd) : null;
+  const amount = isHkd(sent) && !(notice.kind === 'debt' && nothing(sent)) ? hkd(sent) : null;
   // What a refund took from other credit, and what could not be taken back.
-  const taken = nothing(notice.taken_hkd) ? '' : text(` Of the credit from that purchase already used, ${hkd(notice.taken_hkd!)} was taken back from your balance.`, `該次購買已使用的額度中，${hkd(notice.taken_hkd!)} 已從你的餘額扣回。`);
-  const owing = !nothing(notice.debt_hkd)
-    ? text(` An amount owing of ${hkd(notice.debt_hkd!)} was recorded then.`, `當時記下一筆 ${hkd(notice.debt_hkd!)} 的欠款。`)
-    : (notice.debt_usd_micros ?? 0) > 0 ? text(' An amount owing of less than HK$0.01 was recorded then.', '當時記下一筆不足 HK$0.01 的欠款。') : '';
+  const taken = !isHkd(takenHkd) || nothing(takenHkd) ? '' : text(` Of the credit from that purchase already used, ${hkd(takenHkd)} was taken back from your balance.`, `該次購買已使用的額度中，${hkd(takenHkd)} 已從你的餘額扣回。`);
+  const owedMicros = (notice.debt_usd_micros ?? 0) > 0;
+  const owing = isHkd(owedHkd) && !nothing(owedHkd)
+    ? text(` An amount owing of ${hkd(owedHkd)} was recorded then.`, `當時記下一筆 ${hkd(owedHkd)} 的欠款。`)
+    : !owedMicros ? ''
+    : isHkd(owedHkd) ? text(' An amount owing of less than HK$0.01 was recorded then.', '當時記下一筆不足 HK$0.01 的欠款。')
+    : text(' An amount owing was recorded then.', '當時記下一筆欠款。');
   switch (notice.kind) {
     case 'refund':
       return (amount ? text(`${amount} was refunded.`, `已退款 ${amount}。`) : text('A payment was refunded.', '有一筆付款已退款。')) + taken + owing;
@@ -186,8 +188,7 @@ export function noticeLine(notice: CreditNotice, text: Text): string {
 
 /** What was billed: the server's HK$ amount when it sent one, its micro-US$ figure in US$ when it did not. */
 function billed(of: { billed_usd_micros: number } & Parameters<typeof billedHkd>[0], text: Text): string {
-  const amount = billedHkd(of);
-  return amount ? hkdFor(of.billed_usd_micros, amount, text) : usd(of.billed_usd_micros);
+  return hkdFor(of.billed_usd_micros, billedHkd(of), text);
 }
 
 /** A feature as the server names it (the four JARVIS AI workloads), in the words the local table uses. */
@@ -255,7 +256,7 @@ export function historyLine(row: HistoryRow, locale: UiLocale, text: Text): { da
     case 'dispute_lost': what = text('Payment dispute ended: the money went back', '付款爭議結束：款項已退回'); break;
     default: what = text('Other entry', '其他帳目');
   }
-  return { day: dayLabel(row.at, locale), what, amount: row.hkd ? hkdFor(row.usd_micros, row.hkd, text) : usd(row.usd_micros) };
+  return { day: dayLabel(row.at, locale), what, amount: hkdFor(row.usd_micros, row.hkd, text) };
 }
 
 /** A list read a page at a time by the server's cursor. */

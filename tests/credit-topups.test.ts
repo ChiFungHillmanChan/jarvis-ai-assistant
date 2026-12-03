@@ -57,9 +57,9 @@ test('an HK$ amount is the server\'s string with its digits grouped, never a fig
   assert.equal(hkd('0.00'), 'HK$0.00');
   assert.equal(hkd('1280.00'), 'HK$1,280.00');
   assert.equal(hkd('1234567.05'), 'HK$1,234,567.05');
-  // A string of another shape is shown as it came.
-  assert.equal(hkd('63.2'), 'HK$63.2');
-  assert.equal(hkd('about 60'), 'HK$about 60');
+  // A string of another shape is not an amount.
+  assert.equal(hkd('63.2'), '–');
+  assert.equal(hkd('about 60'), '–');
   // Something left that two decimals show as nothing is not "HK$0.00".
   assert.deepEqual([balanceLabel({ usd_micros: 900, hkd: '0.00' }, en), balanceLabel({ usd_micros: 900, hkd: '0.00' }, zh)], ['less than HK$0.01', '不足 HK$0.01']);
   assert.equal(balanceLabel({ usd_micros: 8_102_564, hkd: '63.20' }, en), 'HK$63.20');
