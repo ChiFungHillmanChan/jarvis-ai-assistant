@@ -15,12 +15,12 @@ import { formatUsd } from './usage.ts';
 
 type Text = (en: string, zh: string) => string;
 
-/** One purchase of top-up credit. HK$ amounts are the server's own strings ("50.00"). */
+/** One purchase of top-up credit. HK$ amounts are the server's own strings ("50.00"); one the app could not read is absent. */
 export interface CreditLot {
   id: string;
-  hkd_paid: string;
+  hkd_paid?: string;
   remaining_usd_micros: number;
-  remaining_hkd: string;
+  remaining_hkd?: string;
   purchased_at: string;
   expires_at: string;
   /** "active", "depleted", "expired" or "refunded" today. */
@@ -58,9 +58,9 @@ export interface JarvisAiCredit {
   paused: boolean;
   period_ends_at: string | null;
   /** Top-up credit not yet expired, without the allowance. */
-  balance?: { usd_micros: number; hkd: string };
+  balance?: { usd_micros: number; hkd?: string };
   allowance?: {
-    included_usd_micros: number; used_usd_micros: number; resets_at: string | null; hkd_rate: string;
+    included_usd_micros: number; used_usd_micros: number; resets_at: string | null; hkd_rate?: string;
     included_hkd?: string; used_hkd?: string; remaining_hkd?: string;
   };
   /** In the server's order: spendable first. */
@@ -182,7 +182,7 @@ export function isHkd(amount: string | null | undefined): amount is string {
  * the same digits, grouped. Anything else the server sent is not an amount
  * and reads "–". Nothing is converted or rounded here.
  */
-export function hkd(amount: string): string {
+export function hkd(amount: string | null | undefined): string {
   return isHkd(amount) ? `HK$${amount.replace(/\B(?=(\d{3})+\.)/g, ',')}` : '–';
 }
 
@@ -245,7 +245,7 @@ export function spendableBalance(credit: JarvisAiCredit | null | undefined): boo
 }
 
 /** The top-up balance as the server's HK$ string; something left that its two decimals show as nothing is not "HK$0.00". */
-export function balanceLabel(balance: { usd_micros: number; hkd: string }, text: Text): string {
+export function balanceLabel(balance: { usd_micros: number; hkd?: string }, text: Text): string {
   return hkdFor(balance.usd_micros, balance.hkd, text);
 }
 

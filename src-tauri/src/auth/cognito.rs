@@ -363,10 +363,15 @@ pub struct JarvisAiCredit {
     pub notices: Vec<CreditNotice>,
 }
 
+// The HK$ strings below are each read alone, like every other HK$ amount:
+// one that is missing or not a string costs only itself, never the
+// micro-US$ figure beside it (which the paywall reads) or the item it is in.
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct CreditBalance {
     pub usd_micros: i64,
-    pub hkd: String,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub hkd: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -377,7 +382,8 @@ pub struct CreditAllowance {
     #[serde(default)]
     pub resets_at: Option<String>,
     /// HK$ per US$ for this period, as the server writes it ("7.8000").
-    pub hkd_rate: String,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub hkd_rate: Option<String>,
     // The three amounts above in HK$ at that rate, as the server worked
     // them out. A server from before them sends none; each is read alone.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
@@ -392,9 +398,11 @@ pub struct CreditAllowance {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct CreditLot {
     pub id: String,
-    pub hkd_paid: String,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub hkd_paid: Option<String>,
     pub remaining_usd_micros: i64,
-    pub remaining_hkd: String,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub remaining_hkd: Option<String>,
     pub purchased_at: String,
     pub expires_at: String,
     /// "active", "depleted", "expired" or "refunded" today; kept as sent.
@@ -1829,9 +1837,9 @@ mod tests {
         let status = session.status(true).await;
         let credit = status.jarvis_ai.clone().expect("the credit is read");
         assert_eq!((credit.entitled, credit.state.as_str(), credit.used_micros, credit.cap_micros, credit.paused), (true, "complimentary", 20_000_000, 20_000_000, false));
-        assert_eq!(credit.balance, Some(CreditBalance { usd_micros: 8_102_564, hkd: "63.20".into() }));
-        assert_eq!(credit.allowance, Some(CreditAllowance { included_usd_micros: 20_000_000, used_usd_micros: 20_000_000, resets_at: Some("2026-12-31T16:00:00.000Z".into()), hkd_rate: "7.8000".into(), included_hkd: Some("156.00".into()), used_hkd: Some("156.00".into()), remaining_hkd: Some("0.00".into()) }));
-        assert_eq!(credit.lots.iter().map(|lot| (lot.id.as_str(), lot.remaining_hkd.as_str(), lot.status.as_str())).collect::<Vec<_>>(), [("cs_test_a", "13.20", "active"), ("cs_test_b", "50.00", "active")], "in the server's order");
+        assert_eq!(credit.balance, Some(CreditBalance { usd_micros: 8_102_564, hkd: Some("63.20".into()) }));
+        assert_eq!(credit.allowance, Some(CreditAllowance { included_usd_micros: 20_000_000, used_usd_micros: 20_000_000, resets_at: Some("2026-12-31T16:00:00.000Z".into()), hkd_rate: Some("7.8000".into()), included_hkd: Some("156.00".into()), used_hkd: Some("156.00".into()), remaining_hkd: Some("0.00".into()) }));
+        assert_eq!(credit.lots.iter().map(|lot| (lot.id.as_str(), lot.remaining_hkd.as_deref(), lot.status.as_str())).collect::<Vec<_>>(), [("cs_test_a", Some("13.20"), "active"), ("cs_test_b", Some("50.00"), "active")], "in the server's order");
         assert_eq!((credit.debt_usd_micros, credit.debt_hkd.as_deref()), (Some(0), Some("0.00")));
         assert_eq!(credit.usage_by_feature.get("mail_sort"), Some(&FeatureUsage { requests: 240, billed_usd_micros: 9_600, billed_hkd: Some("0.07".into()) }));
         assert_eq!(credit.notices, vec![CreditNotice { kind: "refund".into(), at: Some("2026-12-02T04:00:00.000Z".into()), lot_id: Some("cs_test_a".into()), hkd: Some("20.00".into()), taken_hkd: Some("5.00".into()), debt_usd_micros: Some(0), debt_hkd: Some("0.00".into()) }]);
@@ -1889,6 +1897,29 @@ mod tests {
         ], "only what is not an object is dropped");
         assert_eq!(JarvisAiCredit { balance: None, allowance: None, lots: Vec::new(), debt_usd_micros: None, usage_by_feature: Default::default(), notices: Vec::new(), ..credit }, read_as_before);
         server.await.unwrap();
+    }
+
+    /// The balance's, the allowance's and each purchase's HK$ strings are
+    /// read alone too: one that is not a string costs only itself, and the
+    /// micro-US$ figure beside it, which the paywall reads, is kept.
+    #[test]
+    fn a_malformed_hk_dollar_string_never_costs_the_balance_or_a_purchase() {
+        let lot = |paid: serde_json::Value, left: serde_json::Value| serde_json::json!({"id": "cs_test_a", "hkd_paid": paid, "remaining_usd_micros": 1_692_308, "remaining_hkd": left, "purchased_at": "2026-11-01T04:00:00.000Z", "expires_at": "2027-11-01T04:00:00.000Z", "status": "active"});
+        for bad in [serde_json::json!(63.2), serde_json::json!(null), serde_json::json!(["63.20"]), serde_json::json!({"hkd": "63.20"}), serde_json::json!(true)] {
+            let credit: JarvisAiCredit = serde_json::from_value(serde_json::json!({
+                "entitled": true, "state": "topup", "usedMicros": 0, "capMicros": 0, "paused": false,
+                "balance": {"usd_micros": 8_102_564, "hkd": bad},
+                "allowance": {"included_usd_micros": 0, "used_usd_micros": 0, "resets_at": null, "hkd_rate": bad},
+                "lots": [lot(bad.clone(), bad.clone()), lot(serde_json::json!("50.00"), bad.clone())],
+            })).unwrap();
+            assert_eq!(credit.balance, Some(CreditBalance { usd_micros: 8_102_564, hkd: None }), "{bad}: the balance's micro-US$ figure is kept");
+            assert_eq!(credit.allowance.as_ref().map(|allowance| (allowance.included_usd_micros, allowance.hkd_rate.clone())), Some((0, None)), "{bad}");
+            assert_eq!(credit.lots.iter().map(|lot| (lot.hkd_paid.as_deref(), lot.remaining_usd_micros, lot.remaining_hkd.as_deref())).collect::<Vec<_>>(), [(None, 1_692_308, None), (Some("50.00"), 1_692_308, None)], "{bad}: both purchases are kept");
+            // Nothing is sent on as null: the frontend sees the member missing, as from a server before it.
+            let sent = serde_json::to_value(&credit).unwrap();
+            assert_eq!(sent["balance"], serde_json::json!({"usd_micros": 8_102_564}), "{bad}");
+            assert!(sent["allowance"].get("hkd_rate").is_none() && sent["lots"][0].get("hkd_paid").is_none() && sent["lots"][0].get("remaining_hkd").is_none(), "{bad}");
+        }
     }
 
     /// The HK$ amounts beside the micro-US$ ones are each read alone too. A

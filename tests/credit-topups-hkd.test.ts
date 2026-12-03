@@ -4,7 +4,7 @@ process.env.TZ = 'Asia/Hong_Kong';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { allowanceHkd, balanceLabel, billedHkd, creditLine, debtHkd, hkd, hkdFor, isHkd, type CreditNotice, type HistoryRow, type JarvisAiCredit, type UsageRow } from '../src/lib/jarvis-ai-service.ts';
+import { allowanceHkd, balanceLabel, billedHkd, creditLine, debtHkd, hkd, hkdFor, isHkd, spendableBalance, type CreditNotice, type HistoryRow, type JarvisAiCredit, type UsageRow } from '../src/lib/jarvis-ai-service.ts';
 import { creditFigures, featureLines, historyLine, lotLine, noticeLine, rateNote, requestLine } from '../src/settings/jarvis-credit-view.ts';
 
 // The HK$ amounts the server sends beside its micro-US$ figures (GET /me:
@@ -249,4 +249,18 @@ test('a server string that is not an HK$ amount is never shown as money', () => 
   assert.deepEqual([noticeLine(refund, en), noticeLine(refund, zh)], ['HK$50.00 was refunded. An amount owing was recorded then.', '已退款 HK$50.00。當時記下一筆欠款。']);
   assert.deepEqual([noticeLine({ ...refund, debt_hkd: null }, en), noticeLine({ ...refund, debt_hkd: null }, zh)], ['HK$50.00 was refunded. An amount owing was recorded then.', '已退款 HK$50.00。當時記下一筆欠款。']);
   assert.doesNotMatch('當時記下一筆欠款。', COLLOQUIAL);
+});
+
+test('an HK$ string the app could not read is absent, and the figure beside it still counts', () => {
+  // The balance without its HK$ string (Rust leaves out one that is not a string): its US$ figure is shown, and it still passes the paywall.
+  const noHkd: JarvisAiCredit = { ...withHkd, balance: { usd_micros: 8_102_564 } };
+  assert.equal(spendableBalance(noHkd), true);
+  assert.equal(creditFigures(noHkd, 'en', en)[0].value, 'US$8.10');
+  assert.equal(creditFigures({ ...noHkd, balance: { usd_micros: 0 } }, 'en', en)[0].value, 'US$0');
+  assert.equal(creditLine({ ...noHkd, used_micros: 20_000_000, allowance: { ...withHkd.allowance!, used_usd_micros: 20_000_000 } }, en), 'The JARVIS AI credit included with your account is used up. Top-up balance: US$8.10.');
+  // A purchase without its HK$ strings: what was paid is not made up, what is left is the server's US$ figure.
+  const lot = lotLine({ id: 'cs_test_a', remaining_usd_micros: 1_692_308, purchased_at: '2026-11-01T04:00:00.000Z', expires_at: '2027-11-01T04:00:00.000Z', status: 'active' }, 'en', en);
+  assert.deepEqual([lot.paid, lot.left], ['–', 'US$1.69']);
+  // The allowance without its rate: no rate is said.
+  assert.equal(rateNote({ ...before, allowance: { ...allowance, hkd_rate: undefined } }, en), '');
 });
