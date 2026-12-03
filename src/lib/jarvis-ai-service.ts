@@ -105,6 +105,16 @@ export async function offered(): Promise<boolean> {
 }
 
 /**
+ * Whether this build offers JARVIS AI, read on this Mac alone: no request
+ * is sent. The paywall asks this, not `offered`: a status read that failed,
+ * or a server that reported no credit this time, does not take top-ups off
+ * its offer screen. False when it cannot be asked.
+ */
+export async function inBuild(): Promise<boolean> {
+  try { return await invoke<boolean>('jarvis_ai_in_build'); } catch { return false; }
+}
+
+/**
  * Signs in when nobody is (the browser opens, as for any JARVIS sign-in),
  * then makes JARVIS AI the one AI in use. `use` is how the caller saves a
  * choice: by default choose_ai, which sends one short test request first, so

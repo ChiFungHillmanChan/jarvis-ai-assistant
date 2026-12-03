@@ -232,6 +232,14 @@ pub async fn jarvis_ai_status(refresh: Option<bool>, db: State<'_, Arc<Database>
     Ok(jarvis_ai_status_from(account, &saved_chain(&db)?))
 }
 
+/// Whether this build offers JARVIS AI: its address and the model registry,
+/// both read on this Mac. Nothing is asked of any server, so the paywall can
+/// ask on every account read, offline too, without sending a second request.
+#[tauri::command]
+pub fn jarvis_ai_in_build() -> bool {
+    jarvis_proxy::offered()
+}
+
 /// Whether a model id ends in a dated snapshot ("-2025-08-07", "-0125").
 fn is_snapshot(id: &str) -> bool {
     let tail: Vec<&str> = id.rsplit('-').take(3).collect();
@@ -399,6 +407,15 @@ mod tests {
         assert_eq!(describe(&chain), Some(CurrentAi { provider: "jarvis_ai".into(), label: "JARVIS AI".into(), model: None, base_url: None }));
         assert_eq!(crate::mail::store::settings(&db).unwrap().processing_mode, "assistant", "mail runs on the same AI");
         assert_eq!(keychain_account(&jarvis, &row), None, "no key is stored for it");
+    }
+
+    /// The build check sends nothing and reads only this Mac: a free build
+    /// answers no, one with the service's address and registry answers yes.
+    #[test]
+    fn jarvis_ai_in_build_is_the_build_alone() {
+        assert!(!jarvis_ai_in_build(), "the free build");
+        let _offered = jarvis_proxy::tests::offer("http://127.0.0.1:9");
+        assert!(jarvis_ai_in_build());
     }
 
     #[test]

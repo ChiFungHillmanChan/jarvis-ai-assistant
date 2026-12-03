@@ -3,8 +3,8 @@ import { accountSignIn, accountSignOut, accountStatus, paymentsReopenUrl, paymen
 import type { AccountStatus, PaymentPage } from '../lib/types';
 import { NOT_SIGNED_IN, SIGN_IN_CANCELLED, accountChanged, createAccountOperationGuard, onAccountChanged } from '../lib/account';
 import { createAccountMonitor, type PaymentState } from '../lib/account-monitor';
-import { gateScreen } from '../lib/paywall';
-import { TOP_UP_PACKS_HKD, offered as topUpsOffered, startTopUp, topUpErrorLine } from '../lib/jarvis-ai-service';
+import { gateScreen, keepCreditPass, type CreditPass } from '../lib/paywall';
+import { TOP_UP_PACKS_HKD, inBuild as topUpsInBuild, startTopUp, topUpErrorLine } from '../lib/jarvis-ai-service';
 import { PRO_MONTHLY_PRICE } from '../lib/offer';
 import { useUiLocale } from '../i18n';
 import WindowControls from './WindowControls';
@@ -32,6 +32,8 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
   // Whether this build sells top-up credit to this account, and which payment is being waited for.
   const [topUps, setTopUps] = useState(false);
   const selling = useRef(false);
+  // The last read in which the credit passed: a read that reports no credit does not close the gate within the grace.
+  const pass = useRef<CreditPass | null>(null);
   const [paying, setPaying] = useState<'plan' | 'topup'>('plan');
   const monitor = useRef<ReturnType<typeof createAccountMonitor> | null>(null);
   const operations = useRef(createAccountOperationGuard());
@@ -40,22 +42,27 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
     const watcher = createAccountMonitor({
       fetchStatus: async force => {
         const next = await accountStatus(force);
-        // Asked only where there is a paywall and someone signed in; a build without the service answers no.
-        const sold = next.available && !next.accounts_only && next.signed_in ? await topUpsOffered() : false;
+        // Asked only where there is a paywall and someone signed in; read on this Mac, so no second request goes out.
+        const sold = next.available && !next.accounts_only && next.signed_in ? await topUpsInBuild() : false;
         selling.current = sold;
+        pass.current = keepCreditPass(pass.current, next, Date.now());
         setTopUps(sold);
         return next;
       },
       onStatus: next => { setStatus(next); setError(null); },
       onPayment: setPayment,
       onError: e => setError(String(e)),
-      // A payment being waited for has arrived once the gate would open: a paid plan, or credit to spend.
+      // A payment being waited for has arrived once the gate would open on this read alone: a paid plan, or credit to spend.
       confirmed: next => gateScreen(next, null, selling.current) === 'open',
     });
     monitor.current = watcher;
     void watcher.refresh();
     // A sign-out from Settings, inside the app, brings the gate back.
-    const unsubscribe = onAccountChanged(next => { if (next) setStatus(next); else void watcher.refresh(); });
+    const unsubscribe = onAccountChanged(next => {
+      if (!next) { void watcher.refresh(); return; }
+      pass.current = keepCreditPass(pass.current, next, Date.now());
+      setStatus(next);
+    });
     // Focus checks use the 60-second plan cache; payment waits force fresh reads.
     const resume = () => { if (document.visibilityState !== 'hidden') void watcher.refresh(); };
     window.addEventListener('focus', resume);
@@ -101,6 +108,7 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
     monitor.current?.cancelPayment();
     const next = await accountSignIn(provider);
     if (!current()) return;
+    pass.current = keepCreditPass(pass.current, next, Date.now());
     setStatus(next);
     accountChanged(next);
   });
@@ -146,7 +154,7 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
   });
   const checkAgain = () => run('refresh', async () => { await monitor.current?.refresh(true); });
 
-  const screen = gateScreen(status, payment, topUps);
+  const screen = gateScreen(status, payment, topUps, pass.current);
   if (screen === 'open') return <>{children}</>;
   const price = PRO_MONTHLY_PRICE[locale];
   const trialDays = status?.trial_days ?? 0;
