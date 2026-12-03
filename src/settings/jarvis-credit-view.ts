@@ -184,7 +184,8 @@ export function noticeLine(notice: CreditNotice, text: Text): string {
         + text(' Until the dispute is settled, JARVIS AI is suspended on this account and it cannot be topped up.', '爭議解決前，這個帳戶的 JARVIS AI 會暫停，亦不能增值。');
     case 'dispute_won':
       return (amount ? text(`The dispute over a payment of ${amount} has ended and the payment stands.`, `一筆 ${amount} 付款的爭議已結束，該筆付款維持有效。`) : text('A payment dispute has ended and the payment stands.', '一宗付款爭議已結束，該筆付款維持有效。'))
-        + text(' The suspension it caused has been lifted.', '因這次爭議而起的暫停已解除。');
+        // Another dispute may still be open, and the account suspended by it: only this one is said to be over.
+        + text(' This dispute no longer suspends JARVIS AI.', '這宗爭議已不再令 JARVIS AI 暫停。');
     case 'dispute_lost':
       return (amount ? text(`The dispute over a payment of ${amount} has ended and the money went back to the payer, so its credit was taken back.`, `一筆 ${amount} 付款的爭議已結束，款項已退回付款人，相應的額度已收回。`) : text('A payment dispute has ended and the money went back to the payer, so its credit was taken back.', '一宗付款爭議已結束，款項已退回付款人，相應的額度已收回。'))
         + taken + owing;

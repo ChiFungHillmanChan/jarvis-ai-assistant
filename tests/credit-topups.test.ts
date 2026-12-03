@@ -188,9 +188,11 @@ test('each notice kind has its sentence, with the server\'s amounts and nothing 
     '一筆 HK$50.00 的付款出現爭議。爭議解決前，這個帳戶的 JARVIS AI 會暫停，亦不能增值。',
   ]);
   assert.deepEqual(both(notice({ kind: 'dispute_won', hkd: '50.00' })), [
-    'The dispute over a payment of HK$50.00 has ended and the payment stands. The suspension it caused has been lifted.',
-    '一筆 HK$50.00 付款的爭議已結束，該筆付款維持有效。因這次爭議而起的暫停已解除。',
+    'The dispute over a payment of HK$50.00 has ended and the payment stands. This dispute no longer suspends JARVIS AI.',
+    '一筆 HK$50.00 付款的爭議已結束，該筆付款維持有效。這宗爭議已不再令 JARVIS AI 暫停。',
   ]);
+  // Stays true with another dispute still open: it never says the account is no longer suspended.
+  for (const line of both(notice({ kind: 'dispute_won' }))) assert.doesNotMatch(line, /lifted|解除|no longer suspended|不再暫停/);
   assert.deepEqual(both(notice({ kind: 'dispute_lost', hkd: '50.00', taken_hkd: '12.00', debt_hkd: '3.00' })), [
     'The dispute over a payment of HK$50.00 has ended and the money went back to the payer, so its credit was taken back. Of the credit from that purchase already used, HK$12.00 was taken back from your balance. An amount owing of HK$3.00 was recorded then.',
     '一筆 HK$50.00 付款的爭議已結束，款項已退回付款人，相應的額度已收回。該次購買已使用的額度中，HK$12.00 已從你的餘額扣回。當時記下一筆 HK$3.00 的欠款。',
