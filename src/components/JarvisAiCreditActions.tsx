@@ -19,7 +19,7 @@ export default function JarvisAiCreditActions({ code, credit, disabled, onCredit
   const actions = firstRunActions(code, credit, text);
   if (!actions) return null;
   const received = topUp.payment === 'confirmed';
-  const request = actions.request && !received ? accessView(credit, ask.outcome, locale, t) : null;
+  const request = actions.request && !received ? accessView(credit, ask.outcome, locale, t, 'first_run') : null;
   const state = received ? t('firstRunTopUpReceived') : topUpStateLine(topUp.payment, text);
   const failed = topUp.error === null ? '' : topUp.error === BROWSER_FAILED ? t('billingBrowserFailed') : topUpErrorLine(topUp.error, text);
 

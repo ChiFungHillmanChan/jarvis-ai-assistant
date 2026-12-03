@@ -97,6 +97,12 @@ test('what the request action shows, for each outcome and for a request /me alre
     { button: false, line: 'You already sent a request on 2 Dec 2026. You can use JARVIS AI once it is approved. You can also top up now.', alert: false },
     { button: false, line: '你已於 2026年12月2日 送出申請。獲批後即可使用 JARVIS AI；你亦可以現在增值。', alert: false },
   ]);
+  // First-run setup says how to carry on there.
+  assert.deepEqual([accessView(none, { kind: 'sent', at: null }, 'en', tEn, 'first_run'), accessView(none, { kind: 'sent', at: null }, 'zh-HK', tZh, 'first_run')], [
+    { button: false, line: 'Request sent. Once it is approved, choose Use JARVIS AI again. You can top up now, or skip this step and finish setup meanwhile.', alert: false },
+    { button: false, line: '已送出申請。獲批後，請再選擇「使用 JARVIS AI」。你可以現在增值，或先略過此步驟完成其餘設定。', alert: false },
+  ]);
+  assert.match(source('../src/components/JarvisAiCreditActions.tsx'), /accessView\(credit, ask\.outcome, locale, t, 'first_run'\)/);
   // GET /me carries accessRequestedAt: the line instead of the button.
   assert.deepEqual(view(asked, null), [
     { button: false, line: 'Request sent on 2 Dec 2026', alert: false },
@@ -175,7 +181,7 @@ test('first-run setup: the actions under the refusal, the HK$50 top-up waited fo
 });
 
 test('the new lines: both languages, written Chinese, and no promise of when, whether or how much', () => {
-  const keys: MessageKey[] = ['testCreditRequest', 'testCreditSending', 'testCreditSent', 'testCreditSentOn', 'testCreditAlready', 'testCreditSignedOut', 'testCreditFailed', 'firstRunNoCredit', 'firstRunOwing', 'amountOwing', 'firstRunTopUpReceived'];
+  const keys: MessageKey[] = ['testCreditRequest', 'testCreditSending', 'testCreditSent', 'testCreditSentFirstRun', 'testCreditSentOn', 'testCreditAlready', 'testCreditSignedOut', 'testCreditFailed', 'firstRunNoCredit', 'firstRunOwing', 'amountOwing', 'firstRunTopUpReceived'];
   for (const key of keys) {
     const [english, chinese] = [catalog.en[key], catalog['zh-HK'][key]];
     assert.ok(english && chinese, key);

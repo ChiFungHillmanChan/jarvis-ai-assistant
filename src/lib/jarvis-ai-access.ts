@@ -54,8 +54,9 @@ export async function requestTestCredit(now: () => number = Date.now, send: () =
 /** What the request action shows: its button, or the line saying a request was sent; a failure keeps the button. */
 export interface AccessView { button: boolean; line: string | null; alert: boolean }
 
-export function accessView(credit: JarvisAiCredit | null | undefined, outcome: AccessOutcome | null, locale: UiLocale, t: Translate): AccessView {
-  if (outcome?.kind === 'sent') return { button: false, line: t('testCreditSent'), alert: false };
+/** First-run setup adds how to carry on there: choose JARVIS AI again once approved, or skip and finish setup. */
+export function accessView(credit: JarvisAiCredit | null | undefined, outcome: AccessOutcome | null, locale: UiLocale, t: Translate, place: 'settings' | 'first_run' = 'settings'): AccessView {
+  if (outcome?.kind === 'sent') return { button: false, line: t(place === 'first_run' ? 'testCreditSentFirstRun' : 'testCreditSent'), alert: false };
   if (outcome?.kind === 'already') return { button: false, line: t('testCreditAlready', { date: dayLabel(outcome.at, locale) }), alert: false };
   if (credit?.access_requested_at) return { button: false, line: t('testCreditSentOn', { date: dayLabel(credit.access_requested_at, locale) }), alert: false };
   if (outcome?.kind === 'signed_out') return { button: true, line: t('testCreditSignedOut'), alert: true };

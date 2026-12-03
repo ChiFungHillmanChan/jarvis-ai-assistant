@@ -28,6 +28,7 @@ const messages = {
   // Free test credit is given only when the founder approves a request (POST /me/ai-access-request). No line says when, whether or how much.
   testCreditRequest: ['Request free test credit', '申請免費測試額度'], testCreditSending: ['Sending the request…', '正在送出申請…'],
   testCreditSent: ['Request sent. You can use JARVIS AI once it is approved. You can also top up now.', '已送出申請。獲批後即可使用 JARVIS AI；你亦可以現在增值。'],
+  testCreditSentFirstRun: ['Request sent. Once it is approved, choose Use JARVIS AI again. You can top up now, or skip this step and finish setup meanwhile.', '已送出申請。獲批後，請再選擇「使用 JARVIS AI」。你可以現在增值，或先略過此步驟完成其餘設定。'],
   testCreditSentOn: ['Request sent on {date}', '已於 {date} 送出申請'],
   testCreditAlready: ['You already sent a request on {date}. You can use JARVIS AI once it is approved. You can also top up now.', '你已於 {date} 送出申請。獲批後即可使用 JARVIS AI；你亦可以現在增值。'],
   testCreditSignedOut: ['Please sign in to your JARVIS account again, then send the request.', '請重新登入 JARVIS 帳戶，然後再送出申請。'],
