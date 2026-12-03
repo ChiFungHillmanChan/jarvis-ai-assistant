@@ -2793,6 +2793,7 @@ dependencies = [
  "hound",
  "libc",
  "log",
+ "minisign-verify",
  "oauth2",
  "open",
  "refinery",

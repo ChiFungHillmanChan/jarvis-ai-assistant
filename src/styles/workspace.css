@@ -108,6 +108,13 @@
 /* Update notification, bottom left. The only update affordance in the app. */
 .update-toast { position:fixed; left:16px; bottom:16px; z-index:60; display:flex; align-items:flex-start; gap:10px; max-width:300px; padding:11px 12px; border:1px solid rgba(0,180,255,0.45); border-radius:10px; background:var(--surface-solid); box-shadow:0 12px 30px rgba(0,0,0,0.34); }
 .update-toast.is-error { border-color:rgba(255,100,100,0.5); }
+.update-toast-progress { display:flex; align-items:center; gap:8px; margin-top:7px; }
+.update-toast-bar { position:relative; flex:1; min-width:120px; height:4px; border-radius:2px; overflow:hidden; background:rgba(0,180,255,0.15); }
+.update-toast-bar > span { position:absolute; left:0; top:0; bottom:0; border-radius:2px; background:rgba(0,180,255,0.9); transition:width 0.2s ease; }
+.update-toast-bar.is-unknown > span { width:30%; animation:update-toast-indeterminate 1.2s ease-in-out infinite; }
+@keyframes update-toast-indeterminate { from { left:-30%; } to { left:100%; } }
+@media (prefers-reduced-motion: reduce) { .update-toast-bar.is-unknown > span { animation:none; width:100%; opacity:0.5; } }
+.update-toast-percent { font-size:11px; font-variant-numeric:tabular-nums; opacity:0.75; }
 .update-toast-dot { flex-shrink:0; margin-top:5px; width:7px; height:7px; border-radius:50%; background:rgba(0,180,255,0.9); box-shadow:0 0 6px rgba(0,180,255,0.7); }
 .update-toast.is-error .update-toast-dot { background:rgba(255,120,120,0.9); box-shadow:0 0 6px rgba(255,120,120,0.7); }
 /* Pulse a few times to draw the eye, then stop: an endless animation keeps the window redrawing for as long as the toast stays up. */

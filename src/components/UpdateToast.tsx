@@ -1,14 +1,13 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { check } from "@tauri-apps/plugin-updater";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { RotateCw, X } from "lucide-react";
 import { useUiLocale } from "../i18n";
 import { createUpdateRunner, isToastVisible, type UpdateRunner } from "../lib/update";
 
-// Without these the updater has no timeout at all: a download that stalls
-// (sleep, a dropped Wi-Fi) never fails, so it never retries either.
-const CHECK_TIMEOUT_MS = 30 * 1000;
-const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+// Check, download and install run in Rust (src-tauri/src/commands/update.rs),
+// which also sets their timeouts and keeps a finished download for the next launch.
+interface DownloadProgress { downloaded: number; total: number | null }
 
 // PaywallGate and the workspace each render this toast; both share one runner
 // so an update is only ever downloaded and installed once.
@@ -16,12 +15,16 @@ let runner: UpdateRunner | null = null;
 function sharedRunner(): UpdateRunner {
   runner ??= createUpdateRunner({
     async check() {
-      const found = await check({ timeout: CHECK_TIMEOUT_MS });
-      return found && {
-        version: found.version,
-        download: () => found.download(undefined, { timeout: DOWNLOAD_TIMEOUT_MS }),
-        install: () => found.install(),
-        close: () => found.close(),
+      const version = await invoke<string | null>("update_check");
+      return version === null ? null : {
+        version,
+        download(progress) {
+          const channel = new Channel<DownloadProgress>();
+          channel.onmessage = ({ downloaded, total }) => progress(total ? downloaded / total : null);
+          return invoke<void>("update_download", { progress: channel });
+        },
+        install: () => invoke<void>("update_install"),
+        close: async () => {},
       };
     },
     relaunch,
@@ -30,9 +33,9 @@ function sharedRunner(): UpdateRunner {
 }
 
 /**
- * Bottom-left notification for a downloaded update.
+ * Bottom-left notification for an update.
  *
- * Renders nothing while the update downloads in the background; then offers a
+ * Shows the download's progress as soon as an update is found; then offers a
  * restart that installs it and relaunches into the new version. All of the
  * rules live in lib/update.ts so they can be tested without rendering.
  */
@@ -51,20 +54,38 @@ export default function UpdateToast() {
   if (!isToastVisible(state)) return null;
 
   const busy = state.phase === "restarting";
+  const downloading = state.phase === "downloading";
   const failed = state.phase === "install-failed";
   const downloadFailed = state.phase === "download-failed";
   const heading =
     failed ? t("updateFailed")
       : downloadFailed ? t("updateDownloadFailed", { version: state.version ?? "" })
         : state.phase === "restart-failed" ? t("updateReopen")
-          : t("updateReady", { version: state.version ?? "" });
+          : downloading ? t("updateDownloading", { version: state.version ?? "" })
+            : t("updateReady", { version: state.version ?? "" });
+  const percent = state.progress === null ? null : Math.round(state.progress * 100);
 
   return (
     <div className={`update-toast${failed || downloadFailed ? " is-error" : ""}`} role="status" aria-live="polite">
-      <span className={busy ? "update-toast-dot" : "update-toast-dot animate-glow"} aria-hidden="true" />
+      <span className={busy || downloading ? "update-toast-dot" : "update-toast-dot animate-glow"} aria-hidden="true" />
       <div className="update-toast-body">
         <strong>{heading}</strong>
-        {state.phase !== "restart-failed" && !downloadFailed && (
+        {downloading && (
+          <div className="update-toast-progress">
+            <div
+              className={`update-toast-bar${percent === null ? " is-unknown" : ""}`}
+              role="progressbar"
+              aria-label={t("updateDownloading", { version: state.version ?? "" })}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent ?? undefined}
+            >
+              <span style={percent === null ? undefined : { width: `${percent}%` }} />
+            </div>
+            {percent !== null && <span className="update-toast-percent">{percent}%</span>}
+          </div>
+        )}
+        {state.phase !== "restart-failed" && !downloadFailed && !downloading && (
           <button type="button" className="update-toast-action" onClick={() => void updates.restart()} disabled={busy}>
             <RotateCw size={13} aria-hidden="true" />{busy ? t("restartingUpdate") : t("restartToUpdate")}
           </button>

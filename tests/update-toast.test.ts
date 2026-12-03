@@ -61,29 +61,65 @@ test('nothing is shown when there is no update, and the next check is hours away
   await fire(RECHECK_MS);
 });
 
-test('an update downloads in the background and the toast appears only once it is ready', async () => {
+test('the toast shows the download from the start, then offers the restart once it is ready', async () => {
+  // Before, nothing showed until the whole update had downloaded, so the
+  // toast seemed to pop up 5 to 10 seconds after every launch for no reason.
   let finishDownload!: () => void;
+  let report!: (fraction: number | null) => void;
   const { pending, calls } = update('0.5.7', {
-    download: () => new Promise<void>(resolve => { finishDownload = resolve; }),
+    download: progress => {
+      report = progress;
+      return new Promise<void>(resolve => { finishDownload = resolve; });
+    },
   });
   const { runner, timers } = harness({ check: async () => pending });
   runner.start();
   await settle();
-  // Downloading is silent: no click, and nothing on screen to wait on.
-  assert.equal(isToastVisible(runner.getState()), false);
+  let state = runner.getState();
+  assert.equal(state.phase, 'downloading');
+  assert.equal(state.version, '0.5.7');
+  assert.equal(state.progress, null, 'the size is not known yet');
+  assert.equal(isToastVisible(state), true);
+  report(0.4263);
+  assert.equal(runner.getState().progress, 0.42, 'whole percent');
+  report(1.5);
+  assert.equal(runner.getState().progress, 1, 'never past 100%');
   finishDownload();
   await settle();
-  const state = runner.getState();
+  state = runner.getState();
   assert.equal(isToastVisible(state), true);
   assert.equal(state.phase, 'ready');
   assert.equal(state.version, '0.5.7');
+  assert.equal(state.progress, null);
   assert.deepEqual(calls, [], 'nothing is installed until the user restarts');
   // A downloaded update is kept until restart; checking again would only
   // download the same version a second time.
   assert.equal(timers.length, 0);
 });
 
-test('a download that fails or stalls retries in minutes, without a toast', async () => {
+test('progress updates only when the whole percent changes', async () => {
+  const { pending } = update('0.5.7', {
+    download: async progress => { for (const fraction of [0.101, 0.102, 0.109, 0.2, null]) progress(fraction); },
+  });
+  const { runner } = harness({ check: async () => pending });
+  const seen: (number | null)[] = [];
+  runner.subscribe(() => seen.push(runner.getState().progress));
+  runner.start();
+  await settle();
+  assert.deepEqual(seen, [null, 0.1, 0.2, null, null], 'downloading, 10%, 20%, size unknown, ready');
+});
+
+test('a saved download makes the toast ready at once on the next launch', async () => {
+  // The Rust side returns a saved copy without touching the network; to the
+  // runner that is a download that finishes straight away.
+  const { pending } = update('0.5.17', { download: async progress => { progress(1); } });
+  const { runner } = harness({ check: async () => pending });
+  runner.start();
+  await settle();
+  assert.equal(runner.getState().phase, 'ready');
+});
+
+test('a download that fails or stalls retries in minutes, and the toast goes away meanwhile', async () => {
   // A stalled connection never errors on its own. The download timeout turns
   // it into this failure; before, the toast sat at the same percentage forever
   // and the user could neither retry nor dismiss it.
@@ -93,6 +129,7 @@ test('a download that fails or stalls retries in minutes, without a toast', asyn
   const { runner, fire } = harness({ check: async () => results.shift()! });
   runner.start();
   await settle();
+  assert.equal(runner.getState().phase, 'idle');
   assert.equal(isToastVisible(runner.getState()), false);
   assert.deepEqual(failing.calls, ['close'], 'the failed handle is released');
   await fire(RETRY_MS);
@@ -114,7 +151,7 @@ test('downloads stop after a few failures and the toast says the update could no
   runner.start();
   await settle();
   for (let retry = 1; retry < MAX_DOWNLOAD_ATTEMPTS; retry += 1) {
-    assert.equal(isToastVisible(runner.getState()), false, 'an early failure stays silent');
+    assert.equal(isToastVisible(runner.getState()), false, 'an early failure leaves nothing on screen');
     await fire(RETRY_MS);
   }
   assert.equal(attempts.length, MAX_DOWNLOAD_ATTEMPTS);
@@ -225,6 +262,20 @@ test('an app still running after relaunch asks the user to reopen JARVIS', async
   assert.equal(runner.getState().phase, 'restart-failed');
 });
 
+test('dismissing the download hides the toast for the rest of the session', async () => {
+  let finishDownload!: () => void;
+  const { pending } = update('0.5.7', { download: () => new Promise<void>(resolve => { finishDownload = resolve; }) });
+  const { runner } = harness({ check: async () => pending });
+  runner.start();
+  await settle();
+  runner.dismiss();
+  assert.equal(isToastVisible(runner.getState()), false);
+  finishDownload();
+  await settle();
+  assert.equal(runner.getState().phase, 'ready');
+  assert.equal(isToastVisible(runner.getState()), false, 'the label promises hidden until JARVIS next opens');
+});
+
 test('dismissing a ready update hides it for the rest of the session', async () => {
   const { pending } = update('0.5.7');
   const { runner, timers } = harness({ check: async () => pending });
@@ -244,5 +295,5 @@ test('subscribers hear every change and can unsubscribe', async () => {
   await settle();
   unsubscribe();
   runner.dismiss();
-  assert.deepEqual(phases, ['ready']);
+  assert.deepEqual(phases, ['downloading', 'ready']);
 });
