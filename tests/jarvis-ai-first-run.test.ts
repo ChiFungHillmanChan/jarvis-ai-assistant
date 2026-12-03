@@ -67,6 +67,8 @@ const SENTENCES = {
   credit_used: ['Your JARVIS AI trial credit is used up, so JARVIS AI has stopped. To keep going, use your own API key: open Settings, Your AI.', '你的 JARVIS AI 試用額度已用完，JARVIS AI 已停止服務。如要繼續使用，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。'],
   cap_reached: ['Your JARVIS AI allowance for this period is used up, so JARVIS AI has stopped until the next period starts. Until then, use your own API key: open Settings, Your AI.', '你在本期的 JARVIS AI 額度已用完，JARVIS AI 會在下一期開始時恢復服務。在此之前，請改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。'],
   suspended: ['JARVIS AI is suspended on this account. You can use your own API key instead: open Settings, Your AI.', '這個帳戶的 JARVIS AI 已被暫停。你可改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。'],
+  settle_balance: ['This account has an amount owing, so JARVIS AI has stopped. Your next top-up pays it off first, and JARVIS AI can be used again once it is paid off and credit is left: open Settings, Usage.', '這個帳戶有欠款，JARVIS AI 已停止服務。下一次增值會先償還欠款；欠款還清而仍有額度時，即可繼續使用 JARVIS AI：請開啟「設定」的「用量」。'],
+  insufficient_credit: ['Your JARVIS AI credit left is not enough for this request. Top up to keep going: open Settings, Usage. If other requests are still running, try again once they finish.', '你的 JARVIS AI 額度餘額不足以支付這個請求。如要繼續使用，請增值：請開啟「設定」的「用量」。如有其他請求仍在進行，可待其完成後再試。'],
   paused: ['JARVIS AI is paused for now. Try again later, or use your own API key: open Settings, Your AI.', 'JARVIS AI 目前暫停服務。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。'],
   unavailable: ['JARVIS AI is not available just now. The problem is on our side, not with your account. Try again later, or use your own API key: open Settings, Your AI.', 'JARVIS AI 目前未能提供服務。問題出於我們的系統，與你的帳戶無關。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。'],
   // Not the service's own refusals: the sentences every provider shares, which offer "another model".
@@ -206,11 +208,17 @@ test('a refusal chooses nothing, tells the wizard nothing and leaves the screen 
   assert.equal(count('choose_ai'), 1, 'tried once, never again on its own');
   assert.deepEqual([credit.used.length, credit.hook().step], [0, null]);
   assert.deepEqual([credit.failed, credit.during], [[NO_CREDIT], ['test']]);
+  assert.equal(credit.hook().refused, 'not_entitled', 'the code, for the credit actions beside the line');
   assert.deepEqual(warned, [['JARVIS AI setup failed', NO_CREDIT]]);
   assert.equal(credit.hook().checking, false);
   assert.deepEqual(args('jarvis_ai_status'), { refresh: false }, 'the status as the app holds it: the account is still signed in');
   await answer('jarvis_ai_status', SIGNED_IN);
   assert.equal(credit.hook().offered, true, 'still there to try later');
+  // The next attempt starts with no refusal on the screen.
+  void credit.hook().use();
+  await settle();
+  assert.equal(credit.hook().refused, null);
+  pending.length = 0;
   credit.unmount();
 
   // The browser sign-in came back without a session, or was never finished.
@@ -422,14 +430,17 @@ test('every refusal has its line in both languages, and none sends a first-run u
     assert.equal(setupFailureLine(reason, zh, 'sign-in'), '登入未完成，請再試一次。');
   }
   // A refused test request: the reason its code gives, and the key list right below, not the backend's sentence.
-  const account = ['JARVIS AI cannot be used with this account right now. You can use your own API key below.', '這個帳戶目前未能使用 JARVIS AI。你可在下方使用自己的 API 密鑰。'];
+  // No credit to use (founder decision 2026-12-03: automatic trials are off): the request for test credit and a top-up are beside the line.
+  const account = ['This account has no JARVIS AI credit to use right now. You can request free test credit or top up, or use your own API key below.', '這個帳戶目前沒有可用的 JARVIS AI 額度。你可申請免費測試額度或增值，亦可在下方使用自己的 API 密鑰。'];
+  const owing = ['This account has an amount owing, so JARVIS AI has stopped. A top-up pays it off first, and JARVIS AI can be used again once it is cleared and credit is left. You can also use your own API key below.', '這個帳戶有欠款，JARVIS AI 已停止服務。增值會先用於償還欠款；欠款還清而仍有額度時，即可再使用 JARVIS AI。你亦可在下方使用自己的 API 密鑰。'];
   const service = ['JARVIS AI is temporarily unavailable. You can use your own API key below, or try again later.', 'JARVIS AI 暫時未能使用。你可在下方使用自己的 API 密鑰，或稍後再試。'];
   const other = ['JARVIS AI could not be tested just now. You can use your own API key below, or try again later.', '目前未能測試 JARVIS AI。你可在下方使用自己的 API 密鑰，或稍後再試。'];
   // The request never left this Mac: an own key would not get through either.
   const network = ['Could not reach JARVIS AI. Check the network connection and try again.', '未能連接 JARVIS AI。請檢查網絡連線後再試。'];
   const lines: Record<Refusal, readonly string[]> = {
     signed_out: ['Please sign in to your JARVIS account again.', '請重新登入 JARVIS 帳戶。'],
-    not_entitled: account, credit_used: account, cap_reached: account,
+    not_entitled: account, credit_used: account, cap_reached: account, insufficient_credit: account,
+    settle_balance: owing,
     suspended: ['This account cannot use JARVIS AI. You can use your own API key below.', '這個帳戶不能使用 JARVIS AI。你可在下方使用自己的 API 密鑰。'],
     paused: service, unavailable: service,
     rate_limited: other, unreachable: network,
@@ -438,8 +449,9 @@ test('every refusal has its line in both languages, and none sends a first-run u
     assert.deepEqual([setupFailureLine(refusal(code), en, 'test'), setupFailureLine(refusal(code, true), zh, 'test')], lines[code], code);
     for (const line of lines[code]) {
       assert.doesNotMatch(line, /Settings|設定|another model|其他模型/, `${code}: the key list is on this screen`);
-      // True of an account never given any, of one that used its own up, and on a day no more is handed out.
-      assert.doesNotMatch(line, /US\$|HK\$|\bfree\b|免費|trial|試用|credit|額度|allowance|period|本期/i, code);
+      // True of an account never given any, of one that used its own up, and on a day no more is handed out: no amount,
+      // no date, and no promise that credit will be given. "Free test credit" names the request beside the line, nothing more.
+      assert.doesNotMatch(line.replace('free test credit', '').replace('免費測試額度', ''), /US\$|HK\$|\bfree\b|免費|trial|試用|allowance|period|本期|will be|approved|獲批|\d/i, code);
       assert.doesNotMatch(line, /[嘅咗唔冇啲喺嚟]/, code);
     }
     if (code !== 'signed_out' && code !== 'unreachable') assert.match(lines[code].join(' '), /your own API key below.*在下方使用自己的 API 密鑰/, code);
@@ -493,7 +505,7 @@ test('while JARVIS AI signs in or is tested, the own-key path and the wizard wai
   // where the two are joined, the JARVIS AI button (above), and the own-key progress line.
   assert.equal(count_of(chooseAi, 'ownBusy'), 5, 'declared, joined, the JARVIS AI button, and twice in its own line');
   assert.match(chooseAi, /\n {4}\{ownBusy && <p role="status">\{ownBusy\}…<\/p>\}\n/);
-  assert.equal(count_of(chooseAi, 'disabled={!!busy'), 11, 'the list and each control under it');
+  assert.equal(count_of(chooseAi, 'disabled={!!busy'), 12, 'the list and each control under it, and the credit actions after a refusal');
 });
 
 test('what JARVIS AI is doing, and what came of it, is said at the option and to a screen reader', () => {
@@ -501,7 +513,8 @@ test('what JARVIS AI is doing, and what came of it, is said at the option and to
   assert.ok(option.includes("      {jarvis.step && <div role=\"status\">\n        <p>{jarvisBusy}…</p>\n        {jarvis.step === 'sign-in' && <p className=\"setup-hint\">{t('signingIn')}</p>}\n      </div>}\n"));
   // The refusal and the success directly under it, above the key list; a refusal stays when the option leaves with the offer.
   const under = chooseAi.slice(chooseAi.indexOf('</section>}'), chooseAi.indexOf('<fieldset className="choose-ai-options"'));
-  assert.equal(under, '</section>}\n    {jarvisError && <p ref={jarvisAlert} tabIndex={-1} className="setup-error choose-ai-jarvis-said" role="alert">{jarvisError}</p>}\n    {notice && jarvisChosen && <p className="setup-notice choose-ai-jarvis-said" role="status">{notice}</p>}\n    ');
+  // Under the refusal, what the account can do about it (JarvisAiCreditActions): only after one, and only while offered.
+  assert.equal(under, '</section>}\n    {jarvisError && <p ref={jarvisAlert} tabIndex={-1} className="setup-error choose-ai-jarvis-said" role="alert">{jarvisError}</p>}\n    {jarvis.offered && jarvis.refused && <JarvisAiCreditActions code={jarvis.refused} credit={jarvis.credit} disabled={!!busy} onCredit={() => void jarvis.reread()} />}\n    {notice && jarvisChosen && <p className="setup-notice choose-ai-jarvis-said" role="status">{notice}</p>}\n    ');
   assert.match(chooseAi, /const jarvisChosen = current\?\.provider === 'jarvis_ai';/);
   // An own key's lines stay below the key.
   const below = chooseAi.slice(chooseAi.lastIndexOf('onClick={testAndUse}'));
@@ -554,8 +567,9 @@ test('the option promises no credit and names no amount, price, model or region'
   // Signed out, and signed in already: nobody signed in is told to sign in.
   assert.ok(option.includes("<p id=\"choose-ai-jarvis-about\">{jarvis.signedIn\n        ? text('No API key needed. JARVIS tests that your account can use it.', '無須 API 密鑰。JARVIS 會測試你的帳戶能否使用。')\n        : text('No API key needed. Sign in with a JARVIS account, and JARVIS tests that the account can use it.', '無須 API 密鑰。以 JARVIS 帳戶登入後，JARVIS 會測試該帳戶能否使用。')}</p>"));
   const quick = source('../src/pages/QuickSetup.tsx');
-  // The hook names the server's refusal codes; what it says of them is checked line by line above.
-  const hook = source('../src/hooks/useJarvisAiSetup.ts').replaceAll("'credit_used'", '');
+  // The hook names the server's refusal codes and the catalog keys of its lines; what it says is checked line by line above.
+  const hook = source('../src/hooks/useJarvisAiSetup.ts').replaceAll("'credit_used'", '').replaceAll("'insufficient_credit'", '').replaceAll("'firstRunNoCredit'", '').replace('credit: status.credit', '')
+    .replace(/\/\*\*\n \* A refused test request on this screen\.[\s\S]*?\*\/\n/, '').replace("// The code the last attempt's test request was refused with: what the account can do about it is offered beside the line.", '');
   for (const said of [option, quick, hook]) {
     assert.doesNotMatch(said, /US\$|HK\$|\bfree\b|免費|trial|試用|credit|額度|creditLine|Bedrock|Qwen|DeepSeek|Nova|Tokyo|東京/i);
     assert.doesNotMatch(said, /[嘅咗唔冇啲喺嚟]/);

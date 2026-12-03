@@ -64,6 +64,13 @@ pub enum Code {
     Suspended,
     /// JARVIS AI: the service is paused for everyone.
     Paused,
+    /// JARVIS AI: the account owes an amount (credit already used that a
+    /// refund could not take back, or a request that finished after its
+    /// credit was refunded). The next top-up pays it off first.
+    SettleBalance,
+    /// JARVIS AI: the allowance is used up or there is none, and the top-up
+    /// credit not held by other requests is less than this request may cost.
+    InsufficientCredit,
     /// JARVIS AI: the conversation is larger than one request may be.
     /// Nothing was sent.
     TooLong,
@@ -330,6 +337,14 @@ pub(crate) fn reason_text(code: Code, name: &str, key: &str, status: Option<u16>
         Code::Paused => language.pick(
             format!("{name} is paused for now. Try again later, or use your own API key: open Settings, Your AI."),
             format!("{name} 目前暫停服務。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
+        ),
+        Code::SettleBalance => language.pick(
+            format!("This account has an amount owing, so {name} has stopped. Your next top-up pays it off first, and {name} can be used again once it is paid off and credit is left: open Settings, Usage."),
+            format!("這個帳戶有欠款，{name} 已停止服務。下一次增值會先償還欠款；欠款還清而仍有額度時，即可繼續使用 {name}：請開啟「設定」的「用量」。"),
+        ),
+        Code::InsufficientCredit => language.pick(
+            format!("Your {name} credit left is not enough for this request. Top up to keep going: open Settings, Usage. If other requests are still running, try again once they finish."),
+            format!("你的 {name} 額度餘額不足以支付這個請求。如要繼續使用，請增值：請開啟「設定」的「用量」。如有其他請求仍在進行，可待其完成後再試。"),
         ),
         Code::TooLong => language.pick(
             format!("This conversation is too long for {name}. Start a new chat, or shorten the message."),

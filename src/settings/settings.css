@@ -174,3 +174,15 @@
 .settings-usage-details > summary .ui-hint { font-weight: 400; }
 .settings-usage-details > summary:focus-visible { outline: none; border-radius: 6px; box-shadow: 0 0 0 3px var(--ui-focus-glow); }
 .settings-usage-details[open] > summary { margin-bottom: 10px; }
+/* JARVIS AI credit, above this Mac's own record. */
+.settings-credit { padding-bottom: 20px; border-bottom: 1px solid var(--settings-border); }
+.settings-credit .settings-usage-tiles { margin: 10px 0 14px; }
+.settings-credit-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; }
+.settings-credit > p { margin: 0 0 8px; max-width: 72ch; }
+.settings-credit-subtitle { margin: 16px 0 6px; color: var(--text-secondary); font-size: 12px; font-weight: 600; }
+.settings-credit-notices { margin: 0 0 8px; padding-left: 18px; color: var(--text-primary); font-size: 13px; }
+.settings-credit-notices li { margin: 0 0 4px; }
+.settings-credit-table { width: 100%; margin: 0 0 8px; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.settings-credit-table th { padding: 4px 10px 4px 0; color: var(--text-secondary); font-weight: 500; text-align: left; border-bottom: 1px solid var(--settings-border); }
+.settings-credit-table td { padding: 5px 10px 5px 0; color: var(--text-primary); border-bottom: 1px solid var(--settings-border); overflow-wrap: anywhere; }
+.settings-credit .settings-usage-details { margin-top: 8px; }

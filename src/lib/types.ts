@@ -431,6 +431,8 @@ export interface AccountStatus {
   plan_checked: 'live' | 'saved' | 'none';
   /** Accounts without the paywall or checkout (the JARVIS AI tester build). Absent or false: the gate as before. */
   accounts_only?: boolean;
+  /** The account's JARVIS AI credit as GET /me gave it; null or absent when the server reported none. */
+  jarvis_ai?: import('./jarvis-ai-service.ts').JarvisAiCredit | null;
 }
 
 export interface PaymentPage {

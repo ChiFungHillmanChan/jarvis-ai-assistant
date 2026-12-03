@@ -58,6 +58,7 @@ export const ROWS: RowMeta[] = [
   row('ai-mail-link', 'ai', ['Mail analysis settings', '郵件分析設定'], ['Opens Mail and follow-ups.', '開啟「郵件與跟進」。'], ['mail', 'analysis']),
 
   // Usage
+  row('usage-jarvis-ai', 'usage', ['JARVIS AI credit', 'JARVIS AI 額度'], ['Top-up balance, allowance, top-ups and requests. Shown where JARVIS AI is offered.', '增值餘額、本期額度、增值紀錄及請求紀錄。只在提供 JARVIS AI 的版本顯示。'], ['top up', 'balance', 'credit', 'allowance', 'hkd', 'refund', '增值']),
   row('usage-period', 'usage', ['Period', '期間'], ['30 days, 90 days or 1 year.', '30 日、90 日或 1 年。'], ['range', 'days', 'history']),
   row('usage-spent', 'usage', ['Spent', '已花費'], ['HK$ at 7.8 per US$, with US$ beside it.', '港元（按 1 美元兌 7.8 港元），旁附美元。'], ['cost', 'money', 'price', 'bill', 'hkd']),
   row('usage-mail-requests', 'usage', ['AI requests for mail', '郵件 AI 請求'], undefined, ['mail sorting', 'triage', 'count']),

@@ -3,23 +3,26 @@ import { accountSignIn, accountSignOut, accountStatus, paymentsReopenUrl, paymen
 import type { AccountStatus, PaymentPage } from '../lib/types';
 import { NOT_SIGNED_IN, SIGN_IN_CANCELLED, accountChanged, createAccountOperationGuard, onAccountChanged } from '../lib/account';
 import { createAccountMonitor, type PaymentState } from '../lib/account-monitor';
-import { gateScreen } from '../lib/paywall';
+import { gateScreen, keepCreditPass, type CreditPass } from '../lib/paywall';
+import { TOP_UP_PACKS_HKD, inBuild as topUpsInBuild, startTopUp, topUpErrorLine } from '../lib/jarvis-ai-service';
 import { PRO_MONTHLY_PRICE } from '../lib/offer';
+import { owedLabel, topUpBlocked } from '../settings/jarvis-credit-view';
 import { useUiLocale } from '../i18n';
 import WindowControls from './WindowControls';
 import UpdateToast from './UpdateToast';
 import '../styles/setup.css';
 
-type Busy = null | 'signin' | 'signout' | 'checkout' | 'code' | 'reopen' | 'refresh';
+type Busy = null | 'signin' | 'signout' | 'checkout' | 'code' | 'topup' | 'reopen' | 'refresh';
 
 /**
  * In a billing build nothing past this gate renders until the account has a
- * paid plan (a trial counts). Builds without account settings pass straight
+ * paid plan (a trial counts) or, where the build sells top-up credit, credit
+ * it can spend. Builds without account settings pass straight
  * through (free builds, and dev builds whose `.env` has none).
  * Design: docs/superpowers/specs/2026-09-27-free-trial-paywall-design.md
  */
 export default function PaywallGate({ children }: { children: ReactNode }) {
-  const { t, locale } = useUiLocale();
+  const { t, text, locale } = useUiLocale();
   const [status, setStatus] = useState<AccountStatus | null>(null);
   const [payment, setPayment] = useState<PaymentState>(null);
   const [page, setPage] = useState<PaymentPage | null>(null);
@@ -27,20 +30,40 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [codeOpen, setCodeOpen] = useState(false);
   const [code, setCode] = useState('');
+  // Whether this build sells top-up credit to this account, and which payment is being waited for.
+  const [topUps, setTopUps] = useState(false);
+  const selling = useRef(false);
+  // The last read in which the credit passed: a read that reports no credit does not close the gate within the grace.
+  const pass = useRef<CreditPass | null>(null);
+  const [paying, setPaying] = useState<'plan' | 'topup'>('plan');
   const monitor = useRef<ReturnType<typeof createAccountMonitor> | null>(null);
   const operations = useRef(createAccountOperationGuard());
 
   useEffect(() => {
     const watcher = createAccountMonitor({
-      fetchStatus: accountStatus,
+      fetchStatus: async force => {
+        const next = await accountStatus(force);
+        // Asked only where there is a paywall and someone signed in; read on this Mac, so no second request goes out.
+        const sold = next.available && !next.accounts_only && next.signed_in ? await topUpsInBuild() : false;
+        selling.current = sold;
+        pass.current = keepCreditPass(pass.current, next, Date.now());
+        setTopUps(sold);
+        return next;
+      },
       onStatus: next => { setStatus(next); setError(null); },
       onPayment: setPayment,
       onError: e => setError(String(e)),
+      // A payment being waited for has arrived once the gate would open on this read alone: a paid plan, or credit to spend.
+      confirmed: next => gateScreen(next, null, selling.current) === 'open',
     });
     monitor.current = watcher;
     void watcher.refresh();
     // A sign-out from Settings, inside the app, brings the gate back.
-    const unsubscribe = onAccountChanged(next => { if (next) setStatus(next); else void watcher.refresh(); });
+    const unsubscribe = onAccountChanged(next => {
+      if (!next) { void watcher.refresh(); return; }
+      pass.current = keepCreditPass(pass.current, next, Date.now());
+      setStatus(next);
+    });
     // Focus checks use the 60-second plan cache; payment waits force fresh reads.
     const resume = () => { if (document.visibilityState !== 'hidden') void watcher.refresh(); };
     window.addEventListener('focus', resume);
@@ -86,6 +109,7 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
     monitor.current?.cancelPayment();
     const next = await accountSignIn(provider);
     if (!current()) return;
+    pass.current = keepCreditPass(pass.current, next, Date.now());
     setStatus(next);
     accountChanged(next);
   });
@@ -99,9 +123,27 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
     monitor.current?.cancelPayment();
     const next = await paymentsStartCheckout('pro', locale, kind === 'code' ? code.trim() : undefined);
     if (!current()) return;
+    setPaying('plan');
     setPage(next);
     if (next.already_subscribed) await monitor.current?.refresh(true);
     else if (next.browser_opened) monitor.current?.waitForPayment();
+    else setError(t('billingBrowserFailed'));
+  });
+  const topUp = (pack: number) => run('topup', async current => {
+    monitor.current?.cancelPayment();
+    let next: PaymentPage;
+    try {
+      next = await startTopUp(pack, locale);
+    } catch (e) {
+      // Signed out is handled as for every payment; any other refusal has its own line.
+      if (String(e) === NOT_SIGNED_IN) throw e;
+      if (current()) setError(topUpErrorLine(e, text));
+      return;
+    }
+    if (!current()) return;
+    setPaying('topup');
+    setPage(next);
+    if (next.browser_opened) monitor.current?.waitForPayment();
     else setError(t('billingBrowserFailed'));
   });
   const reopen = () => run('reopen', async current => {
@@ -113,7 +155,9 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
   });
   const checkAgain = () => run('refresh', async () => { await monitor.current?.refresh(true); });
 
-  const screen = gateScreen(status, payment);
+  const screen = gateScreen(status, payment, topUps, pass.current);
+  // A suspended or paused account cannot top up: say why instead of offering buttons the server refuses.
+  const blocked = status?.jarvis_ai ? topUpBlocked(status.jarvis_ai, text) : null;
   if (screen === 'open') return <>{children}</>;
   const price = PRO_MONTHLY_PRICE[locale];
   const trialDays = status?.trial_days ?? 0;
@@ -143,7 +187,7 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
   } else if (screen === 'waiting' || screen === 'unconfirmed') {
     body = <>
       <h1>{t('gateWaitingTitle')}</h1>
-      <p role="status">{t(screen === 'waiting' ? 'paymentChecking' : 'paymentUnconfirmed')}</p>
+      <p role="status">{t(screen === 'waiting' ? (paying === 'topup' ? 'topUpChecking' : 'paymentChecking') : 'paymentUnconfirmed')}</p>
       <div className="setup-actions">
         {page && <button disabled={disabled} onClick={() => void reopen()}>{t('reopenCheckout')}</button>}
         {screen === 'unconfirmed' && <button disabled={disabled} onClick={() => void checkAgain()}>{busy === 'refresh' ? t('refreshing') : t('refresh')}</button>}
@@ -165,6 +209,15 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
             <button type="submit" disabled={disabled || !code.trim()}>{t('codeApply')}</button>
           </form>
         : <button className="text-button" disabled={disabled} onClick={() => setCodeOpen(true)}>{t('codeHave')}</button>}
+      {topUps && <>
+        <p>{t('topUpTerms')}</p>
+        {status?.jarvis_ai?.state === 'debt' && <p>{t('topUpDebt')} {t('amountOwing', { amount: owedLabel(status.jarvis_ai, text) })}</p>}
+        {blocked
+          ? <p>{blocked}</p>
+          : <div className="setup-actions">
+              {TOP_UP_PACKS_HKD.map(pack => <button key={pack} disabled={disabled} onClick={() => void topUp(pack)}>{t('topUpPack', { amount: `HK$${pack}` })}</button>)}
+            </div>}
+      </>}
     </>;
   }
 

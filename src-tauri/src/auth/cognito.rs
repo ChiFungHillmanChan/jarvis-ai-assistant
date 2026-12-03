@@ -318,7 +318,9 @@ pub struct JarvisAiCredit {
     /// Whether the account may use JARVIS AI now.
     #[serde(default)]
     pub entitled: bool,
-    /// "grant_trial", "complimentary", "suspended" or "none" today.
+    /// "grant_trial", "complimentary", "suspended" or "none"; with top-up
+    /// credit also "topup" (no plan, credit to spend) and "debt" (an amount
+    /// owing).
     #[serde(default)]
     pub state: String,
     #[serde(alias = "usedMicros", default)]
@@ -330,11 +332,152 @@ pub struct JarvisAiCredit {
     pub paused: bool,
     #[serde(alias = "periodEndsAt", default)]
     pub period_ends_at: Option<String>,
+    // Top-up credit (infra/README.md). A server without top-ups sends none
+    // of the fields below. Each is read on its own: one that is missing or
+    // of a shape this build does not know is left out, never read as zero,
+    // and never costs the fields above or the plan. HK$ amounts are the
+    // server's own strings ("63.20"); none is worked out on this Mac.
+    // Each field is named here as the server names it, and reaches the
+    // frontend under the same name: were the server to rename one, a
+    // `#[serde(rename(deserialize = "..."))]` on it here is the one edit.
+    /// Top-up credit not yet expired, without the allowance.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub balance: Option<CreditBalance>,
+    /// The monthly allowance (or the trial).
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub allowance: Option<CreditAllowance>,
+    /// Each purchase of credit, in the server's order: spendable first.
+    #[serde(default, deserialize_with = "lenient_list", skip_serializing_if = "Vec::is_empty")]
+    pub lots: Vec<CreditLot>,
+    /// What the account owes; 0 when nothing.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub debt_usd_micros: Option<i64>,
+    /// The same in HK$, rounded up: the least a top-up must be to clear it.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub debt_hkd: Option<String>,
+    /// This period's requests and billed amount, by the server's feature name.
+    #[serde(default, deserialize_with = "lenient_features", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub usage_by_feature: std::collections::BTreeMap<String, FeatureUsage>,
+    /// The latest notices, newest first.
+    #[serde(default, deserialize_with = "lenient_notices", skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<CreditNotice>,
+    /// When the account last asked for free test credit (POST
+    /// /me/ai-access-request), as the server wrote it; None when it never
+    /// did. It stays after a request is approved.
+    #[serde(alias = "accessRequestedAt", default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub access_requested_at: Option<String>,
+}
+
+// The HK$ strings below are each read alone, like every other HK$ amount:
+// one that is missing or not a string costs only itself, never the
+// micro-US$ figure beside it (which the paywall reads) or the item it is in.
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct CreditBalance {
+    pub usd_micros: i64,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub hkd: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct CreditAllowance {
+    pub included_usd_micros: i64,
+    pub used_usd_micros: i64,
+    /// None for an account with no plan.
+    #[serde(default)]
+    pub resets_at: Option<String>,
+    /// HK$ per US$ for this period, as the server writes it ("7.8000").
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub hkd_rate: Option<String>,
+    // The three amounts above in HK$ at that rate, as the server worked
+    // them out. A server from before them sends none; each is read alone.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub included_hkd: Option<String>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub used_hkd: Option<String>,
+    /// `included_hkd` less `used_hkd`, never below "0.00".
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub remaining_hkd: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct CreditLot {
+    pub id: String,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub hkd_paid: Option<String>,
+    pub remaining_usd_micros: i64,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub remaining_hkd: Option<String>,
+    pub purchased_at: String,
+    pub expires_at: String,
+    /// "active", "depleted", "expired" or "refunded" today; kept as sent.
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct FeatureUsage {
+    pub requests: i64,
+    pub billed_usd_micros: i64,
+    /// The same in HK$; none from a server before it.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub billed_hkd: Option<String>,
+}
+
+/// One notice about the account's credit. `kind` is the server's word and
+/// more kinds may come: one this build does not know is kept and shown as a
+/// general line. Every other member is there only when the server sent it
+/// as the type expected.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct CreditNotice {
+    pub kind: String,
+    pub at: Option<String>,
+    pub lot_id: Option<String>,
+    pub hkd: Option<String>,
+    pub taken_hkd: Option<String>,
+    pub debt_usd_micros: Option<i64>,
+    pub debt_hkd: Option<String>,
 }
 
 fn lenient_jarvis_ai<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<JarvisAiCredit>, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).ok())
+}
+
+/// A member read on its own: None when it is not the shape expected.
+pub(crate) fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(deserializer: D) -> Result<Option<T>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// A list read item by item: the items of the shape expected, in order.
+fn lenient_list<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(deserializer: D) -> Result<Vec<T>, D::Error> {
+    let serde_json::Value::Array(items) = serde_json::Value::deserialize(deserializer)? else { return Ok(Vec::new()) };
+    Ok(items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect())
+}
+
+fn lenient_features<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<std::collections::BTreeMap<String, FeatureUsage>, D::Error> {
+    let serde_json::Value::Object(features) = serde_json::Value::deserialize(deserializer)? else { return Ok(Default::default()) };
+    Ok(features.into_iter().filter_map(|(feature, usage)| Some((feature, serde_json::from_value(usage).ok()?))).collect())
+}
+
+/// Every notice that is an object is kept, whatever its kind: only its
+/// members of the type expected are read.
+fn lenient_notices<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<CreditNotice>, D::Error> {
+    let serde_json::Value::Array(items) = serde_json::Value::deserialize(deserializer)? else { return Ok(Vec::new()) };
+    let notice = |item: serde_json::Value| {
+        let item = item.as_object()?.clone();
+        let text = |name: &str| item.get(name).and_then(|value| value.as_str()).map(str::to_string);
+        Some(CreditNotice {
+            kind: text("kind").unwrap_or_default(),
+            at: text("at"),
+            lot_id: text("lot_id"),
+            hkd: text("hkd"),
+            taken_hkd: text("taken_hkd"),
+            debt_usd_micros: item.get("debt_usd_micros").and_then(|value| value.as_i64()),
+            debt_hkd: text("debt_hkd"),
+        })
+    };
+    Ok(items.into_iter().filter_map(notice).collect())
 }
 
 /// Where `AccountStatus::tier` came from.
@@ -613,6 +756,29 @@ impl CognitoSession {
 
     fn config(&self) -> Result<&CognitoConfig, AccountError> {
         self.config.as_ref().ok_or(AccountError::NotConfigured)
+    }
+
+    /// The account API's address: `/me`, and the credit routes beside it.
+    pub(crate) fn api_base(&self) -> Result<&str, AccountError> {
+        Ok(&self.config()?.api_base)
+    }
+
+    /// A signed-in session whose account API is `api_base`, for other
+    /// modules' tests: the access token is held in memory only.
+    #[cfg(test)]
+    pub(crate) fn signed_in_for_tests(api_base: &str) -> Self {
+        let session = Self::new(Some(CognitoConfig { domain: "https://auth.example.test".into(), client_id: "client".into(), api_base: api_base.into() }));
+        session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+        session
+    }
+
+    /// Another sign-in has taken this session's place (a sign-out and a
+    /// sign-in, done), for other modules' tests: a request started before
+    /// it must count for nothing.
+    #[cfg(test)]
+    pub(crate) fn next_generation_for_tests(&self) {
+        let mut tokens = self.tokens();
+        tokens.generation = tokens.generation.wrapping_add(1);
     }
 
     fn tokens(&self) -> std::sync::MutexGuard<'_, Tokens> {
@@ -1642,13 +1808,194 @@ mod tests {
 
         let status = session.status(true).await;
         let ends = "2027-01-01T09:30:00.000Z";
-        assert_eq!(status.jarvis_ai, Some(JarvisAiCredit { entitled: true, state: "grant_trial".into(), used_micros: 250_000, cap_micros: 1_000_000, paused: false, period_ends_at: Some(ends.into()) }));
+        assert_eq!(status.jarvis_ai, Some(JarvisAiCredit { entitled: true, state: "grant_trial".into(), used_micros: 250_000, cap_micros: 1_000_000, paused: false, period_ends_at: Some(ends.into()), ..JarvisAiCredit::default() }));
         assert_eq!(serde_json::to_value(&status).unwrap()["jarvis_ai"], serde_json::json!({"entitled": true, "state": "grant_trial", "used_micros": 250_000, "cap_micros": 1_000_000, "paused": false, "period_ends_at": ends}));
         assert_eq!(session.status(true).await.jarvis_ai, Some(JarvisAiCredit { state: "none".into(), ..JarvisAiCredit::default() }), "a trial that ended");
         for shape in ["one this build does not know", "null", "none sent"] {
             let status = session.status(true).await;
             assert_eq!((status.tier.as_deref(), status.jarvis_ai.clone()), (Some("free"), None), "{shape}");
         }
+        server.await.unwrap();
+    }
+
+    /// `/me` from a server with top-up credit: the six new fields are read
+    /// as sent (HK$ amounts stay the server's strings) beside the old ones,
+    /// which keep their meaning, and reach the frontend under the server's
+    /// own names.
+    #[tokio::test]
+    // The guard serialises the process-wide keychain stand-in across tests;
+    // this test's runtime has one thread, so holding it over an await
+    // cannot deadlock (as in aws::model_list).
+    #[allow(clippy::await_holding_lock)]
+    async fn the_servers_answer_carries_top_up_credit() {
+        let _guard = plan_guard();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = serde_json::json!({"sub": "test", "tier": "free", "trialDays": 0, "jarvisAi": {
+            "entitled": true, "source": "grant", "state": "complimentary", "periodKey": "m2026-12", "periodEndsAt": "2026-12-31T16:00:00.000Z",
+            "usedMicros": 20_000_000, "includedMicros": 20_000_000, "capMicros": 20_000_000, "hardStop": true, "paused": false, "accessRequestedAt": null,
+            "balance": {"usd_micros": 8_102_564, "hkd": "63.20"},
+            "allowance": {"included_usd_micros": 20_000_000, "used_usd_micros": 20_000_000, "resets_at": "2026-12-31T16:00:00.000Z", "hkd_rate": "7.8000", "included_hkd": "156.00", "used_hkd": "156.00", "remaining_hkd": "0.00"},
+            "lots": [
+                {"id": "cs_test_a", "hkd_paid": "50.00", "remaining_usd_micros": 1_692_308, "remaining_hkd": "13.20", "purchased_at": "2026-11-01T04:00:00.000Z", "expires_at": "2027-11-01T04:00:00.000Z", "status": "active"},
+                {"id": "cs_test_b", "hkd_paid": "50.00", "remaining_usd_micros": 6_410_256, "remaining_hkd": "50.00", "purchased_at": "2026-12-01T04:00:00.000Z", "expires_at": "2027-12-01T04:00:00.000Z", "status": "active"},
+            ],
+            "debt_usd_micros": 0, "debt_hkd": "0.00",
+            "usage_by_feature": {"chat": {"requests": 12, "billed_usd_micros": 13_080, "billed_hkd": "0.10"}, "mail_analysis": {"requests": 0, "billed_usd_micros": 0, "billed_hkd": "0.00"}, "mail_sort": {"requests": 240, "billed_usd_micros": 9_600, "billed_hkd": "0.07"}, "voice": {"requests": 1, "billed_usd_micros": 1_090, "billed_hkd": "0.01"}},
+            "notices": [{"kind": "refund", "at": "2026-12-02T04:00:00.000Z", "lot_id": "cs_test_a", "hkd": "20.00", "taken_hkd": "5.00", "debt_usd_micros": 0, "debt_hkd": "0.00"}],
+        }});
+        let server = tokio::spawn(fake_server(listener, vec![(200, "OK", body.to_string())]));
+        let session = CognitoSession::new(Some(CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: format!("http://127.0.0.1:{port}") }));
+        session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+
+        let status = session.status(true).await;
+        let credit = status.jarvis_ai.clone().expect("the credit is read");
+        assert_eq!((credit.entitled, credit.state.as_str(), credit.used_micros, credit.cap_micros, credit.paused), (true, "complimentary", 20_000_000, 20_000_000, false));
+        assert_eq!(credit.balance, Some(CreditBalance { usd_micros: 8_102_564, hkd: Some("63.20".into()) }));
+        assert_eq!(credit.allowance, Some(CreditAllowance { included_usd_micros: 20_000_000, used_usd_micros: 20_000_000, resets_at: Some("2026-12-31T16:00:00.000Z".into()), hkd_rate: Some("7.8000".into()), included_hkd: Some("156.00".into()), used_hkd: Some("156.00".into()), remaining_hkd: Some("0.00".into()) }));
+        assert_eq!(credit.lots.iter().map(|lot| (lot.id.as_str(), lot.remaining_hkd.as_deref(), lot.status.as_str())).collect::<Vec<_>>(), [("cs_test_a", Some("13.20"), "active"), ("cs_test_b", Some("50.00"), "active")], "in the server's order");
+        assert_eq!((credit.debt_usd_micros, credit.debt_hkd.as_deref()), (Some(0), Some("0.00")));
+        assert_eq!(credit.usage_by_feature.get("mail_sort"), Some(&FeatureUsage { requests: 240, billed_usd_micros: 9_600, billed_hkd: Some("0.07".into()) }));
+        assert_eq!(credit.notices, vec![CreditNotice { kind: "refund".into(), at: Some("2026-12-02T04:00:00.000Z".into()), lot_id: Some("cs_test_a".into()), hkd: Some("20.00".into()), taken_hkd: Some("5.00".into()), debt_usd_micros: Some(0), debt_hkd: Some("0.00".into()) }]);
+        // The frontend gets the new fields under the server's names, the old ones as before.
+        let sent = serde_json::to_value(&status).unwrap()["jarvis_ai"].clone();
+        for field in ["balance", "allowance", "lots", "debt_usd_micros", "debt_hkd", "usage_by_feature", "notices"] {
+            assert_eq!(sent[field], body["jarvisAi"][field], "{field}");
+        }
+        assert_eq!((sent["used_micros"].clone(), sent["cap_micros"].clone(), sent["state"].clone()), (serde_json::json!(20_000_000), serde_json::json!(20_000_000), serde_json::json!("complimentary")));
+        server.await.unwrap();
+    }
+
+    /// A new field that is missing or malformed is left out by itself: the
+    /// plan loads, the old credit fields are read, and nothing unknown is
+    /// shown as zero. A list keeps its readable items; a notice of a kind
+    /// this build does not know is kept, to be shown as a general line.
+    #[tokio::test]
+    // The guard serialises the process-wide keychain stand-in across tests;
+    // this test's runtime has one thread, so holding it over an await
+    // cannot deadlock (as in aws::model_list).
+    #[allow(clippy::await_holding_lock)]
+    async fn a_malformed_top_up_field_never_breaks_me_or_hides_the_plan() {
+        let _guard = plan_guard();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let old = r#""entitled":true,"source":"topup","state":"topup","periodKey":"m2026-12","periodEndsAt":"2026-12-31T16:00:00.000Z","usedMicros":0,"includedMicros":0,"capMicros":0,"hardStop":true,"paused":false,"accessRequestedAt":null"#;
+        let me = |new_fields: &str| format!(r#"{{"sub":"test","tier":"pro","trialDays":0,"jarvisAi":{{{old},{new_fields}}}}}"#);
+        let server = tokio::spawn(fake_server(listener, vec![
+            // Every new field of the wrong type.
+            (200, "OK", me(r#""balance":"63.20","allowance":7,"lots":{"id":"cs_test_a"},"debt_usd_micros":"none","usage_by_feature":[1,2],"notices":"refund""#)),
+            // Objects with a wrong or missing member; lists with unreadable items among readable ones.
+            (200, "OK", me(r#""balance":{"usd_micros":"8102564","hkd":"63.20"},"allowance":{"included_usd_micros":1},"lots":[{"id":"cs_test_a"},7,{"id":"cs_test_b","hkd_paid":"50.00","remaining_usd_micros":6410256,"remaining_hkd":"50.00","purchased_at":"2026-12-01T04:00:00.000Z","expires_at":"2027-12-01T04:00:00.000Z","status":"on_hold"}],"debt_usd_micros":1.5,"usage_by_feature":{"chat":{"requests":3,"billed_usd_micros":3270},"voice":"some","video":{"requests":1,"billed_usd_micros":5}},"notices":[{"kind":"chargeback_review","at":"2026-12-02T04:00:00.000Z","hkd":20},"refund",{"at":"2026-12-01T04:00:00.000Z"},{"kind":"expiry","hkd":"13.20"}]"#)),
+        ]));
+        let session = CognitoSession::new(Some(CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: format!("http://127.0.0.1:{port}") }));
+        session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+        let read_as_before = JarvisAiCredit { entitled: true, state: "topup".into(), period_ends_at: Some("2026-12-31T16:00:00.000Z".into()), ..JarvisAiCredit::default() };
+
+        let status = session.status(true).await;
+        assert_eq!(status.tier.as_deref(), Some("pro"), "the plan loads");
+        assert_eq!(status.jarvis_ai, Some(read_as_before.clone()), "wrong types: each new field is left out, the old ones are read");
+        assert_eq!(serde_json::to_value(&status).unwrap()["jarvis_ai"].as_object().unwrap().len(), 6, "and nothing more reaches the frontend than before top-ups");
+
+        let status = session.status(true).await;
+        assert_eq!(status.tier.as_deref(), Some("pro"));
+        let credit = status.jarvis_ai.expect("the credit is read");
+        assert_eq!((credit.balance.clone(), credit.allowance.clone(), credit.debt_usd_micros), (None, None, None), "an amount that is not a whole number is not guessed");
+        assert_eq!(credit.lots.iter().map(|lot| (lot.id.as_str(), lot.status.as_str())).collect::<Vec<_>>(), [("cs_test_b", "on_hold")], "the readable lot, with a status this build does not know kept as sent");
+        assert_eq!(credit.usage_by_feature.keys().map(String::as_str).collect::<Vec<_>>(), ["chat", "video"], "readable features, a new one included");
+        assert_eq!(credit.notices, vec![
+            // A kind this build does not know, its amount of the wrong type: kept, the amount left out.
+            CreditNotice { kind: "chargeback_review".into(), at: Some("2026-12-02T04:00:00.000Z".into()), ..CreditNotice::default() },
+            // No kind at all: kept as a notice of no known kind.
+            CreditNotice { at: Some("2026-12-01T04:00:00.000Z".into()), ..CreditNotice::default() },
+            CreditNotice { kind: "expiry".into(), hkd: Some("13.20".into()), ..CreditNotice::default() },
+        ], "only what is not an object is dropped");
+        assert_eq!(JarvisAiCredit { balance: None, allowance: None, lots: Vec::new(), debt_usd_micros: None, usage_by_feature: Default::default(), notices: Vec::new(), ..credit }, read_as_before);
+        server.await.unwrap();
+    }
+
+    /// When the account asked for free test credit reaches the frontend as
+    /// the server wrote it; null, a missing member or a wrong type is none,
+    /// and costs nothing else.
+    #[test]
+    fn the_time_of_an_access_request_is_read_alone() {
+        let read = |requested: serde_json::Value| -> JarvisAiCredit {
+            serde_json::from_value(serde_json::json!({ "entitled": false, "state": "none", "usedMicros": 0, "capMicros": 0, "paused": false, "accessRequestedAt": requested })).unwrap()
+        };
+        let asked = read(serde_json::json!("2026-12-03T04:00:00.000Z"));
+        assert_eq!(asked.access_requested_at.as_deref(), Some("2026-12-03T04:00:00.000Z"));
+        assert_eq!(serde_json::to_value(&asked).unwrap()["access_requested_at"], "2026-12-03T04:00:00.000Z");
+        for none in [serde_json::json!(null), serde_json::json!(7), serde_json::json!({ "at": "x" })] {
+            let credit = read(none.clone());
+            assert_eq!((credit.access_requested_at.clone(), credit.state.as_str()), (None, "none"), "{none}");
+            assert!(serde_json::to_value(&credit).unwrap().get("access_requested_at").is_none(), "{none}: not sent on as null");
+        }
+    }
+
+    /// The balance's, the allowance's and each purchase's HK$ strings are
+    /// read alone too: one that is not a string costs only itself, and the
+    /// micro-US$ figure beside it, which the paywall reads, is kept.
+    #[test]
+    fn a_malformed_hk_dollar_string_never_costs_the_balance_or_a_purchase() {
+        let lot = |paid: serde_json::Value, left: serde_json::Value| serde_json::json!({"id": "cs_test_a", "hkd_paid": paid, "remaining_usd_micros": 1_692_308, "remaining_hkd": left, "purchased_at": "2026-11-01T04:00:00.000Z", "expires_at": "2027-11-01T04:00:00.000Z", "status": "active"});
+        for bad in [serde_json::json!(63.2), serde_json::json!(null), serde_json::json!(["63.20"]), serde_json::json!({"hkd": "63.20"}), serde_json::json!(true)] {
+            let credit: JarvisAiCredit = serde_json::from_value(serde_json::json!({
+                "entitled": true, "state": "topup", "usedMicros": 0, "capMicros": 0, "paused": false,
+                "balance": {"usd_micros": 8_102_564, "hkd": bad},
+                "allowance": {"included_usd_micros": 0, "used_usd_micros": 0, "resets_at": null, "hkd_rate": bad},
+                "lots": [lot(bad.clone(), bad.clone()), lot(serde_json::json!("50.00"), bad.clone())],
+            })).unwrap();
+            assert_eq!(credit.balance, Some(CreditBalance { usd_micros: 8_102_564, hkd: None }), "{bad}: the balance's micro-US$ figure is kept");
+            assert_eq!(credit.allowance.as_ref().map(|allowance| (allowance.included_usd_micros, allowance.hkd_rate.clone())), Some((0, None)), "{bad}");
+            assert_eq!(credit.lots.iter().map(|lot| (lot.hkd_paid.as_deref(), lot.remaining_usd_micros, lot.remaining_hkd.as_deref())).collect::<Vec<_>>(), [(None, 1_692_308, None), (Some("50.00"), 1_692_308, None)], "{bad}: both purchases are kept");
+            // Nothing is sent on as null: the frontend sees the member missing, as from a server before it.
+            let sent = serde_json::to_value(&credit).unwrap();
+            assert_eq!(sent["balance"], serde_json::json!({"usd_micros": 8_102_564}), "{bad}");
+            assert!(sent["allowance"].get("hkd_rate").is_none() && sent["lots"][0].get("hkd_paid").is_none() && sent["lots"][0].get("remaining_hkd").is_none(), "{bad}");
+        }
+    }
+
+    /// The HK$ amounts beside the micro-US$ ones are each read alone too. A
+    /// server from before them sends none, and then nothing more reaches
+    /// the frontend than before; one of the wrong type is left out, and the
+    /// figure it stood beside is still read.
+    #[tokio::test]
+    // The guard serialises the process-wide keychain stand-in across tests;
+    // this test's runtime has one thread, so holding it over an await
+    // cannot deadlock (as in aws::model_list).
+    #[allow(clippy::await_holding_lock)]
+    async fn an_hk_dollar_amount_that_is_missing_or_malformed_costs_only_itself() {
+        let _guard = plan_guard();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let old = r#""entitled":false,"source":"grant","state":"debt","periodKey":"m2026-12","periodEndsAt":"2026-12-31T16:00:00.000Z","usedMicros":15800000,"includedMicros":20000000,"capMicros":20000000,"hardStop":true,"paused":false,"accessRequestedAt":null"#;
+        let me = |new_fields: &str| format!(r#"{{"sub":"test","tier":"pro","trialDays":0,"jarvisAi":{{{old},{new_fields}}}}}"#);
+        let before = r#""allowance":{"included_usd_micros":20000000,"used_usd_micros":15800000,"resets_at":"2026-12-31T16:00:00.000Z","hkd_rate":"7.8000"},"debt_usd_micros":1282051,"usage_by_feature":{"chat":{"requests":3,"billed_usd_micros":3270}}"#;
+        let server = tokio::spawn(fake_server(listener, vec![
+            (200, "OK", me(before)),
+            (200, "OK", me(r#""allowance":{"included_usd_micros":20000000,"used_usd_micros":15800000,"resets_at":"2026-12-31T16:00:00.000Z","hkd_rate":"7.8000","included_hkd":156,"used_hkd":"123.24","remaining_hkd":null},"debt_usd_micros":1282051,"debt_hkd":10.01,"usage_by_feature":{"chat":{"requests":3,"billed_usd_micros":3270,"billed_hkd":["0.03"]},"voice":{"requests":1,"billed_usd_micros":1090,"billed_hkd":"0.01"}}"#)),
+        ]));
+        let session = CognitoSession::new(Some(CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: format!("http://127.0.0.1:{port}") }));
+        session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+
+        let status = session.status(true).await;
+        let credit = status.jarvis_ai.clone().expect("the credit is read");
+        let allowance = credit.allowance.clone().expect("the allowance is read");
+        assert_eq!((allowance.included_hkd, allowance.used_hkd, allowance.remaining_hkd, credit.debt_hkd.clone()), (None, None, None, None));
+        assert_eq!(credit.usage_by_feature["chat"], FeatureUsage { requests: 3, billed_usd_micros: 3_270, billed_hkd: None });
+        let sent = serde_json::to_value(&status).unwrap()["jarvis_ai"].clone();
+        assert_eq!(sent["allowance"], serde_json::json!({"included_usd_micros": 20_000_000, "used_usd_micros": 15_800_000, "resets_at": "2026-12-31T16:00:00.000Z", "hkd_rate": "7.8000"}), "no HK$ member is sent on as null");
+        assert_eq!(sent["usage_by_feature"]["chat"], serde_json::json!({"requests": 3, "billed_usd_micros": 3_270}));
+        assert!(sent.get("debt_hkd").is_none());
+
+        let status = session.status(true).await;
+        assert_eq!(status.tier.as_deref(), Some("pro"), "the plan loads");
+        let credit = status.jarvis_ai.expect("the credit is read");
+        let allowance = credit.allowance.expect("the allowance is read, whatever its HK$ members are");
+        assert_eq!((allowance.included_usd_micros, allowance.used_usd_micros), (20_000_000, 15_800_000));
+        assert_eq!((allowance.included_hkd, allowance.used_hkd.as_deref(), allowance.remaining_hkd), (None, Some("123.24"), None));
+        assert_eq!((credit.debt_usd_micros, credit.debt_hkd), (Some(1_282_051), None), "an amount that is not a string is not shown");
+        assert_eq!(credit.usage_by_feature["chat"], FeatureUsage { requests: 3, billed_usd_micros: 3_270, billed_hkd: None });
+        assert_eq!(credit.usage_by_feature["voice"], FeatureUsage { requests: 1, billed_usd_micros: 1_090, billed_hkd: Some("0.01".into()) });
         server.await.unwrap();
     }
 

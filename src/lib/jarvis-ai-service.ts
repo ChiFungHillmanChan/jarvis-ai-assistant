@@ -10,20 +10,69 @@ import { invoke } from '@tauri-apps/api/core';
 import { chooseAi, type AiChoice } from './ai-choice.ts';
 import { accountChanged, NOT_SIGNED_IN, SIGN_IN_CANCELLED } from './account.ts';
 import { accountCancelSignIn, accountSignIn } from './commands.ts';
+import type { PaymentPage } from './types.ts';
+import { formatUsd } from './usage.ts';
 
 type Text = (en: string, zh: string) => string;
 
-/** The account's credit as the server reports it, in whole micro-US$. */
+/** One purchase of top-up credit. HK$ amounts are the server's own strings ("50.00"); one the app could not read is absent. */
+export interface CreditLot {
+  id: string;
+  hkd_paid?: string;
+  remaining_usd_micros: number;
+  remaining_hkd?: string;
+  purchased_at: string;
+  expires_at: string;
+  /** "active", "depleted", "expired" or "refunded" today. */
+  status: string;
+}
+
+/** One notice about the account's credit. Only `kind` is always there, and more kinds may come. */
+export interface CreditNotice {
+  kind: string;
+  at: string | null;
+  lot_id: string | null;
+  hkd: string | null;
+  taken_hkd: string | null;
+  debt_usd_micros: number | null;
+  debt_hkd: string | null;
+}
+
+/**
+ * The account's credit as the server reports it, in whole micro-US$. The
+ * members from `balance` on are top-up credit: a server without top-ups
+ * sends none of them, and one the app could not read is left out, so each
+ * may be absent. HK$ amounts are the server's own strings; none is worked
+ * out here. The `_hkd` members beside a micro-US$ figure came later still:
+ * a server before them sends none, and they are read through allowanceHkd,
+ * debtHkd and billedHkd below and nowhere else.
+ */
 export interface JarvisAiCredit {
   /** Whether the account may use JARVIS AI now. */
   entitled: boolean;
-  /** "grant_trial", "complimentary", "suspended" or "none" today. */
+  /** "grant_trial", "complimentary", "suspended" or "none"; with top-up credit also "topup" and "debt". */
   state: string;
   used_micros: number;
   cap_micros: number;
   /** The service is paused for everyone. */
   paused: boolean;
   period_ends_at: string | null;
+  /** Top-up credit not yet expired, without the allowance. */
+  balance?: { usd_micros: number; hkd?: string };
+  allowance?: {
+    included_usd_micros: number; used_usd_micros: number; resets_at: string | null; hkd_rate?: string;
+    included_hkd?: string; used_hkd?: string; remaining_hkd?: string;
+  };
+  /** In the server's order: spendable first. */
+  lots?: CreditLot[];
+  /** What the account owes; 0 when nothing. */
+  debt_usd_micros?: number;
+  debt_hkd?: string;
+  usage_by_feature?: Record<string, { requests: number; billed_usd_micros: number; billed_hkd?: string }>;
+  /** Newest first. */
+  notices?: CreditNotice[];
+  /** When the account last asked for free test credit, as the server wrote it; absent when it never did. */
+  access_requested_at?: string;
 }
 
 /** Mirrors commands::ai_choice::JarvisAiStatus. */
@@ -55,6 +104,16 @@ export function status(refresh = false): Promise<JarvisAiStatus> {
  */
 export async function offered(): Promise<boolean> {
   try { return (await status()).offered; } catch { return false; }
+}
+
+/**
+ * Whether this build offers JARVIS AI, read on this Mac alone: no request
+ * is sent. The paywall asks this, not `offered`: a status read that failed,
+ * or a server that reported no credit this time, does not take top-ups off
+ * its offer screen. False when it cannot be asked.
+ */
+export async function inBuild(): Promise<boolean> {
+  try { return await invoke<boolean>('jarvis_ai_in_build'); } catch { return false; }
 }
 
 /**
@@ -112,8 +171,94 @@ export function refusalLine(error: unknown, text: Text): string | null {
 }
 
 /** Micro-US$ as "US$1.50": the server's figure in whole cents, rounded down, so never more than there is. */
-function dollars(micros: number): string {
+export function dollars(micros: number): string {
   return `US$${(Math.floor(Math.max(0, micros) / 10_000) / 100).toFixed(2)}`;
+}
+
+/** Micro-US$ as the request table shows US$: small amounts keep their decimals. */
+export function usd(micros: number): string {
+  return formatUsd(Math.max(0, micros) / 1_000_000);
+}
+
+/**
+ * Whether the server sent an HK$ amount in the one form it writes them:
+ * digits, a point and two decimals ("63.20"). Anything else (a sign, an
+ * exponent, a separator, a space, nothing) is not shown as money.
+ */
+export function isHkd(amount: string | null | undefined): amount is string {
+  return typeof amount === 'string' && /^\d+\.\d{2}$/.test(amount);
+}
+
+/**
+ * An HK$ amount as the server wrote it ("1280.00"), shown as "HK$1,280.00":
+ * the same digits, grouped. Anything else the server sent is not an amount
+ * and reads "–". Nothing is converted or rounded here.
+ */
+export function hkd(amount: string | null | undefined): string {
+  return isHkd(amount) ? `HK$${amount.replace(/\B(?=(\d{3})+\.)/g, ',')}` : '–';
+}
+
+/**
+ * An HK$ amount the server sent for a micro-US$ figure. One above zero that
+ * its two decimals show as nothing is "less than HK$0.01", not "HK$0.00".
+ * One that is not an HK$ amount gives way to the server's US$ figure.
+ */
+export function hkdFor(micros: number, amount: string | null | undefined, text: Text): string {
+  if (!isHkd(amount)) return usd(micros);
+  if (micros > 0 && /^0+\.00$/.test(amount)) return text('less than HK$0.01', '不足 HK$0.01');
+  return hkd(amount);
+}
+
+// The HK$ amounts the server works out beside its micro-US$ figures, each
+// under the name it is sent by. These three are the only readers: a server
+// before them sends none, the answer is then null, and the caller shows the
+// US$ figure as before.
+
+/**
+ * The allowance in the server's HK$: what the period includes, what is used
+ * and what is left (its own figure, never included less used worked out
+ * here). Null unless all three came, so one figure is never in two currencies.
+ */
+export function allowanceHkd(credit: JarvisAiCredit | null | undefined): { included: string; used: string; left: string } | null {
+  const allowance = credit?.allowance;
+  if (!allowance || !isHkd(allowance.included_hkd) || !isHkd(allowance.used_hkd) || !isHkd(allowance.remaining_hkd)) return null;
+  return { included: allowance.included_hkd, used: allowance.used_hkd, left: allowance.remaining_hkd };
+}
+
+/** What the account owes in HK$, which the server rounds up: the least a top-up must be to clear it. "0.00" when nothing is owed. */
+export function debtHkd(credit: JarvisAiCredit | null | undefined): string | null {
+  const amount = credit?.debt_hkd;
+  return isHkd(amount) ? amount : null;
+}
+
+/**
+ * What one feature this period, or one request, was billed in HK$. Each is
+ * rounded on its own, so these are never added up: a total is the server's
+ * figure for the feature.
+ */
+export function billedHkd(billed: { billed_hkd?: string | null }): string | null {
+  const amount = billed.billed_hkd;
+  return isHkd(amount) ? amount : null;
+}
+
+/** The debt the server reports, or 0 when it reports none. */
+export function debtMicros(credit: JarvisAiCredit | null | undefined): number {
+  return Math.max(0, credit?.debt_usd_micros ?? 0);
+}
+
+/**
+ * Whether the account has top-up credit it can spend now: a balance above
+ * zero, and neither an amount owing nor a suspension (a dispute included),
+ * which stop the service whatever the balance.
+ */
+export function spendableBalance(credit: JarvisAiCredit | null | undefined): boolean {
+  if (!credit || credit.state === 'debt' || credit.state === 'suspended' || debtMicros(credit) > 0) return false;
+  return (credit.balance?.usd_micros ?? 0) > 0;
+}
+
+/** The top-up balance as the server's HK$ string; something left that its two decimals show as nothing is not "HK$0.00". */
+export function balanceLabel(balance: { usd_micros: number; hkd?: string }, text: Text): string {
+  return hkdFor(balance.usd_micros, balance.hkd, text);
 }
 
 /**
@@ -121,21 +266,129 @@ function dollars(micros: number): string {
  * and nothing else; empty when it reported none. The server stops the
  * service once what was used reaches the limit, so what is left is the
  * difference; what was used can pass the limit, and then nothing is left.
+ * A top-up balance is said beside it, in the server's HK$; a server without
+ * top-ups reports none, and the line is then what it always was. What is
+ * left of the allowance is said in the server's HK$ when it sent them, and
+ * in US$ when it did not; a line in US$ leaves the balance to its own figure,
+ * so no line has two currencies.
  */
 export function creditLine(credit: JarvisAiCredit | null, text: Text): string {
   if (!credit) return '';
-  // In the order the server refuses a request: the account's suspension before a pause for everyone.
+  // In the order the server refuses a request: the account's suspension, an amount owing, then a pause for everyone.
   if (credit.state === 'suspended') return text('JARVIS AI is suspended on this account.', '這個帳戶的 JARVIS AI 已被暫停。');
+  if (credit.state === 'debt') return text('This account has an amount owing, so JARVIS AI has stopped. Your next top-up pays it off first.', '這個帳戶有欠款，JARVIS AI 已停止服務。下一次增值會先償還欠款。');
   if (credit.paused) return text('JARVIS AI is temporarily paused. Please try again later.', 'JARVIS AI 暫時停止服務，請稍後再試。');
-  // One answer from the server for a trial that ended and for an account never given one.
+  // One answer from the server for a trial that ended, an account never given one, and a top-up balance at zero.
   if (!credit.entitled) return text('No JARVIS AI credit is available for this account right now.', '這個帳戶目前沒有可用的 JARVIS AI 額度。');
-  if (!(credit.cap_micros > 0)) return '';
+  const balance = credit.balance && credit.balance.usd_micros > 0 ? balanceLabel(credit.balance, text) : null;
+  const topUp = balance ? text(`Top-up balance: ${balance}.`, `增值餘額：${balance}。`) : '';
+  // Top-up credit only: no allowance to report.
+  if (!(credit.cap_micros > 0)) return balance ? text(`JARVIS AI top-up balance: ${balance}.`, `JARVIS AI 增值餘額：${balance}。`) : '';
   const left = credit.cap_micros - credit.used_micros;
-  if (left <= 0) return text('Your JARVIS AI credit is used up.', '你的 JARVIS AI 額度已用完。');
+  if (left <= 0) {
+    // The service goes on with the top-up balance.
+    return balance
+      ? text(`The JARVIS AI credit included with your account is used up. ${topUp}`, `你的帳戶所包含的 JARVIS AI 額度已用完。${topUp}`)
+      : text('Your JARVIS AI credit is used up.', '你的 JARVIS AI 額度已用完。');
+  }
+  const also = topUp && text(` ${topUp}`, topUp);
+  // The server's HK$ amounts are about the allowance; they are said here only when that is the limit and the use this line is about.
+  const inHkd = credit.allowance?.included_usd_micros === credit.cap_micros && credit.allowance.used_usd_micros === credit.used_micros ? allowanceHkd(credit) : null;
+  if (inHkd) {
+    const total = hkd(inHkd.included);
+    // Something is left that the server's two decimals show as nothing.
+    if (/^0+\.00$/.test(inHkd.left)) return text(`Less than HK$0.01 of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘不足 HK$0.01（共 ${total}）。`) + also;
+    return text(`${hkd(inHkd.left)} of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘 ${hkd(inHkd.left)}（共 ${total}）。`) + also;
+  }
+  // In US$ the line says the allowance alone: the top-up balance, in the server's HK$, is in its own figure beside it.
   const total = dollars(credit.cap_micros);
   // Something is left, but under a cent: not "US$0.00", which reads as nothing.
   if (left < 10_000) return text(`Less than US$0.01 of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘不足 US$0.01（共 ${total}）。`);
   return text(`${dollars(left)} of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘 ${dollars(left)}（共 ${total}）。`);
+}
+
+/** The top-ups on sale, in HK$. The server refuses an amount it does not sell. */
+export const TOP_UP_PACKS_HKD = [50, 100, 200] as const;
+
+/** One page of a list the server pages by cursor. */
+export interface Page<T> { items: T[]; next_cursor: string | null }
+
+/** Mirrors payments::credit::UsageRow: one JARVIS AI request, with no content. */
+export interface UsageRow {
+  request_id: string;
+  time: string;
+  feature: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  billed_usd_micros: number;
+  /** The same in the server's HK$; null from a server before it. Read through billedHkd. */
+  billed_hkd: string | null;
+  /** "ok" or "error". */
+  status: string;
+  /** "allowance", "topup", "mixed" or "none". */
+  funding_source: string;
+  allowance_usd_micros: number;
+  topup_usd_micros: number;
+  /** Above 0 when the request's credit was refunded before it finished: that part of its cost is owed. */
+  debt_usd_micros: number;
+  /** The request never finished and was charged an estimate. */
+  estimated: boolean;
+}
+
+/** Mirrors payments::credit::HistoryRow. The amount is always positive; `kind` says whether credit was added or taken. */
+export interface HistoryRow {
+  kind: string;
+  at: string;
+  /** Null where no HK$ figure applies. */
+  hkd: string | null;
+  usd_micros: number;
+}
+
+/**
+ * Opens Stripe Checkout in the browser for one top-up. Nothing is credited
+ * by this: the server credits a paid top-up, and the status is read again.
+ * Rejects with one of TOP_UP_ERRORS, or not_signed_in.
+ */
+export function startTopUp(pack: number, locale: 'en' | 'zh-HK'): Promise<PaymentPage> {
+  return invoke<PaymentPage>('payments_start_topup', { pack, locale });
+}
+
+/** One page of the account's JARVIS AI requests, newest first. */
+export function usagePage(cursor: string | null): Promise<Page<UsageRow>> {
+  return invoke<Page<UsageRow>>('jarvis_ai_usage', { cursor });
+}
+
+/** One page of the account's credit history, newest first. */
+export function historyPage(cursor: string | null): Promise<Page<HistoryRow>> {
+  return invoke<Page<HistoryRow>>('jarvis_ai_billing_history', { cursor });
+}
+
+/**
+ * Whether a top-up started when the account stood at `before` has reached
+ * it at `after`: a purchase not listed before, or a higher balance. A
+ * smaller amount owing alone is not one: a top-up pays the debt off first,
+ * but so does the hold a request releases when it finishes. A top-up that
+ * only paid off a debt is still listed as a purchase, so it is found by its
+ * new id. The caller compares readings of one account only.
+ */
+export function topUpArrived(before: JarvisAiCredit | null | undefined, after: JarvisAiCredit | null | undefined): boolean {
+  if (!before || !after) return false;
+  const known = new Set((before.lots ?? []).map(lot => lot.id));
+  if ((after.lots ?? []).some(lot => !known.has(lot.id))) return true;
+  return (after.balance?.usd_micros ?? 0) > (before.balance?.usd_micros ?? 0);
+}
+
+/** The line for a top-up that could not be started (payments::credit::CreditError); never the error as it came. */
+export function topUpErrorLine(error: unknown, text: Text): string {
+  switch (String(error)) {
+    case 'billing_busy': return text('Another payment for this account is still being processed. Please try again shortly.', '這個帳戶的另一項付款仍在處理中，請稍後再試。');
+    case 'paused': return text('JARVIS AI is temporarily paused, so top-ups are not on sale. Please try again later.', 'JARVIS AI 暫時停止服務，期間不設增值，請稍後再試。');
+    case 'suspended': return text('JARVIS AI is suspended on this account, so it cannot be topped up.', '這個帳戶的 JARVIS AI 已被暫停，未能增值。');
+    case 'topup_unavailable': return text('Top-ups are not available right now. Please try again later.', '目前未能增值，請稍後再試。');
+    case NOT_SIGNED_IN: return text('Please sign in to your JARVIS account again.', '請重新登入 JARVIS 帳戶。');
+    default: return text('The top-up could not be started. Check the network connection and try again.', '未能開始增值。請檢查網絡連線後再試。');
+  }
 }
 
 /** What using JARVIS AI sends where, said once before it is first used. */

@@ -10,6 +10,7 @@ import { sectionLabel } from '../sections';
 import { useSettingsDialog } from '../SettingsContext';
 import { MAIN_PERIODS, dailyTitle, fillDays, spentFigure, usageTiles } from '../usage-view';
 import { DailyBars, SplitBars } from '../usage/charts';
+import JarvisAiCredit from '../usage/JarvisAiCredit';
 
 const count = (n: number) => n.toLocaleString('en-US');
 
@@ -17,6 +18,8 @@ const count = (n: number) => n.toLocaleString('en-US');
  * Settings > Usage: what this Mac's AI requests cost, as three tiles and two
  * charts, from the same commands as the detail table. "Show details" is that
  * table (CostPanel) as it is, with its own period: 180 days and 2 years live there.
+ * Above them, where JARVIS AI is offered, the account's credit as the server
+ * reports it (JarvisAiCredit).
  */
 export default function Usage() {
   const { locale, t, text } = useUiLocale();
@@ -30,6 +33,7 @@ export default function Usage() {
   const monthly = byMonth(days);
 
   // Every row, in display order.
+  const credit = row('usage-jarvis-ai');
   const p = row('usage-period');
   const [spentRow, mail, chat] = [row('usage-spent'), row('usage-mail-requests'), row('usage-chat-requests')];
   const daily = row('usage-daily');
@@ -91,6 +95,7 @@ export default function Usage() {
   // Show details is outside the figures, so changing the period never closes
   // it. The panel keeps its own period, which also offers 180 days and 2 years.
   return <>
+    <JarvisAiCredit id={credit.id} title={credit.title} />
     {period}
     {body}
     <p className="ui-hint settings-usage-about">{text(

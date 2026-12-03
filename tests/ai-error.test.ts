@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { addNotice, consentCopy, consentStatus, errorLine, noticeHeading, offeredModels, offersPlainResend, parseAiError, pickAction, pickerText, problemText, serviceSaid, GEMINI_BILLING_PAGE, type ConsentRequest, type Failure, type GivenConsent } from '../src/lib/ai-error.ts';
+import { addNotice, consentCopy, consentStatus, errorLine, noticeHeading, offeredModels, offersPlainResend, offersTopUp, parseAiError, pickAction, pickerText, problemText, serviceSaid, topUpLabel, GEMINI_BILLING_PAGE, type ConsentRequest, type Failure, type FailureCode, type GivenConsent } from '../src/lib/ai-error.ts';
 import { chatStatusText } from '../src/lib/chat-status.ts';
 
 // P06: a request that fails, or email held back by a provider's data
@@ -166,4 +166,25 @@ test('Settings → Your AI and the setup guide show the error through that line'
   assert.match(source('../src/pages/QuickSetup.tsx'), /<ChooseAi /);
   // The card and the line say "The service said" with the same words.
   assert.match(source('../src/components/ModelErrorCard.tsx'), /\{serviceSaid\(failure\.provider_reason, text\)\}/);
+});
+
+test('a refusal that buying credit would resolve offers "Top up"; no other failure does', () => {
+  const jarvis = (code: FailureCode, over: Partial<Failure> = {}) => failure({ code, model: { pick: { provider_type: 'jarvis_ai', base_url: null, endpoint_id: null, model_id: null }, provider: 'jarvis_ai', model: null, label: 'JARVIS AI' }, alternatives: [], ...over });
+  const resolved: FailureCode[] = ['not_entitled', 'credit_used', 'cap_reached', 'insufficient_credit', 'settle_balance'];
+  for (const code of resolved) assert.equal(offersTopUp(jarvis(code)), true, code);
+  // After an action ran the request is not sent again, but credit can still be bought.
+  assert.equal(offersTopUp(jarvis('insufficient_credit', { actions_ran: 1 })), true);
+  // Credit resolves none of these: signed out, suspended (a dispute included), paused for everyone, the server's own trouble.
+  const others: FailureCode[] = ['signed_out', 'suspended', 'paused', 'unavailable', 'too_long', 'rate_limited', 'bad_request', 'not_found', 'unreachable', 'empty_reply', 'server_error', 'failed', 'no_key', 'bad_key', 'disabled', 'unsupported', 'no_model', 'google_content'];
+  for (const code of others) assert.equal(offersTopUp(jarvis(code)), false, code);
+  // Another service's failure never offers it, whatever its code reads as.
+  assert.equal(offersTopUp(failure({ code: 'cap_reached' })), false);
+  assert.deepEqual([topUpLabel(en), topUpLabel(zh)], ['Top up', '增值']);
+});
+
+test('the error card draws the Top up action from that rule and opens Settings, Usage', () => {
+  const card = readFileSync(new URL('../src/components/ModelErrorCard.tsx', import.meta.url), 'utf8');
+  assert.match(card, /\{offersTopUp\(failure\) && <div className="tool-approval-actions"><button type="button" className="update-toast-action" onClick=\{\(\) => openSettings\('usage'\)\}>\{topUpLabel\(text\)\}<\/button><\/div>\}/);
+  // It starts no payment and sends nothing by itself.
+  assert.doesNotMatch(card, /paymentsStartTopUp|payments_start_topup/);
 });
