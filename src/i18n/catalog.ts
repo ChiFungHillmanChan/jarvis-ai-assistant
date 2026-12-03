@@ -6,6 +6,14 @@ const messages = {
   deleteConversation: ['Delete conversation', '刪除對話'], deleteConversationConfirm: ['Delete this conversation?', '刪除此對話？'], deleteConversationHint: ['Its messages are removed from this Mac. Drafts or events it created are kept.', '對話內容會從此 Mac 刪除；已建立的草稿或活動會保留。'], deleteConfirm: ['Delete', '刪除'], deleteCancel: ['Cancel', '取消'], conversationDeleted: ['Conversation deleted.', '已刪除對話。'], deleteWhileBusy: ['Wait for the assistant to finish before deleting.', '請等待助理完成目前工作後再刪除。'],
   english: ['English', '英文'], cantonese: ['繁體中文（香港）', '繁體中文（香港）'],
   save: ['Save', '儲存'], saved: ['Saved', '已儲存'], clear: ['Remove', '移除'], loading: ['Loading…', '載入中…'], retry: ['Retry', '重試'], refresh: ['Refresh', '重新整理'], refreshing: ['Refreshing…', '重新整理中…'], syncing: ['Syncing…', '同步中…'], noRun: ['Never', '從未執行'], localTime: ['Local time', '本機時間'], statusActive: ['Active', '運行中'], statusPaused: ['Paused', '已暫停'], statusFailed: ['Failed', '失敗'], statusRunning: ['Running', '執行中'], statusEnabled: ['Enabled', '已啟用'],
+  // The "Create an automation" panel (src/components/cron/ConversionFlow.tsx).
+  automationCreateTitle: ['Create an automation', '建立自動排程'], automationCreateHint: ['Describe the task and timing, then review the interpreted schedule before saving.', '描述工作內容及時間，儲存前先檢視 JARVIS 理解的排程。'],
+  automationRequestLabel: ['Schedule request', '排程要求'], automationRequestExample: ['Every weekday at 9am, sync my calendar', '逢星期一至五早上九時同步日曆'],
+  automationInterpreting: ['Interpreting…', '正在理解…'], automationReview: ['Review schedule', '檢視排程'],
+  automationAction: ['Action', '執行項目'], automationSchedule: ['Schedule', '排程'], automationScheduleExpression: ['View schedule expression', '查看排程表達式'], automationTimezone: ['Timezone', '時區'], automationNextRuns: ['Next runs', '未來執行時間'], automationCalculating: ['Calculating…', '計算中…'],
+  automationEdit: ['Edit request', '修改要求'], automationCreating: ['Creating…', '建立中…'], automationCreate: ['Create automation', '建立排程'],
+  // The six jobs an automation can run (VALID_ACTIONS, src-tauri/src/commands/cron.rs).
+  automationActionEmailSync: ['Sync mail', '同步郵件'], automationActionCalendarSync: ['Sync Calendar', '同步日曆'], automationActionDeadlineMonitor: ['Check deadlines', '檢查即將到期的工作'], automationActionNotionSync: ['Sync Notion', '同步 Notion'], automationActionGithubDigest: ['Sync GitHub', '同步 GitHub'], automationActionAutoArchiveEmails: ['Archive mail by your rules', '按你的規則封存郵件'],
   countEvents: ['{count} events', '{count} 個活動'], countSynced: ['{count} synced', '已同步 {count} 項'], countTotal: ['{count} total', '共 {count} 項'],
   accountMenu: ['Account menu', '帳戶選單'],
   accountSection: ['Account', '帳戶'], accountSignedOut: ['Sign in to view your plan and manage billing.', '登入後可查看方案及管理訂閱。'], accountSignedOutJarvisAi: ['Sign in to use JARVIS AI. Your own API keys work without an account.', '登入後可使用 JARVIS AI。使用自己的 API 密鑰則無須帳戶。'], accountUnavailable: ['Accounts are not available in this build.', '此版本未提供帳戶功能。'],
