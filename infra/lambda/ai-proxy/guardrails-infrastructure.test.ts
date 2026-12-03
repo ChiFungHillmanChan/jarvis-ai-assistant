@@ -343,3 +343,71 @@ test('the budget action role trusts Budgets only for this account', () => {
   assert.equal(statements[0].Action, 'sts:AssumeRole');
   assert.deepEqual(statements[0].Condition, { StringEquals: { 'aws:SourceAccount': '111111111111' } });
 });
+
+test('in every env the kill switch acts at 150% of actual spend and can stop only that env\'s proxy', () => {
+  const ENVS = ['sandbox', 'dev', 'prod'];
+  // The names each env deploys under: sandbox keeps its first, unprefixed budget and policy names.
+  const ownNames = (env: string) => env === 'sandbox'
+    ? ['jarvis-sandbox-', 'jarvis-bedrock-monthly', 'jarvis-bedrock-kill-switch']
+    : [`jarvis-${env}-`];
+  for (const env of ENVS) {
+    const template = proxy(env);
+    const resources = template.Resources;
+    const idOf = (resource: any) => Object.keys(resources).find(k => resources[k] === resource);
+
+    // The action: one, automatic, at 150 percent of actual spend, applying an IAM policy.
+    const actions = ofType(template, 'AWS::Budgets::BudgetsAction');
+    assert.equal(actions.length, 1, env);
+    const a = actions[0].Properties;
+    assert.deepEqual([a.NotificationType, a.ActionType, a.ApprovalModel], ['ACTUAL', 'APPLY_IAM_POLICY', 'AUTOMATIC'], env);
+    assert.deepEqual(a.ActionThreshold, { Type: 'PERCENTAGE', Value: 150 }, env);
+    assert.equal(a.BudgetName, env === 'sandbox' ? 'jarvis-bedrock-monthly' : `jarvis-${env}-bedrock-monthly`);
+
+    // Its target: exactly one role, no users or groups, and that role is the one this env's proxy Lambda runs as.
+    const definition = a.Definition;
+    assert.deepEqual(Object.keys(definition), ['IamActionDefinition'], env);
+    assert.deepEqual(Object.keys(definition.IamActionDefinition).sort(), ['PolicyArn', 'Roles'], env);
+    const roleId = proxyRoleLogicalId(template, env);
+    assert.deepEqual(definition.IamActionDefinition.Roles, [{ Ref: roleId }], env);
+    const proxyFns = ofType(template, 'AWS::Lambda::Function').filter((f: any) => f.Properties.Role?.['Fn::GetAtt']?.[0] === roleId);
+    assert.deepEqual(proxyFns.map((f: any) => f.Properties.FunctionName), [`jarvis-${env}-ai-proxy`], env);
+
+    // What it attaches: a Deny on Bedrock invocation only, defined in this template and attached to nothing at deploy.
+    const killId = definition.IamActionDefinition.PolicyArn.Ref;
+    const kill = resources[killId];
+    assert.equal(kill?.Type, 'AWS::IAM::ManagedPolicy', env);
+    assert.deepEqual(kill.Properties.PolicyDocument.Statement, [{ Effect: 'Deny', Action: 'bedrock:InvokeModel*', Resource: '*' }], env);
+    for (const k of ['Roles', 'Users', 'Groups']) assert.equal(kill.Properties[k], undefined, `${env} ${k}`);
+
+    // Who can apply it: Budgets, through a role whose only permission is attach/detach of that policy on that role.
+    const execId = a.ExecutionRoleArn['Fn::GetAtt'][0];
+    const execStatements = ofType(template, 'AWS::IAM::Policy')
+      .filter((p: any) => p.Properties.Roles.some((r: any) => r.Ref === execId))
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement);
+    assert.deepEqual(execStatements, [{
+      Effect: 'Allow',
+      Action: ['iam:AttachRolePolicy', 'iam:DetachRolePolicy'],
+      Resource: { 'Fn::GetAtt': [roleId, 'Arn'] },
+      Condition: { ArnEquals: { 'iam:PolicyARN': { Ref: killId } } },
+    }], env);
+    // No other statement anywhere in the stack can attach or detach a role policy.
+    const attachers = ofType(template, 'AWS::IAM::Policy')
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
+      .filter((st: any) => asList(st.Action).some((x: string) => /^iam:(Attach|Detach|Put|Delete)Role/.test(x)));
+    assert.equal(attachers.length, 1, env);
+
+    // Everything the action, the kill switch and the execution role point at lives in this template: no imports,
+    // no literal ARNs, so no other env's role or policy can be named.
+    const pieces = JSON.stringify([actions[0], kill, resources[execId], ...ofType(template, 'AWS::IAM::Policy').filter((p: any) => p.Properties.Roles.some((r: any) => r.Ref === execId))]);
+    assert.ok(!pieces.includes('Fn::ImportValue'), env);
+    assert.ok(!/"arn:/.test(pieces), env);
+    for (const [, ref] of pieces.matchAll(/"Ref":"([^"]+)"/g)) assert.ok(ref.startsWith('AWS::') || ref in resources, `${env} ${ref}`);
+    for (const [, ref] of pieces.matchAll(/"Fn::GetAtt":\["([^"]+)"/g)) assert.ok(ref in resources, `${env} ${ref}`);
+
+    // And no other env's names appear anywhere in this env's stack.
+    const whole = JSON.stringify(template);
+    for (const other of ENVS.filter(e => e !== env)) {
+      for (const name of ownNames(other)) assert.ok(!whole.includes(name), `${env} template mentions ${name}`);
+    }
+  }
+});
