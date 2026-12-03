@@ -112,7 +112,9 @@ test('the paywall offers the three top-ups only where the build sells them, and 
   assert.match(gate, /const screen = gateScreen\(status, payment, topUps, pass\.current\);/);
   // The pass is kept from every read the gate sees; a payment is confirmed by its own read, never by the pass.
   assert.equal(gate.match(/pass\.current = keepCreditPass\(pass\.current, next, Date\.now\(\)\);/g)?.length, 3);
-  assert.match(gate, /\{topUps && <>\s*<p>\{t\('topUpTerms'\)\}<\/p>\s*\{status\?\.jarvis_ai\?\.state === 'debt' && <p>\{t\('topUpDebt'\)\}<\/p>\}\s*<div className="setup-actions">\s*\{TOP_UP_PACKS_HKD\.map\(pack => <button key=\{pack\} disabled=\{disabled\} onClick=\{\(\) => void topUp\(pack\)\}>\{t\('topUpPack', \{ amount: `HK\$\$\{pack\}` \}\)\}<\/button>\)\}/);
+  // Review M-10: an amount owing is shown with its figure, and a suspended or paused account gets the reason, not buttons.
+  assert.match(gate, /\{topUps && <>\s*<p>\{t\('topUpTerms'\)\}<\/p>\s*\{status\?\.jarvis_ai\?\.state === 'debt' && <p>\{t\('topUpDebt'\)\} \{t\('amountOwing', \{ amount: owedLabel\(status\.jarvis_ai, text\) \}\)\}<\/p>\}\s*\{blocked\s*\? <p>\{blocked\}<\/p>\s*: <div className="setup-actions">\s*\{TOP_UP_PACKS_HKD\.map\(pack => <button key=\{pack\} disabled=\{disabled\} onClick=\{\(\) => void topUp\(pack\)\}>\{t\('topUpPack', \{ amount: `HK\$\$\{pack\}` \}\)\}<\/button>\)\}/);
+  assert.match(gate, /const blocked = status\?\.jarvis_ai \? topUpBlocked\(status\.jarvis_ai, text\) : null;/);
   assert.match(gate, /next = await startTopUp\(pack, locale\);/);
   assert.match(gate, /setError\(topUpErrorLine\(e, text\)\)/, 'a refused top-up is worded, never shown as it came');
   assert.match(gate, /t\(screen === 'waiting' \? \(paying === 'topup' \? 'topUpChecking' : 'paymentChecking'\) : 'paymentUnconfirmed'\)/);
@@ -121,8 +123,8 @@ test('the paywall offers the three top-ups only where the build sells them, and 
   assert.match(gate, /const next = await paymentsStartCheckout\('pro', locale, kind === 'code' \? code\.trim\(\) : undefined\);/);
 
   assert.deepEqual(message('topUpTerms'), [
-    'Or use JARVIS AI, JARVIS\'s own AI service, with no subscription and no API key: top up below. JARVIS stays open for as long as you have top-up credit. Top-up credit is valid for 12 months from purchase.',
-    '或無須訂閱及 API 密鑰，使用 JARVIS 自家的 AI 服務 JARVIS AI：在下方增值即可。只要帳戶仍有增值餘額，便可繼續使用 JARVIS。增值額度由購買日起計 12 個月內有效。',
+    'Or use JARVIS AI, JARVIS\'s own AI service, with no subscription and no API key: top up below. JARVIS stays open while you have top-up credit to spend and nothing owing. Top-up credit is valid for 12 months from purchase.',
+    '或無須訂閱及 API 密鑰，使用 JARVIS 自家的 AI 服務 JARVIS AI：在下方增值即可。只要帳戶仍有可用的增值餘額且沒有欠款，便可繼續使用 JARVIS。增值額度由購買日起計 12 個月內有效。',
   ]);
   assert.deepEqual(message('topUpPack'), ['Top up {amount}', '增值 {amount}']);
   assert.deepEqual(message('topUpDebt'), ['This account has an amount owing. A top-up pays it off first.', '這個帳戶有欠款，增值會先用於償還欠款。']);

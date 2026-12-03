@@ -6,6 +6,7 @@ import { createAccountMonitor, type PaymentState } from '../lib/account-monitor'
 import { gateScreen, keepCreditPass, type CreditPass } from '../lib/paywall';
 import { TOP_UP_PACKS_HKD, inBuild as topUpsInBuild, startTopUp, topUpErrorLine } from '../lib/jarvis-ai-service';
 import { PRO_MONTHLY_PRICE } from '../lib/offer';
+import { owedLabel, topUpBlocked } from '../settings/jarvis-credit-view';
 import { useUiLocale } from '../i18n';
 import WindowControls from './WindowControls';
 import UpdateToast from './UpdateToast';
@@ -155,6 +156,8 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
   const checkAgain = () => run('refresh', async () => { await monitor.current?.refresh(true); });
 
   const screen = gateScreen(status, payment, topUps, pass.current);
+  // A suspended or paused account cannot top up: say why instead of offering buttons the server refuses.
+  const blocked = status?.jarvis_ai ? topUpBlocked(status.jarvis_ai, text) : null;
   if (screen === 'open') return <>{children}</>;
   const price = PRO_MONTHLY_PRICE[locale];
   const trialDays = status?.trial_days ?? 0;
@@ -208,10 +211,12 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
         : <button className="text-button" disabled={disabled} onClick={() => setCodeOpen(true)}>{t('codeHave')}</button>}
       {topUps && <>
         <p>{t('topUpTerms')}</p>
-        {status?.jarvis_ai?.state === 'debt' && <p>{t('topUpDebt')}</p>}
-        <div className="setup-actions">
-          {TOP_UP_PACKS_HKD.map(pack => <button key={pack} disabled={disabled} onClick={() => void topUp(pack)}>{t('topUpPack', { amount: `HK$${pack}` })}</button>)}
-        </div>
+        {status?.jarvis_ai?.state === 'debt' && <p>{t('topUpDebt')} {t('amountOwing', { amount: owedLabel(status.jarvis_ai, text) })}</p>}
+        {blocked
+          ? <p>{blocked}</p>
+          : <div className="setup-actions">
+              {TOP_UP_PACKS_HKD.map(pack => <button key={pack} disabled={disabled} onClick={() => void topUp(pack)}>{t('topUpPack', { amount: `HK$${pack}` })}</button>)}
+            </div>}
       </>}
     </>;
   }
