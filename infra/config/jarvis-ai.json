@@ -3,12 +3,13 @@
     "qwen.qwen3-32b-v1:0": { "region": "ap-northeast-1", "tools": true, "dsml": false },
     "deepseek.v3.2": { "region": "ap-northeast-1", "tools": true, "dsml": true }
   },
+  "globalDailyCapMicrosByEnv": { "sandbox": 10000000, "dev": 5000000, "prod": 20000000 },
   "defaults": {
     "multiplierBps": 20000,
-    "includedMicros": 20000000,
+    "includedMicros": 12820512,
     "defaultCapMicros": 60000000,
     "trialCreditMicros": 20000000,
-    "autoTrialCreditMicros": 1000000,
+    "autoTrialCreditMicros": 0,
     "autoTrialDays": 30,
     "autoTrialMaxPerDay": 5,
     "globalPause": false,

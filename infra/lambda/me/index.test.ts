@@ -27,6 +27,10 @@ let dayUsers: Record<string, Set<string>> = {};
 let dayUpdates: any[] = [];
 // A parallel request's trial row, written just before this request's own put reaches the table.
 let racingRow: any = null;
+// The config table's row. Automatic trials ship off, so the trial tests store a row that switches them on.
+const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
+const TRIALS_ON_ROW = { config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, autoTrialCreditMicros: 1_000_000 }) };
+let configRow: any = undefined;
 // The credit ledger rows of the signed-in user, and every read made of them.
 let creditRows: any[] = [];
 let creditReads: any[] = [];
@@ -63,6 +67,7 @@ const fakeDdb = {
       return { Items: grantRows.map(r => ({ ...r })) };
     }
     if (table === 'period') { periodReads.push(command.input); return { Item: periodRow }; }
+    if (table === 'config') return { Item: configRow };
     if (table === 'credits') {
       creditReads.push(command.input);
       const prefix = command.input.ExpressionAttributeValues[':prefix'];
@@ -75,7 +80,7 @@ const fakeDdb = {
 function reset(rows: any[] = [G1], autoTrial = false) {
   failing.clear();
   grantRows = rows; grantReads = []; grantPuts = []; failGrantPut = false;
-  dayUsers = {}; dayUpdates = []; racingRow = null;
+  dayUsers = {}; dayUpdates = []; racingRow = null; configRow = autoTrial ? TRIALS_ON_ROW : undefined;
   creditRows = []; creditReads = []; periodReads = []; periodRow = { billedMicros: 1234 };
   if (autoTrial) process.env.AI_AUTO_TRIAL = 'on'; else delete process.env.AI_AUTO_TRIAL;
 }
@@ -97,6 +102,14 @@ test('with every read working, /me reports the AI status', async () => {
   assert.equal(body.jarvisAi.entitled, true);
   assert.equal(body.jarvisAi.usedMicros, 1234);
   assert.equal(grantPuts.length, 0, 'a user with a grant is never given a trial');
+});
+
+test('with the shipped config (no config row) /me gives no automatic trial, even where /me may write one', async () => {
+  reset([], true);
+  configRow = undefined;
+  const body = await me();
+  assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state], [false, 'none']);
+  assert.deepEqual([grantPuts.length, grantRows.length, dayUpdates.length], [0, 0, 0]);
 });
 
 test('a signed-in user with no grant gets the automatic trial when they read their status', async () => {

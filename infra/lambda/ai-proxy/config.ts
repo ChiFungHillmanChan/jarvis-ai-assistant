@@ -39,6 +39,15 @@ export interface AiConfig {
 
 export const CATALOG: Record<string, CatalogEntry> = aiConfig.catalog;
 export const DEFAULT_CONFIG: AiConfig = aiConfig.defaults;
+/**
+ * The daily ceiling of each env when its config row does not state one, chosen so that the ceiling acts before
+ * the env's Bedrock kill switch (infra/README.md). An env not listed takes DEFAULT_CONFIG.globalDailyCapMicros.
+ */
+export const GLOBAL_DAILY_CAP_BY_ENV: Record<string, number> = aiConfig.globalDailyCapMicrosByEnv;
+
+export function defaultDailyCap(env: string | undefined): number {
+  return env !== undefined && Object.hasOwn(GLOBAL_DAILY_CAP_BY_ENV, env) ? GLOBAL_DAILY_CAP_BY_ENV[env] : DEFAULT_CONFIG.globalDailyCapMicros;
+}
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -61,8 +70,8 @@ function parsePrice(value: unknown): ModelPrice | null {
   return { inputMicrosPerMTok: value.inputMicrosPerMTok, outputMicrosPerMTok: value.outputMicrosPerMTok };
 }
 
-/** Returns a fresh config holding only the known fields, or null when any value is unsafe. */
-export function parseConfig(value: unknown): AiConfig | null {
+/** Returns a fresh config holding only the known fields, or null when any value is unsafe. `dailyCap` fills a missing ceiling. */
+export function parseConfig(value: unknown, dailyCap = DEFAULT_CONFIG.globalDailyCapMicros): AiConfig | null {
   if (!isObject(value)) return null;
   const { multiplierBps, includedMicros, defaultCapMicros, trialCreditMicros, globalPause, pricesCheckedOn } = value;
   // A multiplier below 100% would sell below cost.
@@ -73,7 +82,7 @@ export function parseConfig(value: unknown): AiConfig | null {
   const subscriptionAccess = value.subscriptionAccess === undefined ? false : value.subscriptionAccess;
   if (typeof subscriptionAccess !== 'boolean') return null;
   // A row written before this field existed gets the shipped ceiling, never no ceiling.
-  const globalDailyCapMicros = value.globalDailyCapMicros === undefined ? DEFAULT_CONFIG.globalDailyCapMicros : value.globalDailyCapMicros;
+  const globalDailyCapMicros = value.globalDailyCapMicros === undefined ? dailyCap : value.globalDailyCapMicros;
   if (!positive(globalDailyCapMicros)) return null;
   // Automatic trials give credit away, so a stored row has them only when it states all three fields. A row that
   // lacks any of them (written before they existed, or with one left out) means off, never the shipped trial.
@@ -131,15 +140,17 @@ export function parseConfig(value: unknown): AiConfig | null {
 
 /**
  * A missing row means the shipped defaults, automatic trials included. A stored row is taken as written: trials
- * are on only if it says so. A row that does not validate pauses JARVIS AI rather than guessing.
+ * are on only if it says so. A row that does not validate pauses JARVIS AI rather than guessing. With `env`, the
+ * daily ceiling that a missing row (or a row without one) falls back to is that env's (GLOBAL_DAILY_CAP_BY_ENV).
  */
-export function effectiveConfig(item: Record<string, unknown> | undefined): { config: AiConfig; invalid: boolean } {
-  if (!item) return { config: DEFAULT_CONFIG, invalid: false };
+export function effectiveConfig(item: Record<string, unknown> | undefined, env?: string): { config: AiConfig; invalid: boolean } {
+  const dailyCap = defaultDailyCap(env);
+  if (!item) return { config: dailyCap === DEFAULT_CONFIG.globalDailyCapMicros ? DEFAULT_CONFIG : { ...DEFAULT_CONFIG, globalDailyCapMicros: dailyCap }, invalid: false };
   let parsed: AiConfig | null = null;
   if (typeof item.body === 'string') {
-    try { parsed = parseConfig(JSON.parse(item.body)); } catch { parsed = null; }
+    try { parsed = parseConfig(JSON.parse(item.body), dailyCap); } catch { parsed = null; }
   }
   return parsed
     ? { config: parsed, invalid: false }
-    : { config: { ...DEFAULT_CONFIG, globalPause: true }, invalid: true };
+    : { config: { ...DEFAULT_CONFIG, globalDailyCapMicros: dailyCap, globalPause: true }, invalid: true };
 }

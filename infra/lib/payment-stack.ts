@@ -361,10 +361,35 @@ export class PaymentStack extends cdk.Stack {
       memorySize: 256,
       environment: {
         USER_META_TABLE: props.userMetaTable.tableName,
+        ENV_NAME: props.envName,
+        USER_POOL_ID: props.userPool.userPoolId,
+        ACCESS_ALERT_TOPIC_ARN: creditAlerts.topicArn,
+        AI_GRANTS_TABLE: props.aiTables.grants.tableName,
       },
       bundling: { minify: true, sourceMap: true },
     });
     props.userMetaTable.grantReadWriteData(accessRequestFn);
+    // A new request emails the founder (with the requester's email address) through this env's credit-alerts topic.
+    accessRequestFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['sns:Publish'], resources: [creditAlerts.topicArn] }));
+    // A user who already has an active grant is not announced again: one Query of the user's grants, nothing else.
+    props.aiTables.grants.grant(accessRequestFn, 'dynamodb:Query');
+    props.aiTables.grants.encryptionKey?.grant(accessRequestFn, 'kms:Decrypt');
+    // An alert that could not be sent (failed or too slow) is counted from its log line (EMF), so it is not lost silently.
+    new cw.Alarm(this, 'AccessRequestAlertFailedAlarm', {
+      alarmName: `jarvis-${props.envName}-access-request-alert-failed`,
+      alarmDescription: 'An access request was recorded but its email to the founder failed: run grant.ts pending.',
+      metric: new cw.Metric({
+        namespace: 'Jarvis/AccessRequests',
+        metricName: 'AlertFailed',
+        dimensionsMap: { Env: props.envName },
+        statistic: 'Sum',
+        period: cdk.Duration.minutes(5),
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cw.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(new cwActions.SnsAction(creditAlerts));
 
     // These look up the signed-in user's email; the access token does not carry it.
     const adminGetUser = new iam.PolicyStatement({
@@ -374,6 +399,7 @@ export class PaymentStack extends cdk.Stack {
     meFn.addToRolePolicy(adminGetUser);
     checkoutFn.addToRolePolicy(adminGetUser);
     topUpFn.addToRolePolicy(adminGetUser);
+    accessRequestFn.addToRolePolicy(adminGetUser);
 
     const authorizer = new HttpJwtAuthorizer(
       'CognitoAuthorizer',

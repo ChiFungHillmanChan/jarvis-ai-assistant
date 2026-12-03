@@ -50,16 +50,15 @@ new ObservabilityStack(app, `Jarvis-${env}-Observability`, {
   syncBucketName: data.syncBucketName,
 });
 
-// Sandbox only: the Bedrock budget and kill switch exist only there, so dev/prod get a proxy in a later PR together with their own.
-const aiProxyEnabled = env === 'sandbox';
-
 const payment = new PaymentStack(app, `Jarvis-${env}-Payment`, {
   ...stackProps,
   envName: env,
   userMetaTable: data.userMetaTable,
   userPool: auth.userPool,
   userPoolClient: auth.userPoolClient,
-  aiAutoTrial: aiProxyEnabled,
+  // Only lets /me write an automatic trial. Trials stay off until a stored config row turns them on
+  // (autoTrialCreditMicros is 0 in the shipped config), so this alone gives no one free credit.
+  aiAutoTrial: true,
   aiTables: data.aiTables,
   billingAlertEmail: ctx.billingAlertEmail,
 });
@@ -83,6 +82,5 @@ if (env !== 'sandbox') {
   registry.addDependency(payment);
 }
 
-if (aiProxyEnabled) {
-  new AiProxyStack(app, `Jarvis-${env}-AiProxy`, { ...stackProps, envName: env, kmsKey: auth.dataKey, userPool: auth.userPool, userPoolClient: auth.userPoolClient, userMetaTable: data.userMetaTable, aiTables: data.aiTables, billingAlertEmail: ctx.billingAlertEmail });
-}
+// Each env has its own Bedrock budget and kill switch (lib/ai-proxy-stack.ts); `--context bedrockBudgetUsd=<US$>` sets the budget.
+new AiProxyStack(app, `Jarvis-${env}-AiProxy`, { ...stackProps, envName: env, kmsKey: auth.dataKey, userPool: auth.userPool, userPoolClient: auth.userPoolClient, userMetaTable: data.userMetaTable, aiTables: data.aiTables, billingAlertEmail: ctx.billingAlertEmail });

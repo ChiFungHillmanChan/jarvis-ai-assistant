@@ -23,7 +23,7 @@ export interface Plan {
   periodEndsAt: string | null;
   includedMicros: number;
   capMicros: number;
-  /** True: stop at the cap. False: usage past includedMicros is billed, up to the cap. */
+  /** True: stop at the cap. Every plan stops today: no usage is billed to Stripe. */
   hardStop: boolean;
   meterToStripe: boolean;
 }
@@ -96,9 +96,10 @@ function subscriptionPlan(meta: Record<string, unknown> | undefined, config: AiC
       includedMicros: config.trialCreditMicros, capMicros: override ?? config.trialCreditMicros, hardStop: true, meterToStripe: false,
     };
   }
+  // No usage is billed to Stripe, so the allowance is a hard stop: past it, only prepaid top-up credit pays.
   return {
     entitled: true, source: 'subscription', state: 'pro', periodKey, periodEndsAt: periodEnd,
-    includedMicros: config.includedMicros, capMicros: override ?? config.defaultCapMicros, hardStop: false, meterToStripe: true,
+    includedMicros: config.includedMicros, capMicros: override ?? config.includedMicros, hardStop: true, meterToStripe: false,
   };
 }
 

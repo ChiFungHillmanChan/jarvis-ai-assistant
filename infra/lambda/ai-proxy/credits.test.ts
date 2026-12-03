@@ -1346,3 +1346,29 @@ test('every kind in those lists is really written by a planner, so none is liste
   const elsewhere = ['change_too_large', 'currency_mismatch', 'dispute_status_unknown', 'payment_mismatch'];
   assert.deepEqual([...seen.flags, ...elsewhere].sort(), [...FLAG_KINDS].sort());
 });
+
+test('Pro (subscriptions on): the HK$100 allowance is a hard stop, then only top-up credit pays, in spend order', () => {
+  const { resolvePlan, jarvisAiStatus } = loadTs('lambda/ai-proxy/entitlement.ts');
+  const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
+  const meta = { tier: 'pro', subscriptionStatus: 'active', periodStartsAt: '2026-12-01T00:00:00.000Z', periodEndsAt: '2027-01-01T00:00:00.000Z' };
+  const plan = resolvePlan(meta, [], { ...DEFAULT_CONFIG, subscriptionAccess: true }, now);
+  const allowance = DEFAULT_CONFIG.includedMicros;
+  assert.equal(allowance, 12_820_512);
+  // /me reports the number the proxy stops at.
+  const shown = jarvisAiStatus(plan, allowance - 1, false, undefined);
+  assert.deepEqual([shown.includedMicros, shown.capMicros, shown.hardStop], [allowance, allowance, true]);
+
+  // One micro of allowance left: admitted on the allowance.
+  assert.deepEqual(admit(plan, allowance - 1, EMPTY_STATE, 100_000, false, now), { ok: true, periodKey: plan.periodKey, allowanceMicros: 1, lotMicros: 0, exact: false });
+  // Allowance used up and no credit: refused, as every plan is.
+  assert.deepEqual(admit(plan, allowance, EMPTY_STATE, 100_000, false, now), { ok: false, code: 'cap_reached' });
+  assert.deepEqual(admit(plan, allowance + 5_000_000, EMPTY_STATE, 100_000, false, now), { ok: false, code: 'cap_reached' });
+  // With credit, the request continues on the lots, the one expiring first paying first.
+  let state = buy(EMPTY_STATE, 'cs_late', 50, now);
+  state = buy(state, 'cs_early', 50, later(-200 * 86_400_000));
+  const admission = admit(plan, allowance, state, 100_000, false, now);
+  assert.deepEqual(admission, { ok: true, periodKey: plan.periodKey, allowanceMicros: 0, lotMicros: 100_000, exact: true });
+  const held = apply(state, planReserve(state, request(admission), now).mutation);
+  const settled = planSettle(held, 'r1', 80_000, now);
+  assert.deepEqual(settled.split, { allowanceMicros: 0, topupMicros: 80_000, unfundedMicros: 0, debtMicros: 0, lots: [{ lotId: 'cs_early', micros: 80_000 }] });
+});

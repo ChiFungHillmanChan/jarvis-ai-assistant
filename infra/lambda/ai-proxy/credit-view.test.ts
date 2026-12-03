@@ -37,6 +37,27 @@ test('/me shape: every field it had before, unchanged, plus exactly the seven th
   assert.deepEqual(after.usage_by_feature, { chat: nothing, mail_analysis: nothing, mail_sort: nothing, voice: nothing });
 });
 
+test('the shipped Pro allowance shows exactly HK$100.00 at the shipped rate, and is what a HK$100 pack buys', () => {
+  const { resolvePlan } = loadTs('lambda/ai-proxy/entitlement.ts');
+  const pro = { tier: 'pro', subscriptionStatus: 'active', periodStartsAt: '2026-12-01T00:00:00.000Z', periodEndsAt: '2027-01-01T00:00:00.000Z' };
+  const plan = resolvePlan(pro, [], { ...DEFAULT_CONFIG, subscriptionAccess: true }, now);
+  assert.equal(plan.state, 'pro');
+  assert.equal(DEFAULT_CONFIG.hkdPerUsdE4, 78_000);
+  // HK$100 / 7.80 rounded down, the same micros a HK$100 lot is credited with, so it is never worth more than HK$100.
+  assert.equal(plan.includedMicros, 12_820_512);
+  assert.equal(plan.includedMicros, hkdCentsToMicros(10_000, DEFAULT_CONFIG.hkdPerUsdE4));
+  assert.deepEqual(view(plan, 0, EMPTY_STATE).allowance, {
+    included_usd_micros: 12_820_512, used_usd_micros: 0, resets_at: '2027-01-01T00:00:00.000Z', hkd_rate: '7.8000',
+    included_hkd: '100.00', used_hkd: '0.00', remaining_hkd: '100.00',
+  });
+  // Used up exactly: nothing is left, and no stray cent either way.
+  assert.deepEqual(view(plan, 12_820_512, EMPTY_STATE).allowance.remaining_hkd, '0.00');
+  assert.deepEqual(view(plan, 12_820_512, EMPTY_STATE).allowance.used_hkd, '100.00');
+  // 12,820,513 would also show HK$100.00 (it is HK$100.0000014); the US$20 it replaces showed HK$156.00.
+  assert.equal(microsToHkdCents(12_820_513, 78_000), 10_000);
+  assert.equal(microsToHkdCents(20_000_000, 78_000), 15_600);
+});
+
 test('rate fixed per lot: after the rate changes, an old unspent HK$50 lot still shows HK$50.00', () => {
   const old = lot('cs_old', 50, 78_000, '2026-06-01T00:00:00.000Z');
   const fresh = lot('cs_new', 100, 77_500, '2026-11-01T00:00:00.000Z');
