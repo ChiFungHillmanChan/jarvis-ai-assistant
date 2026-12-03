@@ -274,6 +274,44 @@ mod tests {
         assert_eq!(seen[1].path, "/usage?limit=20&cursor=eyJ0IjoiMjAyNi0xMi0wMiJ9%2B%2F%3D");
     }
 
+    /// A sign-out or an account switch that lands while a page is on its
+    /// way: the page arrives whole, but it belongs to the session before,
+    /// so it is never handed on. The server here sends the reply's head,
+    /// lets the app pass every check made on receiving it, switches the
+    /// account, and only then sends the body.
+    #[tokio::test]
+    async fn a_page_that_arrives_after_the_account_changed_is_not_shown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let session = std::sync::Arc::new(CognitoSession::signed_in_for_tests(&base));
+        let switched = session.clone();
+        let server = tokio::spawn(async move {
+            for body in [json!({ "items": [], "next_cursor": null }), json!({ "items": [], "next_cursor": "page-2" })] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    assert!(count > 0, "the request ended early");
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let body = body.to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                // The head is out: the app has checked the session on receiving it and waits for the body.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                switched.next_generation_for_tests();
+                stream.write_all(body.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+        assert_eq!(usage_page(None, &session, session.generation()).await.unwrap_err(), CreditError::NotSignedIn);
+        assert_eq!(history_page(None, &session, session.generation()).await.unwrap_err(), CreditError::NotSignedIn);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn the_credit_history_keeps_the_servers_hk_dollar_strings() {
         let server = serve(vec![

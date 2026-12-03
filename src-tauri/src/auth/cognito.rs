@@ -767,6 +767,15 @@ impl CognitoSession {
         session
     }
 
+    /// Another sign-in has taken this session's place (a sign-out and a
+    /// sign-in, done), for other modules' tests: a request started before
+    /// it must count for nothing.
+    #[cfg(test)]
+    pub(crate) fn next_generation_for_tests(&self) {
+        let mut tokens = self.tokens();
+        tokens.generation = tokens.generation.wrapping_add(1);
+    }
+
     fn tokens(&self) -> std::sync::MutexGuard<'_, Tokens> {
         self.tokens.lock().unwrap_or_else(|e| e.into_inner())
     }
