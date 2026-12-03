@@ -334,7 +334,7 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 | 每名用戶每分鐘 | `chat` 30、`voice` 30、`mail_analysis` 30、`mail_sort` 150（各自計算） |
 | 每名用戶同時進行 | 8 個請求 |
 | 單次請求時限 | 300 秒（Lambda timeout） |
-| 全域每日上限 | 已收費 US$10（`globalDailyCapMicros`，可在設定列更改） |
+| 全域每日上限 | 已收費 US$200（`globalDailyCapMicros`，可在設定列更改） |
 | Bedrock 月度預算 | 每個環境各一個，預設 sandbox US$100、dev US$20、prod US$200（部署時以 `--context bedrockBudgetUsd=<美元>` 更改）；實際花費達 150% 時該環境的 kill switch 自動啟動。預算計算的是整個 AWS 帳戶的 Bedrock 花費，見「JARVIS AI 營運」 |
 
 ### `GET /me` 的 `jarvisAi`
@@ -869,7 +869,7 @@ aws budgets execute-budget-action --profile jarvis-deploy \
 
 若本月花費仍高於 150%，reset 後 action 可能立即再次觸發；先處理花費來源，或接受它再次封鎖。不要為了繞過它而移除 policy 或預算。
 
-**為所有人暫停 AI，或調整全域每日上限。** 兩者都在 DynamoDB 表 `jarvis-<env>-ai-config`，鍵為 `{"config": "current"}` 的那一列，設定以 JSON 字串存放在 `body` 欄位內：`globalPause`（`true` 即暫停，請求回 503 `paused`）及 `globalDailyCapMicros`（當日香港時間所有用戶合計的 billed 微美元上限，整數；shipped default 為 10000000，即 US$10）。同一列亦有 `autoTrialCreditMicros`、`autoTrialDays`、`autoTrialMaxPerDay` 及 `autoTrialMaxTotal`（自動試用的額度、日數、每日名額及總名額）以及 `multiplierBps`（收費倍數，20000 即 2 倍）；設定列一旦存在，列內的值會蓋過 `config/jarvis-ai.json` 的預設值，而且列內缺少任何一個自動試用欄位即代表自動試用關閉。proxy 最多快取 30 秒，`/me` 每次重讀，毋須部署；改動最遲約 30 秒生效。
+**為所有人暫停 AI，或調整全域每日上限。** 兩者都在 DynamoDB 表 `jarvis-<env>-ai-config`，鍵為 `{"config": "current"}` 的那一列，設定以 JSON 字串存放在 `body` 欄位內：`globalPause`（`true` 即暫停，請求回 503 `paused`）及 `globalDailyCapMicros`（當日香港時間所有用戶合計的 billed 微美元上限，整數；shipped default 為 200000000，即 US$200）。同一列亦有 `autoTrialCreditMicros`、`autoTrialDays`、`autoTrialMaxPerDay` 及 `autoTrialMaxTotal`（自動試用的額度、日數、每日名額及總名額）以及 `multiplierBps`（收費倍數，20000 即 2 倍）；設定列一旦存在，列內的值會蓋過 `config/jarvis-ai.json` 的預設值，而且列內缺少任何一個自動試用欄位即代表自動試用關閉。proxy 最多快取 30 秒，`/me` 每次重讀，毋須部署；改動最遲約 30 秒生效。
 
 ```bash
 # 1. 在 infra/ 內把現有的列存成 ai-config-item.json；內容為 null 代表尚未建立，第 2 步會改用 defaults
@@ -893,7 +893,9 @@ aws dynamodb put-item --profile jarvis-deploy --region ap-southeast-1 \
 
 **設定列會凍結該環境的其他預設值。** 列不存在時，該環境使用 `config/jarvis-ai.json` 的現行預設值，部署新版本即會更新（例如 Pro 的 `includedMicros`、價格及模型）。上面第 2 步在列不存在時，會把當時的全部預設值複製入列；其後即使部署新的預設值，該環境仍使用列內的舊值，直至再寫一次該列（列內的值以 `config/jarvis-ai.json` 為準手動更新）。所以只有確實要暫停、改上限或更改自動試用時才建立這一列；建立前先確認列內的其他欄位就是想要的值。
 
-**全域每日上限的設定。** 每個環境有自己的設定表（`jarvis-<env>-ai-config`），所以上限本來就是按環境設定的：用上面三個步驟，在第 2 步加 `CAP=<微美元整數>`。上限按香港日計算所有用戶已收費金額的合計（不是 AWS 成本；以 2 倍收費計，US$10 已收費約等於 US$5 的 Bedrock 成本），到達後該環境所有請求回應 503 `paused`，直至香港時間翌日。DECISIONS 所訂的「上限 = 有使用權的活躍用戶數 × 每名用戶每日上限」並沒有自動計算：伺服器沒有每名用戶的每日上限（`registry.json` 的 `managed.per_user_daily_cap` 只是記錄，代理不會讀取；每名用戶每日只在超過已收費 US$20 時發出警報），上限是一個固定數字，須由創辦人隨用戶數目調整。調整時同時調整該環境的 Bedrock 預算：預算（美元）約為每日上限（已收費美元）的 10 倍，令整個月每日都到達上限時（30 日 × 上限 ÷ 2 倍收費），花費剛好到預算的 150%，即 kill switch 的位置。
+**全域每日上限的設定。** 每個環境有自己的設定表（`jarvis-<env>-ai-config`），所以上限本來就是按環境設定的：用上面三個步驟，在第 2 步加 `CAP=<微美元整數>`。上限按香港日計算所有用戶已收費金額的合計（不是 AWS 成本；以 2 倍收費計，US$10 已收費約等於 US$5 的 Bedrock 成本），到達後該環境所有請求回應 503 `paused`，直至香港時間翌日。DECISIONS 所訂的「上限 = 有使用權的活躍用戶數 × 每名用戶每日上限」並沒有自動計算：伺服器沒有每名用戶的每日上限（`registry.json` 的 `managed.per_user_daily_cap` 只是記錄，代理不會讀取；每名用戶每日只在超過已收費 US$20 時發出警報），上限是一個固定數字，須由創辦人隨用戶數目調整。
+
+預設的 US$200 已收費（約 US$100 Bedrock 成本）是推廣的 100 名試用用戶 × `per_user_daily_cap` 的 US$2，所以正常的推廣用量不會碰到上限。按此計算：100 人平均用完 30 日的 US$20，每日約為已收費 US$67（成本約 US$33）。**真正的硬性限制是月度預算的 kill switch，不是上限**：prod 的 kill switch 在 US$300 成本（約 US$600 已收費），即使每日都到達上限，亦要約 3 日才會觸發；按平均用量則約 9 日。kill switch 觸發後該環境**所有**用戶（包括已付款的增值用戶）停用至人手卸下為止，而 100 份推廣試用全數用完合共約 US$1,000 成本，高於 US$300。所以要留意 50%、80% 的預算提示電郵：如推廣用量高於預期，先提高 prod 的預算，或以設定列調低上限（例如 `CAP=70000000`，令 kill switch 最快約 9 日才觸發），或調低推廣名額。dev 及 sandbox 使用同一預設上限，但它們的預算較低（kill switch 在 US$30 及 US$150 成本），所以在這兩個環境由預算先起作用。
 
 **關閉自動試用，改為逐個測試者人手授權。** 自動試用開啟時，任何能登入的人都可以得到試用（每日最多 `autoTrialMaxPerDay` 人，總數最多 `autoTrialMaxTotal` 人）。要完全關閉：依上面三個步驟，在第 2 步的指令前加 `TRIALS=off`（即把設定列的 `autoTrialCreditMicros` 設為 0），寫入後最遲約 30 秒生效。其後新用戶得到 402 `not_entitled`，已建立的試用不受影響。然後為每位測試者人手建立授權（測試者須先登入一次，令 user pool 內有該帳戶）：
 

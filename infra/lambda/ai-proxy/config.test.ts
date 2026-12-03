@@ -51,8 +51,9 @@ test('subscriptionAccess ships off, is false when a stored row omits it, and mus
   }
 });
 
-test('globalDailyCapMicros ships at US$10, takes the default when a stored row omits it, and must be a positive safe integer', () => {
-  assert.equal(DEFAULT_CONFIG.globalDailyCapMicros, 10_000_000);
+test('globalDailyCapMicros ships at US$200, takes the default when a stored row omits it, and must be a positive safe integer', () => {
+  // The launch promotion's 100 users at the registry's per-user daily cap (US$2 billed): normal promotion use never meets it.
+  assert.equal(DEFAULT_CONFIG.globalDailyCapMicros, 200_000_000);
   const { globalDailyCapMicros, ...missing } = DEFAULT_CONFIG;
   assert.equal(parseConfig(missing).globalDailyCapMicros, DEFAULT_CONFIG.globalDailyCapMicros);
   assert.deepEqual(effectiveConfig({ config: 'current', body: JSON.stringify(missing) }), { config: DEFAULT_CONFIG, invalid: false });
