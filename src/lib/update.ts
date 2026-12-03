@@ -9,6 +9,12 @@
 export const RECHECK_MS = 6 * 60 * 60 * 1000;
 /** A failed check or download tries again after this long. */
 export const RETRY_MS = 15 * 60 * 1000;
+/**
+ * Downloads tried per session before giving up until JARVIS next opens. Each
+ * try fetches the whole update, so without a cap a release that can never pass
+ * (a bad signature, a broken upload) is downloaded every RETRY_MS forever.
+ */
+export const MAX_DOWNLOAD_ATTEMPTS = 3;
 /** Restart reports failure if JARVIS is still running this long after relaunch. */
 export const RESTART_GRACE_MS = 15 * 1000;
 
@@ -21,11 +27,12 @@ export interface PendingUpdate {
 }
 
 // idle: nothing to show (no update yet, or still downloading in the background).
+// download-failed: every download this session failed; the next launch tries again.
 // ready: downloaded; Restart installs and relaunches.
 // restarting: installing and relaunching.
 // install-failed: the install was refused; Restart tries again.
 // restart-failed: installed, but JARVIS did not restart; reopening finishes it.
-export type UpdatePhase = 'idle' | 'ready' | 'restarting' | 'install-failed' | 'restart-failed';
+export type UpdatePhase = 'idle' | 'download-failed' | 'ready' | 'restarting' | 'install-failed' | 'restart-failed';
 
 export interface UpdateState {
   version: string | null;
@@ -54,6 +61,7 @@ export function createUpdateRunner(options: {
   let state: UpdateState = { version: null, phase: 'idle', dismissed: false, message: null };
   let pending: PendingUpdate | null = null;
   let started = false;
+  let failedDownloads = 0;
   const listeners = new Set<() => void>();
 
   function set(next: Partial<UpdateState>) {
@@ -80,6 +88,11 @@ export function createUpdateRunner(options: {
     } catch (error) {
       console.warn('update download failed', error);
       void found.close().catch(() => {});
+      failedDownloads += 1;
+      if (failedDownloads >= MAX_DOWNLOAD_ATTEMPTS) {
+        set({ version: found.version, phase: 'download-failed' });
+        return;
+      }
       schedule(() => void run(), RETRY_MS);
       return;
     }
