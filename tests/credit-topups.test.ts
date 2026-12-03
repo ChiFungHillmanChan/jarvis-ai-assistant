@@ -6,11 +6,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
 import {
-  TOP_UP_PACKS_HKD, balanceLabel, creditLine, hkd, historyPage, spendableBalance, startTopUp, topUpArrived, topUpErrorLine, usagePage,
-  type CreditNotice, type HistoryRow, type JarvisAiCredit, type Page, type UsageRow,
+  NOT_OFFERED, TOP_UP_PACKS_HKD, balanceLabel, creditLine, hkd, historyPage, spendableBalance, startTopUp, topUpArrived, topUpErrorLine, usagePage,
+  type CreditNotice, type HistoryRow, type JarvisAiCredit, type JarvisAiStatus, type Page, type UsageRow,
 } from '../src/lib/jarvis-ai-service.ts';
 import {
-  creditFigures, dayLabel, emptyPages, featureLines, fundingLabel, hasMore, historyLine, loadNext, lotLine, noticeLine, rateNote, requestLine,
+  afterFailedRead, creditFigures, dayLabel, emptyPages, featureLines, fundingLabel, hasMore, historyLine, loadNext, lotLine, noticeLine, rateNote, requestLine,
   topUpBlocked, topUpStateLine, topUpTerms, usd,
 } from '../src/settings/jarvis-credit-view.ts';
 import { createAccountMonitor, PAYMENT_POLL_MS, PAYMENT_WAIT_MS } from '../src/lib/account-monitor.ts';
@@ -416,7 +416,13 @@ test('Settings, Usage shows the JARVIS AI section first, from the server\'s figu
   const section = source('../src/settings/usage/JarvisAiCredit.tsx');
   // Not offered (the free build, or no JARVIS AI for the account): nothing at all, and Usage is as it was.
   assert.match(section, /if \(!status\.offered\) return null;/);
-  assert.match(section, /const read = \(refresh = true\) => jarvisAiStatus\(refresh\)\.then\(next => \{[\s\S]*?\}, \(\) => \{ if \(live\.current\) setStatus\(NOT_OFFERED\); \}\);/, 'a status that cannot be read is no section');
+  // A status read that fails after the section was shown keeps it, with its buttons, and says the credit could not be read.
+  assert.match(section, /const read = \(refresh = true\) => jarvisAiStatus\(refresh\)\.then\(next => \{[\s\S]*?\}, \(\) => \{ if \(live\.current\) setStatus\(afterFailedRead\); \}\);/);
+  assert.doesNotMatch(section, /setStatus\(NOT_OFFERED\)/);
+  const shown: JarvisAiStatus = { offered: true, signed_in: true, in_use: false, credit: both };
+  assert.deepEqual(afterFailedRead(shown), { offered: true, signed_in: true, in_use: false, credit: null });
+  assert.deepEqual(afterFailedRead(NOT_OFFERED), NOT_OFFERED, 'never read: still nothing to show');
+  assert.match(section, /\} else if \(!credit\) \{\s*body = <p className="settings-usage-empty">\s*\{text\('Your JARVIS AI credit could not be read just now\.'/);
   // The figures, the buttons, what a top-up is, the purchases, the notices, the features and the two lists.
   assert.match(section, /creditFigures\(credit, locale, text\)\.map\(/);
   assert.match(section, /TOP_UP_PACKS_HKD\.map\(pack => <Button key=\{pack\} kind="secondary" disabled=\{blocked !== null \|\| busy\} onClick=\{\(\) => topUp\(pack\)\} onError=\{failed\}>\{text\(`Top up HK\$\$\{pack\}`, `增值 HK\$\$\{pack\}`\)\}<\/Button>\)/);

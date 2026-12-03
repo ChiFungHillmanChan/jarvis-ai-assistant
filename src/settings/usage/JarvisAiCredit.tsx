@@ -7,7 +7,7 @@ import type { PaymentPage } from '../../lib/types';
 import Button from '../../ui/Button';
 import { sectionLabel } from '../sections';
 import { useSettingsDialog } from '../SettingsContext';
-import { creditFigures, dayLabel, emptyPages, featureLines, hasMore, historyLine, loadNext, lotLine, noticeLine, rateNote, requestLine, topUpBlocked, topUpStateLine, topUpTerms, type Paged } from '../jarvis-credit-view';
+import { afterFailedRead, creditFigures, dayLabel, emptyPages, featureLines, hasMore, historyLine, loadNext, lotLine, noticeLine, rateNote, requestLine, topUpBlocked, topUpStateLine, topUpTerms, type Paged } from '../jarvis-credit-view';
 
 /**
  * Settings > Usage, JARVIS AI: the account's credit as the server reports
@@ -40,7 +40,7 @@ export default function JarvisAiCredit({ id, title }: { id: string; title: strin
     setStatus(next);
     // Read after the wait ran out, or on coming back from the browser: the credit may be there now.
     if (topUpArrived(before.current, next.credit)) { monitor.current?.cancelPayment(); setPayment('confirmed'); }
-  }, () => { if (live.current) setStatus(NOT_OFFERED); });
+  }, () => { if (live.current) setStatus(afterFailedRead); });
 
   useEffect(() => {
     live.current = true;

@@ -1,7 +1,7 @@
 import type { Text } from '../lib/mail-presentation';
 import type { UiLocale } from '../i18n/catalog';
 import type { PaymentState } from '../lib/account-monitor.ts';
-import { allowanceHkd, balanceLabel, billedHkd, debtHkd, debtMicros, dollars, hkd, hkdFor, isHkd, usd, type CreditLot, type CreditNotice, type HistoryRow, type JarvisAiCredit, type Page, type UsageRow } from '../lib/jarvis-ai-service.ts';
+import { allowanceHkd, balanceLabel, billedHkd, debtHkd, debtMicros, dollars, hkd, hkdFor, isHkd, usd, type CreditLot, type CreditNotice, type HistoryRow, type JarvisAiCredit, type JarvisAiStatus, type Page, type UsageRow } from '../lib/jarvis-ai-service.ts';
 import { featureLabel } from '../lib/usage.ts';
 
 // Settings > Usage, the JARVIS AI part: what the account's credit reads as,
@@ -116,6 +116,15 @@ export function topUpBlocked(credit: JarvisAiCredit, text: Text): string | null 
   if (credit.state === 'suspended') return text('JARVIS AI is suspended on this account, so it cannot be topped up.', '這個帳戶的 JARVIS AI 已被暫停，未能增值。');
   if (credit.paused) return text('JARVIS AI is temporarily paused, so top-ups are not on sale. Please try again later.', 'JARVIS AI 暫時停止服務，期間不設增值，請稍後再試。');
   return null;
+}
+
+/**
+ * The section after a status read that failed (a database error, say): whether JARVIS AI is offered and who
+ * is signed in stay as they were read last, and the credit is not known, so the section says it could not be
+ * read and keeps its buttons rather than vanishing.
+ */
+export function afterFailedRead(now: JarvisAiStatus): JarvisAiStatus {
+  return { ...now, credit: null };
 }
 
 /** The line while a started top-up is waited for, and how the wait ended; empty when nothing is. */
