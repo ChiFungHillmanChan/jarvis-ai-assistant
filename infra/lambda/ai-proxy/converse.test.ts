@@ -82,7 +82,9 @@ const caller = { userId: 'u1', appVersion: '0.6.0' };
 const NO_TRIALS = { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 };
 /** The automatic trial as the server writes it, created on 1 November. */
 const TRIAL = { userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-11-01T00:00:00.000Z', validUntil: '2026-12-01T00:00:00.000Z', createdAt: '2026-11-01T00:00:00.000Z', createdBy: 'auto-trial' };
-const NEW_USER = { loadUser: async () => ({ meta: undefined, grants: [] }), periodUsed: async () => 0 };
+// Automatic trials ship off (the founder grants free credit by hand); a new user here has them switched on, as a config row would.
+const TRIALS_ON = { ...DEFAULT_CONFIG, autoTrialCreditMicros: 1_000_000 };
+const NEW_USER = { loadUser: async () => ({ meta: undefined, grants: [] }), periodUsed: async () => 0, loadConfig: async () => TRIALS_ON };
 
 test('constants match the spec', () => {
   assert.deepEqual(ERROR_STATUS, { unauthenticated: 401, bad_request: 400, not_entitled: 402, cap_reached: 402, trial_credit_used: 402, suspended: 403, duplicate_request: 409, rate_limited: 429, paused: 503, model_unavailable: 502, upstream_error: 502, settle_balance: 402, insufficient_credit: 402 });
@@ -546,6 +548,13 @@ test('the log module emits only closed shapes', (t) => {
 
 // ---- automatic trial ----
 
+test('with the shipped config a new user gets no automatic trial: 402 not_entitled, no counter, no trial row, no model call', async () => {
+  const { deps, calls } = fakeDeps({ ...NEW_USER, loadConfig: async () => DEFAULT_CONFIG }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled' }]);
+  assert.deepEqual([calls.trialReads, calls.reserved.length, calls.trials.length, calls.opened.length], [0, 0, 0, 0]);
+});
+
 test('a signed-in user with no grant gets the automatic trial on their first request and is served', async () => {
   const { deps, calls } = fakeDeps(NEW_USER); const { out, sink } = fakeSink();
   await converse(deps, caller, body(), sink);
@@ -624,7 +633,7 @@ test('when the day\'s automatic trials are all given, a new user is answered 402
 });
 
 test('the day\'s limit comes from the config row, and a user with a grant never takes one of the day\'s trials', async () => {
-  const two = fakeDeps({ ...NEW_USER, loadConfig: async () => ({ ...DEFAULT_CONFIG, autoTrialMaxPerDay: 2 }) }); const t = fakeSink();
+  const two = fakeDeps({ ...NEW_USER, loadConfig: async () => ({ ...TRIALS_ON, autoTrialMaxPerDay: 2 }) }); const t = fakeSink();
   await converse(two.deps, caller, body(), t.sink);
   assert.deepEqual(two.calls.reserved, [['u1', '2026-11-15', 2]]);
 

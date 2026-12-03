@@ -56,7 +56,7 @@ test('a subscription wins over a trial grant, so a paying user is never held to 
   const paid = resolvePlan(pro, [], SUBS, now);
   assert.deepEqual(resolvePlan(pro, [grant()], SUBS, now), paid);
   assert.deepEqual([paid.source, paid.state, paid.capMicros, paid.meterToStripe], ['subscription', 'pro', 60_000_000, true]);
-  const automatic = autoTrialGrant('u1', DEFAULT_CONFIG, new Date(now.getTime() - 1000));
+  const automatic = autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialCreditMicros: 1_000_000 }, new Date(now.getTime() - 1000));
   assert.deepEqual(resolvePlan(pro, [automatic], SUBS, now), paid);
   // A Stripe trial counts as a subscription here too.
   const trialing = { ...pro, subscriptionStatus: 'trialing' };
@@ -139,23 +139,35 @@ test('jarvisAiStatus reports usage, pause and the pending access request', () =>
 
 const day = 86_400_000;
 
+// Automatic trials ship off (the founder grants free credit by hand); these tests switch them on, as a config row would.
+const TRIALS_ON = { ...DEFAULT_CONFIG, autoTrialCreditMicros: 1_000_000 };
+
+test('the shipped config gives no automatic trial: nothing is read or written', async () => {
+  assert.equal(DEFAULT_CONFIG.autoTrialCreditMicros, 0);
+  assert.equal(autoTrialGrant('u1', DEFAULT_CONFIG, now), null);
+  const t = fakeGrants();
+  assert.deepEqual(await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io), []);
+  assert.deepEqual(t.calls, { reload: 0, reserve: 0, create: 0 });
+  assert.equal(denial(resolvePlan(undefined, [], DEFAULT_CONFIG, now), 0, false), 'not_entitled');
+});
+
 test('the automatic trial is US$1 of billed usage for 30 days, marked as made by the server', () => {
-  assert.deepEqual(autoTrialGrant('u1', DEFAULT_CONFIG, now), {
+  assert.deepEqual(autoTrialGrant('u1', TRIALS_ON, now), {
     userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000,
     validFrom: '2026-11-15T03:59:00.000Z', validUntil: '2026-12-15T04:00:00.000Z', createdAt: '2026-11-15T04:00:00.000Z', createdBy: 'auto-trial',
   });
   assert.equal(AUTO_TRIAL_GRANT_ID, 'auto-trial');
-  const custom = autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialCreditMicros: 250_000, autoTrialDays: 7 }, now);
+  const custom = autoTrialGrant('u1', { ...TRIALS_ON, autoTrialCreditMicros: 250_000, autoTrialDays: 7 }, now);
   assert.deepEqual([custom.creditMicros, custom.validUntil], [250_000, '2026-11-22T04:00:00.000Z']);
 });
 
 test('a credit of 0, or a daily limit of 0, turns automatic trials off', () => {
-  assert.equal(autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 }, now), null);
-  assert.equal(autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialMaxPerDay: 0 }, now), null);
+  assert.equal(autoTrialGrant('u1', { ...TRIALS_ON, autoTrialCreditMicros: 0 }, now), null);
+  assert.equal(autoTrialGrant('u1', { ...TRIALS_ON, autoTrialMaxPerDay: 0 }, now), null);
 });
 
 test('the trial write is conditional on the row not existing, so it can succeed once per user', () => {
-  const item = autoTrialGrant('u1', DEFAULT_CONFIG, now);
+  const item = autoTrialGrant('u1', TRIALS_ON, now);
   assert.deepEqual(autoTrialPut('grants', item), { TableName: 'grants', Item: item, ConditionExpression: 'attribute_not_exists(userId)' });
 });
 
@@ -193,10 +205,10 @@ const stored = (over = {}) => ({ userId: 'u1', ...grant(over) });
 
 test('a user with no grant of any kind gets one trial, and the trial entitles them', async () => {
   const t = fakeGrants();
-  const grants = await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io);
-  assert.deepEqual(grants, [autoTrialGrant('u1', DEFAULT_CONFIG, now)]);
+  const grants = await ensureTrial('u1', undefined, [], TRIALS_ON, now, t.io);
+  assert.deepEqual(grants, [autoTrialGrant('u1', TRIALS_ON, now)]);
   assert.deepEqual(t.rows, grants);
-  const plan = resolvePlan(undefined, grants, DEFAULT_CONFIG, now);
+  const plan = resolvePlan(undefined, grants, TRIALS_ON, now);
   assert.deepEqual(plan, { entitled: true, source: 'grant', state: 'grant_trial', periodKey: 'gauto-trial', periodEndsAt: '2026-12-15T04:00:00.000Z', includedMicros: 1_000_000, capMicros: 1_000_000, hardStop: true, meterToStripe: false });
   assert.equal(denial(plan, 999_999, false), null);
   assert.equal(denial(plan, 1_000_000, false), 'trial_credit_used');
@@ -205,8 +217,8 @@ test('a user with no grant of any kind gets one trial, and the trial entitles th
 test('two first requests at the same moment create one trial, and both see it', async () => {
   const t = fakeGrants();
   const [a, b] = await Promise.all([
-    ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io),
-    ensureTrial('u1', undefined, [], DEFAULT_CONFIG, new Date(now.getTime() + 5), t.io),
+    ensureTrial('u1', undefined, [], TRIALS_ON, now, t.io),
+    ensureTrial('u1', undefined, [], TRIALS_ON, new Date(now.getTime() + 5), t.io),
   ]);
   assert.equal(t.calls.create, 2, 'both tried');
   assert.equal(t.rows.length, 1, 'one row');
@@ -219,12 +231,12 @@ test('the request that loses the write is still entitled, even when its clock re
   // Two Lambdas never agree on the time to the millisecond: the winner here stamps the row 250 ms "after" the loser's now.
   const t = fakeGrants();
   const later = new Date(now.getTime() + 250);
-  const winner = await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, later, t.io);
-  const loser = await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io);
+  const winner = await ensureTrial('u1', undefined, [], TRIALS_ON, later, t.io);
+  const loser = await ensureTrial('u1', undefined, [], TRIALS_ON, now, t.io);
   assert.equal(t.rows.length, 1);
   assert.deepEqual(loser, winner);
   for (const at of [later, now]) {
-    const plan = resolvePlan(undefined, loser, DEFAULT_CONFIG, at);
+    const plan = resolvePlan(undefined, loser, TRIALS_ON, at);
     assert.deepEqual([plan.entitled, plan.state, plan.capMicros], [true, 'grant_trial', 1_000_000], at.toISOString());
   }
   // The margin covers clock differences only: the trial still ends 30 days after it was created.
@@ -234,38 +246,38 @@ test('the request that loses the write is still entitled, even when its clock re
 
 test('any earlier grant, even revoked or expired, means no automatic trial ever', async () => {
   for (const earlier of [stored(), stored({ revokedAt: '2026-11-02T00:00:00Z' }), stored({ validUntil: '2026-11-02T00:00:00Z' }), stored({ type: 'complimentary_pro' }),
-    { ...autoTrialGrant('u1', DEFAULT_CONFIG, new Date(now.getTime() - 40 * day)) }]) {
+    { ...autoTrialGrant('u1', TRIALS_ON, new Date(now.getTime() - 40 * day)) }]) {
     const t = fakeGrants([earlier]);
-    const grants = await ensureTrial('u1', undefined, [earlier], DEFAULT_CONFIG, now, t.io);
+    const grants = await ensureTrial('u1', undefined, [earlier], TRIALS_ON, now, t.io);
     assert.deepEqual(grants, [earlier]);
     assert.deepEqual(t.calls, { reload: 0, reserve: 0, create: 0 }, JSON.stringify(earlier));
   }
 });
 
 test('an expired automatic trial is not entitled and is never replaced', async () => {
-  const expired = autoTrialGrant('u1', DEFAULT_CONFIG, new Date(now.getTime() - 31 * day));
+  const expired = autoTrialGrant('u1', TRIALS_ON, new Date(now.getTime() - 31 * day));
   const t = fakeGrants([expired]);
   // Even a caller that wrongly believes there are no grants cannot create a second one.
-  const grants = await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io);
+  const grants = await ensureTrial('u1', undefined, [], TRIALS_ON, now, t.io);
   assert.deepEqual(grants, [expired]);
   assert.equal(t.rows.length, 1);
-  assert.equal(denial(resolvePlan(undefined, grants, DEFAULT_CONFIG, now), 0, false), 'not_entitled');
+  assert.equal(denial(resolvePlan(undefined, grants, TRIALS_ON, now), 0, false), 'not_entitled');
 });
 
 test('a grant the first read missed is found by the strongly consistent re-read, and no trial is written', async () => {
   const founder = stored({ type: 'complimentary_pro', grantId: 'g-founder' });
   const t = fakeGrants([founder]);
-  assert.deepEqual(await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, t.io), [founder]);
+  assert.deepEqual(await ensureTrial('u1', undefined, [], TRIALS_ON, now, t.io), [founder]);
   assert.deepEqual(t.calls, { reload: 1, reserve: 0, create: 0 });
   assert.deepEqual(t.days, {}, 'a user who has a grant row never takes one of the day\'s trials');
 });
 
 test('no trial is created while trials are off, the service is paused, the user is suspended or a subscription already entitles them', async () => {
   const cases: [any, any][] = [
-    [undefined, { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 }],
-    [undefined, { ...DEFAULT_CONFIG, autoTrialMaxPerDay: 0 }],
-    [undefined, { ...DEFAULT_CONFIG, globalPause: true }],
-    [{ aiSuspended: true }, DEFAULT_CONFIG],
+    [undefined, { ...TRIALS_ON, autoTrialCreditMicros: 0 }],
+    [undefined, { ...TRIALS_ON, autoTrialMaxPerDay: 0 }],
+    [undefined, { ...TRIALS_ON, globalPause: true }],
+    [{ aiSuspended: true }, TRIALS_ON],
     // Once subscriptions give access, a subscriber keeps their allowance: a trial grant would outrank it.
     [pro, SUBS],
   ];
@@ -277,53 +289,53 @@ test('no trial is created while trials are off, the service is paused, the user 
 });
 
 test('a trial row holds grant facts only: no email, name or content', () => {
-  assert.deepEqual(Object.keys(autoTrialGrant('u1', DEFAULT_CONFIG, now)).sort(), ['createdAt', 'createdBy', 'creditMicros', 'grantId', 'type', 'userId', 'validFrom', 'validUntil']);
+  assert.deepEqual(Object.keys(autoTrialGrant('u1', TRIALS_ON, now)).sort(), ['createdAt', 'createdBy', 'creditMicros', 'grantId', 'type', 'userId', 'validFrom', 'validUntil']);
 });
 
 test('GET /me reports an automatic trial like any other grant', async () => {
-  const grants = await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, fakeGrants().io);
-  assert.deepEqual(jarvisAiStatus(resolvePlan(undefined, grants, DEFAULT_CONFIG, now), 250_000, false, undefined), {
+  const grants = await ensureTrial('u1', undefined, [], TRIALS_ON, now, fakeGrants().io);
+  assert.deepEqual(jarvisAiStatus(resolvePlan(undefined, grants, TRIALS_ON, now), 250_000, false, undefined), {
     entitled: true, source: 'grant', state: 'grant_trial', periodKey: 'gauto-trial', periodEndsAt: '2026-12-15T04:00:00.000Z',
     usedMicros: 250_000, includedMicros: 1_000_000, capMicros: 1_000_000, hardStop: true, paused: false, accessRequestedAt: null,
   });
 });
 
 test('a trial that is both used up and expired answers not_entitled, the same as any expired trial', () => {
-  const trial = autoTrialGrant('u1', DEFAULT_CONFIG, now);
+  const trial = autoTrialGrant('u1', TRIALS_ON, now);
   const lastMoment = new Date(Date.parse(trial.validUntil) - 1);
   const expired = new Date(Date.parse(trial.validUntil));
   // Used up while still valid: the trial code.
-  assert.equal(denial(resolvePlan(undefined, [trial], DEFAULT_CONFIG, lastMoment), 1_000_000, false), 'trial_credit_used');
+  assert.equal(denial(resolvePlan(undefined, [trial], TRIALS_ON, lastMoment), 1_000_000, false), 'trial_credit_used');
   // From the expiry instant on, usage no longer matters: under, at and far over the cap all answer the same.
   for (const used of [0, 999_999, 1_000_000, 5_000_000]) {
-    const plan = resolvePlan(undefined, [trial], DEFAULT_CONFIG, expired);
+    const plan = resolvePlan(undefined, [trial], TRIALS_ON, expired);
     assert.equal(denial(plan, used, false), 'not_entitled', String(used));
     assert.deepEqual(jarvisAiStatus(plan, used, false, undefined), { entitled: false, source: null, state: 'none', periodKey: null, periodEndsAt: null, usedMicros: 0, includedMicros: 0, capMicros: 0, hardStop: true, paused: false, accessRequestedAt: null });
   }
   // A revoked trial is the same, used up or not.
   const revoked = { ...trial, revokedAt: now.toISOString() };
-  for (const used of [0, 1_000_000]) assert.equal(denial(resolvePlan(undefined, [revoked], DEFAULT_CONFIG, lastMoment), used, false), 'not_entitled');
+  for (const used of [0, 1_000_000]) assert.equal(denial(resolvePlan(undefined, [revoked], TRIALS_ON, lastMoment), used, false), 'not_entitled');
 });
 
 test('the whole-life counter belongs to the grant id: a grant re-created under the same id keeps its usage', () => {
-  const first = autoTrialGrant('u1', DEFAULT_CONFIG, now);
+  const first = autoTrialGrant('u1', TRIALS_ON, now);
   // The same id written again later, as if the row had been removed by hand and re-created with new dates.
-  const again = autoTrialGrant('u1', DEFAULT_CONFIG, new Date(now.getTime() + 10 * day));
+  const again = autoTrialGrant('u1', TRIALS_ON, new Date(now.getTime() + 10 * day));
   const at = new Date(now.getTime() + 11 * day);
-  const [before, after] = [resolvePlan(undefined, [first], DEFAULT_CONFIG, at), resolvePlan(undefined, [again], DEFAULT_CONFIG, at)];
+  const [before, after] = [resolvePlan(undefined, [first], TRIALS_ON, at), resolvePlan(undefined, [again], TRIALS_ON, at)];
   assert.equal(after.periodKey, before.periodKey);
   assert.equal(after.periodKey, 'gauto-trial');
   // The usage is stored under that key, not on the grant row, so what was used before still counts.
   assert.equal(denial(after, 1_000_000, false), 'trial_credit_used');
   // Nothing about the row other than its id feeds the key.
   for (const over of [{ createdAt: '2027-01-01T00:00:00.000Z' }, { creditMicros: 9_000_000 }, { createdBy: 'founder-cli' }, { validUntil: '2027-06-01T00:00:00.000Z' }]) {
-    assert.equal(resolvePlan(undefined, [{ ...first, ...over }], DEFAULT_CONFIG, at).periodKey, 'gauto-trial', JSON.stringify(over));
+    assert.equal(resolvePlan(undefined, [{ ...first, ...over }], TRIALS_ON, at).periodKey, 'gauto-trial', JSON.stringify(over));
   }
 });
 
 // ---- daily limit on automatic trials ----
 
-const LIMIT_2 = { ...DEFAULT_CONFIG, autoTrialMaxPerDay: 2 };
+const LIMIT_2 = { ...TRIALS_ON, autoTrialMaxPerDay: 2 };
 
 test('the day\'s counter is one conditional update on a reserved row of the grants table, safe to repeat for the same user', () => {
   assert.deepEqual(autoTrialSlotUpdate('grants', 'u1', '2026-11-15', 5), {
@@ -341,8 +353,8 @@ test('the day\'s counter is one conditional update on a reserved row of the gran
 
 test('the shipped limit is 5 automatic trials per Hong Kong day', async () => {
   const t = fakeGrants();
-  for (const user of ['u1', 'u2', 'u3', 'u4', 'u5']) assert.equal((await ensureTrial(user, undefined, [], DEFAULT_CONFIG, now, t.ioFor(user))).length, 1, user);
-  assert.deepEqual(await ensureTrial('u6', undefined, [], DEFAULT_CONFIG, now, t.ioFor('u6')), []);
+  for (const user of ['u1', 'u2', 'u3', 'u4', 'u5']) assert.equal((await ensureTrial(user, undefined, [], TRIALS_ON, now, t.ioFor(user))).length, 1, user);
+  assert.deepEqual(await ensureTrial('u6', undefined, [], TRIALS_ON, now, t.ioFor('u6')), []);
   assert.equal(t.rows.length, 5);
 });
 
@@ -365,7 +377,7 @@ test('the limit is per Hong Kong day: it starts again at 00:00 Hong Kong time', 
   const t = fakeGrants();
   const lastSecond = new Date('2026-11-15T15:59:59Z'); // 23:59:59 in Hong Kong
   const midnight = new Date('2026-11-15T16:00:00Z');   // 00:00:00 the next Hong Kong day
-  const one = { ...DEFAULT_CONFIG, autoTrialMaxPerDay: 1 };
+  const one = { ...TRIALS_ON, autoTrialMaxPerDay: 1 };
   assert.equal((await ensureTrial('u1', undefined, [], one, lastSecond, t.ioFor('u1'))).length, 1);
   assert.deepEqual(await ensureTrial('u2', undefined, [], one, lastSecond, t.ioFor('u2')), []);
   assert.equal((await ensureTrial('u2', undefined, [], one, midnight, t.ioFor('u2'))).length, 1);
@@ -402,7 +414,7 @@ test('a failing counter update never creates a trial', async () => {
 
 test('creating a trial and refusing one for the daily limit each log one usage-only line: a user hash and a day, nothing else', async () => {
   const t = fakeGrants();
-  const one = { ...DEFAULT_CONFIG, autoTrialMaxPerDay: 1 };
+  const one = { ...TRIALS_ON, autoTrialMaxPerDay: 1 };
   logged.length = 0;
   await ensureTrial('user-id-1', undefined, [], one, now, t.ioFor('user-id-1'));
   await ensureTrial('user-id-2', undefined, [], one, now, t.ioFor('user-id-2'));

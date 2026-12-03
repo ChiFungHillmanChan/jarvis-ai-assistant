@@ -231,7 +231,7 @@ sandbox 使用 test 模式，須另行在 test 模式建立三個港元一次性
 事件名稱、欄位名稱、錯誤代碼及 HTTP 狀態碼全部沒有改變。改變的只有：
 
 1. **工具上限**：`tools.tools` 由最多 16 個改為最多 40 個。
-2. **自動試用**：已登入而從未有任何授權的用戶，第一次呼叫 `POST /v1/converse` 或 `GET /me` 時，伺服器會自動建立一筆試用授權（預設 US$1 已收費用量、30 日）。以往這類用戶會得到 402 `not_entitled`，以及 `jarvisAi.entitled: false`。
+2. **自動試用**：已登入而從未有任何授權的用戶，第一次呼叫 `POST /v1/converse` 或 `GET /me` 時，伺服器會自動建立一筆試用授權（額度及日數見設定列）。**自動試用預設關閉**（`autoTrialCreditMicros` 為 0）：只有在該環境的設定列開啟時才會發生；免費額度改由創辦人逐個批准授出，見「JARVIS AI 營運」的「批准用戶的免費額度」。以往這類用戶會得到 402 `not_entitled`，以及 `jarvisAi.entitled: false`。
 3. **試用授權的計算期**：試用授權（`state: "grant_trial"`）的用量按整筆授權的有效期計算，不再按香港曆月計算。所以 `jarvisAi.periodKey` 及 `done.period.key` 的值是 `g<grantId>`（自動試用是 `gauto-trial`），不再是 `mYYYY-MM`；`jarvisAi.periodEndsAt` 是試用到期時間，不再是月底。請把 period key 當作不透明字串。`complimentary` 授權仍按月計算。
 4. **試用額度用完時的代碼**：試用授權用完時回應 402 `{"error":"trial_credit_used"}`（沒有其他欄位）。以往是 402 `cap_reached`（附 `capMicros`、`periodEndsAt`）。`complimentary` 授權用完時仍是 `cap_reached`。
 5. **收費倍數**：`billedMicros` 由成本 × 1.5 改為成本 × 2。欄位不變，只是數值較大。倍數是設定值（`multiplierBps`），不是常數，營運上可以更改；用戶端不應自行以成本推算收費，一律以伺服器回傳的 `billedMicros`、`usedMicros` 及 `capMicros` 為準。
@@ -376,12 +376,12 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 
 - 條件：已登入、從未有任何授權（已撤銷及已過期的也算有）、沒有被停用、沒有全域暫停，而且自動試用沒有關閉。
 - 授權列的 `grantId` 固定是 `auto-trial`，以「列不存在才寫入」的條件寫入，所以每名用戶一生只會成功一次；同時到達的請求只會建立一筆。列內記有 `createdBy: "auto-trial"`。
-- 額度、有效期及每日名額在設定列（見下文「JARVIS AI 營運」）的 `autoTrialCreditMicros`（預設 1000000，最多 20000000）、`autoTrialDays`（預設 30，最多 366）及 `autoTrialMaxPerDay`（預設 5，最多 1000）。`autoTrialCreditMicros` 或 `autoTrialMaxPerDay` 設為 0 即關閉自動試用。
+- 額度、有效期及每日名額在設定列（見下文「JARVIS AI 營運」）的 `autoTrialCreditMicros`（預設 0，即關閉；最多 20000000）、`autoTrialDays`（預設 30，最多 366）及 `autoTrialMaxPerDay`（預設 5，最多 1000）。`autoTrialCreditMicros` 或 `autoTrialMaxPerDay` 設為 0 即關閉自動試用。
 - 預設值只在**設定列不存在**時使用。設定列一旦存在，必須三個欄位齊備才有自動試用；缺少任何一個，自動試用即視為關閉（其他服務照常）。任何一個欄位超出範圍時，整個設定列無效，等同全域暫停。
 - 每日名額：每個香港日（00:00 起計）最多建立 `autoTrialMaxPerDay` 筆自動試用，所有用戶合計。伺服器在寫入試用之前，先對授權表內保留的計數列（`userId` 為 `#auto-trial-day`、`grantId` 為香港日期，內容是當日已計算的用戶 id）作一次條件式更新。已有任何授權列的用戶不會佔用名額；同一用戶同時到達的多個請求只佔一個名額。名額已滿時不寫入試用列，用戶得到 402 `not_entitled`。計數列不會自動刪除，每日一列。
 - 建立試用及因名額已滿而拒絕時，各記錄一行日誌（`auto_trial_created`、`auto_trial_refused`），內容只有用戶 id 的雜湊及香港日期，沒有電郵或任何內容。
-- `/me` 的自動試用在每個有 AI 代理的環境開啟；sandbox、dev 及 prod 都有 AI 代理。
-- 任何能登入的人都會得到試用：user pool 開放自行註冊，伺服器沒有測試者名單。全域每日上限及月度預算是總額的限制。
+- sandbox、dev 及 prod 的 `/me` 及代理都可以寫入自動試用，但只在該環境的設定列開啟自動試用時才會寫入；預設（沒有設定列）不會。
+- 如在設定列開啟，任何能登入的人都會得到試用：user pool 開放自行註冊，伺服器沒有測試者名單。全域每日上限及月度預算是總額的限制。
 
 ### 創辦人授權指令
 
@@ -722,7 +722,7 @@ Pro 訂閱的月度額度是 `includedMicros`，預設 12820512 微美元，即 
 
 本節是把 JARVIS AI 及增值額度部署到 dev（以 Stripe 測試卡實測）然後 prod 的次序。每一步都只部署一個 stack（`--exclusively`），只用 `jarvis-deploy` profile；所有 stack 在 `ap-southeast-1`（`cdk.json` 的 `primaryRegion`），Bedrock 模型在 `ap-northeast-1`。`npm run deploy:<env>` 會先執行 `scripts/check-bedrock-logging.sh`：`config/jarvis-ai.json` 的 `catalog` 內任何模型所在區域開啟了 Bedrock 調用記錄時拒絕部署。`deploy:prod` 對任何改動都要求在終端機確認。
 
-**次序及原因。** Data（建立 `usage`、`period`、`grants`、`config`、`credits` 五個 AI 資料表；Payment 及 AiProxy 都引用它們的 export，所以必須先部署）→ AiProxy（代理、限制表、警報、該環境的 Bedrock 預算及 kill switch）→ Payment（`/topup`、`/usage`、`/billing/history`、額度排程，並開啟 `/me` 的自動試用）。AiProxy 放在 Payment 之前：Payment 一部署，登入用戶呼叫 `/me` 即會得到 30 日的自動試用；代理未存在時，試用會白白過期。Observability stack 不含 Bedrock 預算（預算在 AiProxy stack），上線毋須部署它。
+**次序及原因。** Data（建立 `usage`、`period`、`grants`、`config`、`credits` 五個 AI 資料表；Payment 及 AiProxy 都引用它們的 export，所以必須先部署）→ AiProxy（代理、限制表、警報、該環境的 Bedrock 預算及 kill switch）→ Payment（`/topup`、`/usage`、`/billing/history`、額度排程及 `/me` 的 JARVIS AI 狀態）。AiProxy 放在 Payment 之前：Payment 一部署即開售增值額度；代理未存在時，用戶買了額度亦用不到。Observability stack 不含 Bedrock 預算（預算在 AiProxy stack），上線毋須部署它。
 
 **每個指令都要 Stripe id。** 每次合成都會建立 Payment stack，所以即使只部署 Data 或 AiProxy，亦要先匯出三個 Stripe id 及增值面額的 Price id（見上文「Stripe id 與合成」）。**其後每次部署 Payment stack 都要再提供全部四個值**，否則缺少的會被空字串取代：三個訂閱 id 缺少時合成停止，增值 id 缺少時增值即時停售。
 
@@ -762,14 +762,14 @@ caffeinate -i npm run deploy:dev -- --exclusively Jarvis-dev-Data
 npx cdk diff --profile jarvis-deploy --method template --context env=dev --exclusively Jarvis-dev-AiProxy
 caffeinate -i npm run deploy:dev -- --exclusively Jarvis-dev-AiProxy
 
-# 3. Payment：增值、用量、帳目、排程及自動試用
+# 3. Payment：增值、用量、帳目及排程
 npx cdk diff --profile jarvis-deploy --method template --context env=dev --exclusively Jarvis-dev-Payment
 caffeinate -i npm run deploy:dev -- --exclusively Jarvis-dev-Payment
 ```
 
 `Jarvis-dev-Registry` 已部署，毋須改動。部署後在電郵中確認兩個新的 SNS 訂閱（`jarvis-dev-ai-alerts` 及 `jarvis-dev-credit-alerts`），否則警報不會送達。
 
-**dev 實測（測試卡）。** 以 debug／QA 版 App 連接 dev，五個值只在指令行設定，絕不寫入 `.env`：`JARVIS_PAYMENT_API`（`Jarvis-dev-Payment` 的 `ApiBaseUrl`）、`JARVIS_COGNITO_DOMAIN`（`Jarvis-dev-Auth` 的 `UserPoolDomainUrl`）、`JARVIS_COGNITO_CLIENT_ID`（`Jarvis-dev-Auth` 的 `UserPoolClientId`）、`JARVIS_AI_PROXY_URL`（`Jarvis-dev-AiProxy` 的 `AiProxyUrl`）及 `JARVIS_ACCOUNTS_ONLY=1`。核對：登入後 `/me` 顯示自動試用；以 JARVIS AI 對話一次並有用量；以 `4242 4242 4242 4242` 購買 HK$50，餘額顯示 HK$50.00；試用（US$1 已收費）用完之前，請求先由試用支付，`GET /usage` 的 `funding_source` 可以核對；要直接測試增值額度的扣減，可先按「JARVIS AI 營運」在 dev 以 `TRIALS=off` 關閉自動試用，再以未曾登入的帳戶測試；在 Stripe 測試模式全額退款，額度被收回並出現退款通知。
+**dev 實測（測試卡）。** 以 debug／QA 版 App 連接 dev，五個值只在指令行設定，絕不寫入 `.env`：`JARVIS_PAYMENT_API`（`Jarvis-dev-Payment` 的 `ApiBaseUrl`）、`JARVIS_COGNITO_DOMAIN`（`Jarvis-dev-Auth` 的 `UserPoolDomainUrl`）、`JARVIS_COGNITO_CLIENT_ID`（`Jarvis-dev-Auth` 的 `UserPoolClientId`）、`JARVIS_AI_PROXY_URL`（`Jarvis-dev-AiProxy` 的 `AiProxyUrl`）及 `JARVIS_ACCOUNTS_ONLY=1`。核對：新帳戶登入後 `/me` 顯示 `state: "none"`（沒有自動試用），以 JARVIS AI 對話得到 402 `not_entitled`；以 `4242 4242 4242 4242` 購買 HK$50，餘額顯示 HK$50.00，對話一次後由增值額度扣減；按「JARVIS AI 營運」的「批准用戶的免費額度」以 `--env dev` 為另一個測試帳戶授出 US$20、30 日，`/me` 顯示 `state: "grant_trial"`，有授權而又有增值額度時，請求先由授權支付，`GET /usage` 的 `funding_source` 可以核對；在 Stripe 測試模式全額退款，額度被收回並出現退款通知。
 
 ### prod：部署
 
@@ -879,8 +879,8 @@ aws dynamodb get-item --profile jarvis-deploy --region ap-southeast-1 \
 # 2. 以現有列的 body 為底（列不存在時用 config/jarvis-ai.json 的完整 defaults），只修改指定的欄位，
 #    其餘欄位原樣保留，結果寫回 ai-config-item.json。指令前不加變數即不作任何修改。
 #    暫停：在指令前加 PAUSE=true；恢復：加 PAUSE=false；改上限：加 CAP=<微美元整數>（例如 CAP=5000000 即 US$5）
-#    關閉自動試用：加 TRIALS=off（把 autoTrialCreditMicros 設為 0）；重新開啟：加 TRIALS=on（三個自動試用欄位改回 defaults 的值）
-node -e 'const fs=require("fs");const row=JSON.parse(fs.readFileSync("ai-config-item.json","utf8"));const defaults=require("./config/jarvis-ai.json").defaults;const d=row?JSON.parse(row.body.S):{...defaults};if(process.env.PAUSE&&!["true","false"].includes(process.env.PAUSE))throw new Error("PAUSE must be true or false");if(process.env.PAUSE)d.globalPause=process.env.PAUSE==="true";if(process.env.CAP)d.globalDailyCapMicros=Number(process.env.CAP);if(!Number.isSafeInteger(d.globalDailyCapMicros)||d.globalDailyCapMicros<=0)throw new Error("CAP must be a positive integer");if(process.env.TRIALS&&!["on","off"].includes(process.env.TRIALS))throw new Error("TRIALS must be on or off");if(process.env.TRIALS==="off")d.autoTrialCreditMicros=0;if(process.env.TRIALS==="on")for(const k of ["autoTrialCreditMicros","autoTrialDays","autoTrialMaxPerDay"])d[k]=defaults[k];fs.writeFileSync("ai-config-item.json",JSON.stringify({config:{S:"current"},body:{S:JSON.stringify(d)}}))'
+#    關閉自動試用：加 TRIALS=off（把 autoTrialCreditMicros 設為 0）；開啟：加 TRIALS=on TRIAL_CREDIT=<微美元整數>（例如 1000000 即 US$1，最多 20000000；日數及每日名額改回 defaults 的值）
+node -e 'const fs=require("fs");const row=JSON.parse(fs.readFileSync("ai-config-item.json","utf8"));const defaults=require("./config/jarvis-ai.json").defaults;const d=row?JSON.parse(row.body.S):{...defaults};if(process.env.PAUSE&&!["true","false"].includes(process.env.PAUSE))throw new Error("PAUSE must be true or false");if(process.env.PAUSE)d.globalPause=process.env.PAUSE==="true";if(process.env.CAP)d.globalDailyCapMicros=Number(process.env.CAP);if(!Number.isSafeInteger(d.globalDailyCapMicros)||d.globalDailyCapMicros<=0)throw new Error("CAP must be a positive integer");if(process.env.TRIALS&&!["on","off"].includes(process.env.TRIALS))throw new Error("TRIALS must be on or off");if(process.env.TRIALS==="off")d.autoTrialCreditMicros=0;if(process.env.TRIALS==="on"){const c=Number(process.env.TRIAL_CREDIT);if(!/^\d+$/.test(process.env.TRIAL_CREDIT??"")||c<1||c>20000000)throw new Error("TRIALS=on needs TRIAL_CREDIT from 1 to 20000000");d.autoTrialCreditMicros=c;for(const k of ["autoTrialDays","autoTrialMaxPerDay"])d[k]=defaults[k]}fs.writeFileSync("ai-config-item.json",JSON.stringify({config:{S:"current"},body:{S:JSON.stringify(d)}}))'
 
 # 3. 整列寫入
 aws dynamodb put-item --profile jarvis-deploy --region ap-southeast-1 \
@@ -893,18 +893,26 @@ aws dynamodb put-item --profile jarvis-deploy --region ap-southeast-1 \
 
 **全域每日上限的設定。** 每個環境有自己的設定表（`jarvis-<env>-ai-config`），所以上限本來就是按環境設定的：用上面三個步驟，在第 2 步加 `CAP=<微美元整數>`。上限按香港日計算所有用戶已收費金額的合計（不是 AWS 成本；以 2 倍收費計，US$10 已收費約等於 US$5 的 Bedrock 成本），到達後該環境所有請求回應 503 `paused`，直至香港時間翌日。DECISIONS 所訂的「上限 = 有使用權的活躍用戶數 × 每名用戶每日上限」並沒有自動計算：伺服器沒有每名用戶的每日上限（`registry.json` 的 `managed.per_user_daily_cap` 只是記錄，代理不會讀取；每名用戶每日只在超過已收費 US$20 時發出警報），上限是一個固定數字，須由創辦人隨用戶數目調整。
 
-預設的 US$200 已收費（約 US$100 Bedrock 成本）是推廣的 100 名試用用戶 × `per_user_daily_cap` 的 US$2，所以正常的推廣用量不會碰到上限。按此計算：100 人平均用完 30 日的 US$20，每日約為已收費 US$67（成本約 US$33）。**真正的硬性限制是月度預算的 kill switch，不是上限**：prod 的 kill switch 在 US$300 成本（約 US$600 已收費），即使每日都到達上限，亦要約 3 日才會觸發；按平均用量則約 9 日。kill switch 觸發後該環境**所有**用戶（包括已付款的增值用戶）停用至人手卸下為止，而 100 份推廣試用全數用完合共約 US$1,000 成本，高於 US$300。所以要留意 50%、80% 的預算提示電郵：如推廣用量高於預期，先提高 prod 的預算，或以設定列調低上限（例如 `CAP=70000000`，令 kill switch 最快約 9 日才觸發），或調低推廣名額。dev 及 sandbox 使用同一預設上限，但它們的預算較低（kill switch 在 US$30 及 US$150 成本），所以在這兩個環境由預算先起作用。
+預設的 US$200 已收費（約 US$100 Bedrock 成本）等於 100 名有使用權的用戶 × `per_user_daily_cap` 的 US$2，正常用量不會碰到上限；它的作用是防止單日失控，不是控制免費額度。免費額度由創辦人逐個批准（每人 US$20 已收費、30 日，即最多約 US$10 成本），所以送出多少由批准的人數決定；增值用戶則已預付，並按 2 倍收費。**真正的硬性限制是月度預算的 kill switch**：prod 的 kill switch 在 US$300 成本（約 US$600 已收費），即使每日都到達上限，亦要約 3 日才會觸發。kill switch 觸發後該環境**所有**用戶（包括已付款的增值用戶）停用至人手卸下為止。按此，同一個月內獲批准而又全數用完的用戶如超過約 30 人（30 × US$10 = US$300），單是免費額度已足以觸發 kill switch；批准人數接近這個數目之前，先提高 prod 的預算，並留意 50%、80% 的預算提示電郵。要收緊上限，可用設定列調低（例如 `CAP=70000000`，令 kill switch 最快約 9 日才觸發）。dev 及 sandbox 使用同一預設上限，但它們的預算較低（kill switch 在 US$30 及 US$150 成本），所以在這兩個環境由預算先起作用。
 
-**關閉自動試用，改為逐個測試者人手授權。** 自動試用開啟時，任何能登入的人都可以得到試用（每日最多 `autoTrialMaxPerDay` 人）。要完全關閉：依上面三個步驟，在第 2 步的指令前加 `TRIALS=off`（即把設定列的 `autoTrialCreditMicros` 設為 0），寫入後最遲約 30 秒生效。其後新用戶得到 402 `not_entitled`，已建立的試用不受影響。然後為每位測試者人手建立授權（測試者須先登入一次，令 user pool 內有該帳戶）：
+**批准用戶的免費額度（推廣：US$20、30 日）。** 自動試用預設關閉，新用戶沒有任何免費額度，對話得到 402 `not_entitled`；他們可以購買增值額度或使用自己的 API key。免費額度只由創辦人逐個批准：用戶須先登入一次（令 user pool 內有該帳戶），然後：
 
 ```bash
 cd infra && (cd lambda/me && npm ci)
-node scripts/grant.ts create tester@example.com --type trial --usd 1 --days 30    # 顯示帳戶狀態及將寫入的列，輸入 yes 才寫入
-node scripts/grant.ts list   tester@example.com                                   # 核對
-node scripts/grant.ts revoke tester@example.com <grantId>                         # 收回
+
+# 誰申請了使用權（POST /me/ai-access-request 只在 user-meta 記下時間，不會通知任何人）；只列出 userId 及時間
+aws dynamodb scan --profile jarvis-deploy --region ap-southeast-1 --table-name jarvis-prod-user-meta \
+  --filter-expression 'attribute_exists(aiAccessRequestedAt)' --projection-expression 'userId, aiAccessRequestedAt' --output table
+
+# 批准一名用戶：US$20 已收費用量、30 日。可用電郵或上面的 userId。會先顯示帳戶狀態及將寫入的列，prod 須輸入 prod 才寫入
+node scripts/grant.ts create user@example.com --type trial --usd 20 --days 30 --env prod
+node scripts/grant.ts list   user@example.com --env prod                                # 核對
+node scripts/grant.ts revoke user@example.com <grantId> --env prod                      # 收回
 ```
 
-如只想減慢而不是關閉，可把設定列的 `autoTrialMaxPerDay` 改小（例如 1）。已得到自動試用的用戶再獲人手授權時，以最新建立的一筆為準。
+`--env` 預設是 `sandbox`，批准 prod 用戶時必須加 `--env prod`。`--usd` 是已收費美元（最多 100），`--days` 最多 366；兩者都沒有預設值，每次都要寫明。授權是硬性上限：用完或到期後回 402，不會收費。已有授權的用戶再獲授權時，以最新建立的一筆為準。申請時間在 `/me` 的 `accessRequestedAt` 回報給 App，但批准後不會自動清除；App 現時亦沒有呼叫這個路由的按鈕。
+
+**重新開啟自動試用。** 依上面三個步驟，在第 2 步的指令前加 `TRIALS=on TRIAL_CREDIT=<微美元整數>`；關閉則加 `TRIALS=off`。寫入後最遲約 30 秒生效。開啟時任何能登入的人都可以得到試用（每日最多 `autoTrialMaxPerDay` 人），所以只在確實要公開送出時使用。
 
 **GuardDuty 與 IAM Access Analyzer 不在 CDK 內，須用 CLI 在 `ap-southeast-1` 與 `ap-northeast-1` 各啟用一次**（每個 region 各自獨立；GuardDuty 未啟用時，finding 警報規則不會收到任何事件）：
 

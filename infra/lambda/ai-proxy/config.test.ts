@@ -52,7 +52,7 @@ test('subscriptionAccess ships off, is false when a stored row omits it, and mus
 });
 
 test('globalDailyCapMicros ships at US$200, takes the default when a stored row omits it, and must be a positive safe integer', () => {
-  // The launch promotion's 100 users at the registry's per-user daily cap (US$2 billed): normal promotion use never meets it.
+  // 100 entitled users at the registry's per-user daily cap (US$2 billed): normal use never meets it; the budget kill switch is the hard stop.
   assert.equal(DEFAULT_CONFIG.globalDailyCapMicros, 200_000_000);
   const { globalDailyCapMicros, ...missing } = DEFAULT_CONFIG;
   assert.equal(parseConfig(missing).globalDailyCapMicros, DEFAULT_CONFIG.globalDailyCapMicros);
@@ -79,9 +79,9 @@ test('a row built from the shipped defaults with the two runbook overrides is va
   assert.deepEqual(config.models, DEFAULT_CONFIG.models);
 });
 
-test('automatic trials ship at US$1 for 30 days, at most 5 new ones per Hong Kong day', () => {
-  assert.deepEqual([DEFAULT_CONFIG.autoTrialCreditMicros, DEFAULT_CONFIG.autoTrialDays, DEFAULT_CONFIG.autoTrialMaxPerDay], [1_000_000, 30, 5]);
-  assert.deepEqual(effectiveConfig(undefined).config, DEFAULT_CONFIG, 'only a missing row uses the shipped trial');
+test('automatic trials ship off (free credit is granted by the founder), with 30 days and 5 a day ready for a row that switches them on', () => {
+  assert.deepEqual([DEFAULT_CONFIG.autoTrialCreditMicros, DEFAULT_CONFIG.autoTrialDays, DEFAULT_CONFIG.autoTrialMaxPerDay], [0, 30, 5]);
+  assert.deepEqual(effectiveConfig(undefined).config, DEFAULT_CONFIG, 'a missing row uses the shipped config, so no env gives automatic trials');
 });
 
 test('a stored row sets the trial, and 0 turns it off', () => {
