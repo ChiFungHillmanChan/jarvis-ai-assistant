@@ -949,9 +949,10 @@ cd infra && (cd lambda/me && npm ci)
 # 待批准的申請（只讀）：有申請、而沒有有效授權的用戶，最早的先列出，每人附批准指令
 node scripts/grant.ts pending --env prod
 
-# 批准一名用戶：US$20 已收費用量、30 日（申請電郵內的指令相同，在 repo 根目錄執行）。可用電郵或 Cognito user id。
+# 批准一名用戶：US$5 已收費用量、30 日（申請電郵內的指令相同，在 repo 根目錄執行）。可用電郵或 Cognito user id。
+# 2026-12-03 創辦人決定：AWS credit 是預算時，每名獲批用戶最多 US$2.50 AWS 成本（2 倍收費）。輕度使用約可用一個月。
 # 會先顯示帳戶狀態及將寫入的列，prod 須輸入 prod 才寫入
-node scripts/grant.ts create <user-id-或電郵> --type trial --usd 20 --days 30 --env prod
+node scripts/grant.ts create <user-id-或電郵> --type trial --usd 5 --days 30 --env prod
 node scripts/grant.ts list   <user-id-或電郵> --env prod                                # 核對
 node scripts/grant.ts revoke <user-id-或電郵> <grantId> --env prod                      # 收回
 ```

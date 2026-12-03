@@ -101,8 +101,8 @@ test('a new request is recorded and emails the founder exactly the env, time, us
         'Cognito user id：u1',
         '電郵：a@example.com',
         '',
-        '批准（US$20 已收費用量、30 日），在 repo 根目錄執行：',
-        'node infra/scripts/grant.ts create u1 --type trial --usd 20 --days 30 --env prod',
+        '批准（US$5 已收費用量、30 日），在 repo 根目錄執行：',
+        'node infra/scripts/grant.ts create u1 --type trial --usd 5 --days 30 --env prod',
       ].join('\n'),
     },
   }]);
@@ -179,8 +179,8 @@ test('a user who already has an in-date grant is still announced (they may have 
     '電郵：a@example.com',
     '注意：此用戶已有有效額度（trial，至 2999-01-01T00:00:00.000Z），可能已用完；新批出的額度會取代它。',
     '',
-    '批准（US$20 已收費用量、30 日），在 repo 根目錄執行：',
-    'node infra/scripts/grant.ts create u1 --type trial --usd 20 --days 30 --env prod',
+    '批准（US$5 已收費用量、30 日），在 repo 根目錄執行：',
+    'node infra/scripts/grant.ts create u1 --type trial --usd 5 --days 30 --env prod',
   ].join('\n'));
 });
 

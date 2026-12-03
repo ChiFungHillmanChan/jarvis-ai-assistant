@@ -252,9 +252,9 @@ export async function run(args: Args, io: Io): Promise<number> {
   return 0;
 }
 
-/** The approve command for one user: US$20 of billed usage for 30 days (the same one the access-request email gives). */
+/** The approve command for one user: US$5 of billed usage for 30 days (the same one the access-request email gives). */
 export const approveCommand = (env: string, userId: string): string =>
-  `node infra/scripts/grant.ts create ${userId} --type trial --usd 20 --days 30 --env ${env}`;
+  `node infra/scripts/grant.ts create ${userId} --type trial --usd 5 --days 30 --env ${env}`;
 
 /**
  * Read-only: users who asked for access and have no active grant made since, oldest request first, each with its
