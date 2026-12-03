@@ -216,8 +216,13 @@ export function featureLines(credit: JarvisAiCredit, text: Text): { feature: str
 
 /** What paid for one request. */
 export function fundingLabel(row: UsageRow, text: Text): string {
-  // Its credit was refunded before it finished: the cost is owed, not paid.
-  if (row.debt_usd_micros > 0) return text('Recorded as an amount owing', '已記為欠款');
+  // Its credit was refunded before it finished: that part of the cost is owed, not paid. Whether any of it was
+  // paid is read from which figures are above zero; nothing is added up.
+  if (row.debt_usd_micros > 0) {
+    return row.allowance_usd_micros > 0 || row.topup_usd_micros > 0
+      ? text('Includes an amount owing', '包括欠款')
+      : text('Recorded as an amount owing', '已記為欠款');
+  }
   switch (row.funding_source) {
     case 'allowance': return text('Allowance', '本期額度');
     case 'topup': return text('Top-up credit', '增值額度');

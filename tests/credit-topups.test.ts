@@ -241,8 +241,11 @@ test('this period by feature, and what one request reads as', () => {
   assert.deepEqual(paid({ funding_source: 'topup' }), ['Top-up credit', '增值額度']);
   assert.deepEqual(paid({ funding_source: 'none' }), ['Not taken from your credit', '沒有從你的額度扣除']);
   assert.deepEqual(paid({ funding_source: 'gift' }), ['–', '–'], 'a source this version does not know');
-  // Its credit was refunded before it finished: the cost is owed.
-  assert.deepEqual(paid({ funding_source: 'topup', debt_usd_micros: 790 }), ['Recorded as an amount owing', '已記為欠款']);
+  // Its credit was refunded before it finished: the cost is owed. All of it, or only part of it beside credit that paid.
+  assert.deepEqual(paid({ funding_source: 'topup', allowance_usd_micros: 0, topup_usd_micros: 0, debt_usd_micros: 790 }), ['Recorded as an amount owing', '已記為欠款']);
+  assert.deepEqual(paid({ funding_source: 'topup', allowance_usd_micros: 0, topup_usd_micros: 500, debt_usd_micros: 290 }), ['Includes an amount owing', '包括欠款']);
+  assert.deepEqual(paid({ funding_source: 'mixed', allowance_usd_micros: 300, topup_usd_micros: 0, debt_usd_micros: 790 }), ['Includes an amount owing', '包括欠款']);
+  assert.deepEqual(paid({ funding_source: 'mixed', allowance_usd_micros: 300, topup_usd_micros: 400, debt_usd_micros: 390 }), ['Includes an amount owing', '包括欠款']);
   assert.equal(usd(0), 'US$0');
   assert.equal(usd(-5), 'US$0');
 });
