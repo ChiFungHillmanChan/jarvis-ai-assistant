@@ -39,7 +39,8 @@ export interface Figure { key: 'balance' | 'allowance' | 'debt'; label: string; 
 /**
  * The figures at the top: the top-up balance, the allowance, and an amount
  * owing when there is one. Each is there only when the server reported it,
- * so a server without top-ups shows the allowance alone, as before.
+ * so a server without top-ups shows the allowance alone, as before. The
+ * allowance is shown only when it is the limit the server stops at.
  */
 export function creditFigures(credit: JarvisAiCredit, locale: UiLocale, text: Text): Figure[] {
   const figures: Figure[] = [];
@@ -52,7 +53,9 @@ export function creditFigures(credit: JarvisAiCredit, locale: UiLocale, text: Te
     });
   }
   const allowance = credit.allowance;
-  if (allowance && allowance.included_usd_micros > 0) {
+  // With a limit of its own for this account the server stops at that limit, not at the allowance: the
+  // allowance's figures would say more is left than may be used, so only the credit line's limit is said.
+  if (allowance && allowance.included_usd_micros > 0 && allowance.included_usd_micros === credit.cap_micros) {
     const left = allowance.included_usd_micros - allowance.used_usd_micros;
     const inHkd = allowanceHkd(credit);
     const used = inHkd ? hkd(inHkd.used) : usd(allowance.used_usd_micros);

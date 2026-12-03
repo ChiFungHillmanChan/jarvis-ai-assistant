@@ -105,6 +105,18 @@ test('the figures: the allowance and the amount owing in the server\'s HK$, or i
   const partly = creditFigures({ ...withHkd, allowance: { ...withHkd.allowance!, used_hkd: undefined } }, 'en', en)[1];
   assert.doesNotMatch(partly.value + partly.hint, /HK\$/);
 
+  // A limit set for this account alone (the server's capMicros differs from the allowance): the server stops at
+  // that limit, so the allowance's figures would overstate what is left. No allowance tile; the credit line says the limit.
+  for (const cap of [5_000_000, 25_000_000]) {
+    const override: JarvisAiCredit = { ...withHkd, cap_micros: cap };
+    assert.deepEqual(creditFigures(override, 'en', en).map(figure => figure.key), ['balance'], `${cap}`);
+    assert.deepEqual(creditFigures({ ...before, cap_micros: cap }, 'en', en).map(figure => figure.key), ['balance'], `${cap}`);
+    assert.doesNotMatch(creditLine(override, en), /HK\$(156\.00|123\.24|32\.76)/, `${cap}`);
+  }
+  assert.match(creditLine({ ...withHkd, cap_micros: 5_000_000, used_micros: 250_000 }, en), /^US\$4\.75 of US\$5\.00 JARVIS AI credit left\./);
+  // The allowance and the limit are the same: the tile as before.
+  assert.deepEqual(creditFigures(withHkd, 'en', en).map(figure => figure.key), ['balance', 'allowance']);
+
   // The amount owing is the top-level figure, which the server rounds up: the least a top-up must be to clear it.
   const owing: JarvisAiCredit = { ...withHkd, entitled: false, state: 'debt', debt_usd_micros: 1_282_051, debt_hkd: '10.01' };
   assert.equal(creditFigures(owing, 'en', en).at(-1)?.value, 'HK$10.01');
