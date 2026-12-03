@@ -71,8 +71,17 @@ pub struct UsageRow {
     pub estimated: bool,
 }
 
+/// A page's rows, read one at a time: a row of a shape not expected is left
+/// out and the others are shown. A page whose `items` is not a list is no
+/// page at all.
+fn readable_rows<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(deserializer: D) -> Result<Vec<T>, D::Error> {
+    let items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect())
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct UsagePage {
+    #[serde(deserialize_with = "readable_rows")]
     pub items: Vec<UsageRow>,
     /// None on the last page.
     pub next_cursor: Option<String>,
@@ -85,13 +94,16 @@ pub struct HistoryRow {
     #[serde(rename(deserialize = "type"))]
     pub kind: String,
     pub at: String,
-    /// The server's own string ("50.00"); None where no HK$ figure applies.
+    /// The server's own string ("50.00"); None where no HK$ figure applies,
+    /// and when it is not a string: the row is still read.
+    #[serde(default, deserialize_with = "crate::auth::cognito::lenient")]
     pub hkd: Option<String>,
     pub usd_micros: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct HistoryPage {
+    #[serde(deserialize_with = "readable_rows")]
     pub items: Vec<HistoryRow>,
     pub next_cursor: Option<String>,
 }
@@ -224,6 +236,8 @@ mod tests {
             "input_tokens": 1000, "output_tokens": 500, "billed_usd_micros": 1090, "billed_hkd": "0.01", "status": "ok",
             "funding_source": "mixed", "allowance_usd_micros": 300, "topup_usd_micros": 790, "debt_usd_micros": 0, "estimated": false
         });
+        let mut row_3 = row.clone();
+        row_3["request_id"] = json!("req-3");
         let server = serve(vec![
             Reply::json(200, json!({ "items": [row], "next_cursor": "eyJ0IjoiMjAyNi0xMi0wMiJ9+/=" })),
             // A row from before the server reported what is owed, or an HK$ amount: read, with nothing owed and no HK$ figure.
@@ -232,7 +246,9 @@ mod tests {
                 "billed_usd_micros": 5, "status": "error", "funding_source": "topup", "allowance_usd_micros": 0, "topup_usd_micros": 5, "estimated": true
             }], "next_cursor": null })),
             Reply::json(500, json!({ "error": "history_unavailable" })),
-            Reply::json(200, json!({ "items": [{ "request_id": "req-2" }], "next_cursor": null })),
+            // One row of a shape not expected among readable ones: that row is left out, never the page.
+            Reply::json(200, json!({ "items": [row, { "request_id": "req-2" }, { "request_id": "req-3", "model": null }, 7, row_3], "next_cursor": "c3" })),
+            Reply::json(200, json!({ "items": { "request_id": "req-1" }, "next_cursor": null })),
         ])
         .await;
         let session = CognitoSession::signed_in_for_tests(&server.base);
@@ -247,7 +263,10 @@ mod tests {
         let last = usage_page(first.next_cursor.clone(), &session, generation).await.unwrap();
         assert_eq!((last.items.len(), last.items[0].debt_usd_micros, last.items[0].billed_hkd.clone(), last.items[0].estimated, last.next_cursor), (1, 0, None, true, None), "the last page");
         assert_eq!(usage_page(None, &session, generation).await.unwrap_err(), CreditError::Failed);
-        assert_eq!(usage_page(None, &session, generation).await.unwrap_err(), CreditError::Failed, "a row of a shape not expected is not shown as zeros");
+        let mixed = usage_page(None, &session, generation).await.unwrap();
+        assert_eq!(mixed.items.iter().map(|row| row.request_id.as_str()).collect::<Vec<_>>(), ["req-1", "req-3"], "a row of a shape not expected is left out, not shown as zeros");
+        assert_eq!(mixed.next_cursor.as_deref(), Some("c3"), "and the list goes on");
+        assert_eq!(usage_page(None, &session, generation).await.unwrap_err(), CreditError::Failed, "a page whose items are not a list");
 
         let seen = server.seen();
         assert_eq!((seen[0].method.as_str(), seen[0].path.as_str(), seen[0].header("authorization")), ("GET", "/usage?limit=20", Some("Bearer live")));
@@ -264,6 +283,13 @@ mod tests {
                 { "type": "purchase", "at": "2026-12-01T04:00:00.000Z", "lot_id": "cs_test_a", "hkd": "50.00", "usd_micros": 6_410_256, "reference": "cs_test_a" },
             ], "next_cursor": "page-2" })),
             Reply::json(200, json!({ "items": [], "next_cursor": null })),
+            // A row of a shape not expected among readable ones, and an HK$ amount that is not a string.
+            Reply::json(200, json!({ "items": [
+                { "type": "purchase", "at": "2026-12-01T04:00:00.000Z", "lot_id": "cs_test_a", "hkd": "50.00", "usd_micros": 6_410_256, "reference": "cs_test_a" },
+                { "type": "expiry", "usd_micros": "525641" },
+                "refund",
+                { "type": "refund", "at": "2026-12-02T04:00:00.000Z", "lot_id": "cs_test_a", "hkd": 20, "usd_micros": 2_564_102, "reference": "re_test_1" },
+            ], "next_cursor": null })),
         ])
         .await;
         let session = CognitoSession::signed_in_for_tests(&server.base);
@@ -275,6 +301,8 @@ mod tests {
         let sent = serde_json::to_value(&first).unwrap();
         assert_eq!(sent["items"][0], json!({ "kind": "refund", "at": "2026-12-02T04:00:00.000Z", "hkd": "20.00", "usd_micros": 2_564_102 }));
         assert_eq!(history_page(first.next_cursor, &session, generation).await.unwrap().next_cursor, None);
+        let mixed = history_page(None, &session, generation).await.unwrap();
+        assert_eq!(mixed.items.iter().map(|row| (row.kind.as_str(), row.hkd.as_deref(), row.usd_micros)).collect::<Vec<_>>(), [("purchase", Some("50.00"), 6_410_256), ("refund", None, 2_564_102)], "the unreadable rows are left out; an HK$ amount that is not a string costs only itself");
         let seen = server.seen();
         assert_eq!((seen[0].method.as_str(), seen[0].path.as_str()), ("GET", "/billing/history"));
         assert_eq!(seen[1].path, "/billing/history?cursor=page-2");
