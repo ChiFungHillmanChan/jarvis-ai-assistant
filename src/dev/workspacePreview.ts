@@ -2,62 +2,70 @@
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import type { ChatMessage } from '../lib/types';
+import { getUiLocale } from '../i18n';
+import { version as appVersion } from '../../package.json';
+import {
+  BRIEF_SUMMARY, JOBS, MAIL, OTHER_ANSWER, SPOKEN_REQUEST, TASKS, briefText, calendarAnswer, cancelAnswer, classify, createAnswer, draftReply,
+  eventsOn, inboxAnswer, interpretSchedule, localAt, moveAnswer, pick, runResult, sampleEvents, shiftDay, stamp, type Pair, type SampleEvent,
+} from './previewScript';
 export function installWorkspacePreview() {
   mockWindows('main');
   const saved = JSON.parse(localStorage.getItem('jarvis-workspace-preview') || '{}') as Record<string, string>;
   const conversations: Record<string, ChatMessage[]> = JSON.parse(localStorage.getItem('jarvis-preview-conversations') || '{}');
   const now = new Date(); const day = now.toISOString().slice(0, 10);
+  // Sample text follows the interface language at the moment it is read (src/dev/previewScript.ts).
+  const locale = getUiLocale;
+  const tr = (pair: Pair) => pick(locale(), pair);
+  const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
   const mailSettings = { processing_mode: 'local', local_model: 'qwen3:8b', bedrock_model: '', openai_model: '' };
   const accounts = [{ id: 'sample-account', email: 'alex@example.com', connected: true, message_count: 4, last_synced: now.toISOString(), next_page_token: null, calendar: true }];
   const groups = [{ id: 1, name: 'Customer follow-ups', instructions: 'Summarize the decisions and follow-ups.', message_count: 2 }];
-  const shift = (days: number) => { const d = new Date(now); d.setDate(d.getDate() + days); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  const shift = (days: number) => shiftDay(now, days);
   // Synthetic mail with the triage shape the backend returns (mail/triage.rs).
-  const samples: [string, string, string, string, number, boolean, string | null, string | null][] = [
-    ['September project review', 'Sam Taylor <sam@example.com>', 'work', 'Sam 需要你今天確認檢討時間表，並就建議書提出意見。', 2.4, true, shift(0), 'Could we confirm the review timeline today?'],
-    ['Proposal: next steps', 'Jordan Lee <jordan@example.com>', 'work', 'Jordan 已附上建議書，等待你回覆是否同意報價。', 2.1, true, null, 'Please let me know if the quote works for you.'],
-    ['Interview invitation: Product Engineer', 'Talent Team <talent@acme.example>', 'jobs', '邀請你於下週二下午 3 時進行 45 分鐘視像面試，請確認時段。', 2.6, true, shift(4), 'Tuesday at 3:00 PM'],
-    ['Your invoice INV-2041 is due', 'Billing <billing@cloud.example>', 'finance', '雲端服務帳單 US$48.00 將於下月 1 日到期，會自動扣款。', 1.2, false, null, null],
-    ['Booking confirmed: Leeds to Manchester', 'Rail Tickets <tickets@rail.example>', 'schedule', '已確認下週一 12:15 由 Leeds 前往 Manchester 的車票。', 1.4, false, shift(6), 'Outbound Monday 12:15 Leeds to Manchester'],
-    ['New sign-in to your account', 'Security <no-reply@service.example>', 'account', null as unknown as string, 0.8, false, null, null],
-    ['Weekly product update', 'Product News <news@startup.example>', 'promotions', null as unknown as string, 0.2, false, null, null],
-    ['晚飯時間', 'Mum <mum@example.hk>', 'personal', '媽媽問你星期日是否回家吃晚飯。', 1.7, true, null, '星期日返唔返嚟食飯？'],
-  ];
-  const messages = samples.map(([subject, sender, category, summary, importance, attention, due], index) => ({ id: index + 1, account_id: 'sample-account', account_email: 'alex@example.com', provider_id: `sample${index}`, thread_id: null, subject, sender, snippet: 'Here are the details for our next review. Please check the timeline and proposed next steps.', body: `Hi Alex,\n\nHere are the details for our next review. The proposal is ready for your feedback.\n\nCould we review the timeline on Friday?\n\nThanks,\nSam`, is_read: index > 2, is_inbox: true, received_at: new Date(now.getTime() - index * 5 * 3600_000).toISOString(), attachments: index === 0 ? [{ filename: 'Review timeline.pdf', mime_type: 'application/pdf', size: 184320 }] : index === 1 ? [] : null, next_due: due, triage: { category, category_confidence: index === 3 ? 0.42 : 0.86, needs_reply: attention ? 0.9 : 0.05, action_required: attention ? 0.85 : 0.2, has_date: due ? 0.9 : 0.1, importance, sent_by_owner: false, attention, summary: summary || null, decided_by: index === 3 ? 'luna' : 'jev' } }));
-  let mailItems = samples.flatMap(([subject, sender, , , , , due, evidence], index) => evidence ? [{ id: index + 1, message_id: index + 1, kind: index === 1 || index === 7 ? 'reply' : index === 4 ? 'event' : index === 2 ? 'event' : 'deadline', title: index === 0 ? '確認檢討時間表' : index === 1 ? '回覆報價' : index === 2 ? '產品工程師面試' : index === 4 ? '乘火車前往 Manchester' : '回覆媽媽', due_date: due, due_time: index === 2 ? '15:00' : index === 4 ? '12:15' : null, end_time: index === 2 ? '15:45' : null, location: null, evidence, evidence_verified: index !== 2, status: 'open', remind_at: null as string | null, reminded_at: null, calendar_event_id: null as string | null, subject, sender, superseded_by: null as number | null }] : []);
+  const messages = MAIL.map(({ subject, sender, category, summary, importance, attention, dueDays }, index) => ({ id: index + 1, account_id: 'sample-account', account_email: 'alex@example.com', provider_id: `sample${index}`, thread_id: null, subject, sender, snippet: 'Here are the details for our next review. Please check the timeline and proposed next steps.', body: `Hi Alex,\n\nHere are the details for our next review. The proposal is ready for your feedback.\n\nCould we review the timeline on Friday?\n\nThanks,\nSam`, is_read: index > 2, is_inbox: true, received_at: new Date(now.getTime() - index * 5 * 3600_000).toISOString(), attachments: index === 0 ? [{ filename: 'Review timeline.pdf', mime_type: 'application/pdf', size: 184320 }] : index === 1 ? [] : null, next_due: dueDays === null ? null : shift(dueDays), summary_i18n: summary, triage: { category, category_confidence: index === 3 ? 0.42 : 0.86, needs_reply: attention ? 0.9 : 0.05, action_required: attention ? 0.85 : 0.2, has_date: dueDays !== null ? 0.9 : 0.1, importance, sent_by_owner: false, attention, summary: null as string | null, decided_by: index === 3 ? 'luna' : 'jev' } }));
+  const localMessage = (m: typeof messages[number]) => ({ ...m, triage: { ...m.triage, summary: m.summary_i18n && tr(m.summary_i18n) } });
+  let mailItems = MAIL.flatMap(({ subject, sender, dueDays, evidence, followUp }, index) => followUp && evidence ? [{ id: index + 1, message_id: index + 1, kind: followUp.kind, title_i18n: followUp.title, title: '', due_date: dueDays === null ? null : shift(dueDays), due_time: followUp.time, end_time: followUp.end, location: null, evidence, evidence_verified: index !== 2, status: 'open', remind_at: null as string | null, reminded_at: null, calendar_event_id: null as string | null, subject, sender, superseded_by: null as number | null }] : []);
+  const localItem = (i: typeof mailItems[number]) => ({ ...i, title: tr(i.title_i18n) });
   let triageEnabled = true;
-  const triageStatus = () => ({ enabled: triageEnabled, typesafe_key: true, openai_key: true, chosen_ai: "OpenAI", untriaged: 3, attention: messages.filter(m => m.triage.attention).length, open_items: mailItems.filter(i => i.status === 'open').length, categories: ['work', 'jobs', 'finance', 'schedule', 'account', 'personal', 'promotions'].map(c => [c, messages.filter(m => m.triage.category === c).length]) });
-  let tasks = [['Reply to the proposal', -1], ['Send the review notes', 0], ['Confirm Friday planning', 2], ['Quarterly review', 10]].map(([title, days], index) => ({ id: index + 1, title: title as string, description: null, deadline: shift(days as number), priority: 1, status: 'pending', source: 'manual', created_at: null }));
-  const events = [{ id: 1, google_id: 'sample-event', summary: 'Customer onboarding review', description: 'Review the rollout plan and answer open questions.', location: 'Meeting room 2', start_time: day + 'T14:00:00Z', end_time: day + 'T14:45:00Z', attendees: '', status: 'confirmed', account: null }];
-  // A realistic week around today for the Calendar views: overlaps, all-day, multi-day and cross-midnight.
-  const localIso = (days: number, hour: number, minute = 0) => { const d = new Date(now); d.setDate(d.getDate() + days); d.setHours(hour, minute, 0, 0); return d.toISOString(); };
-  const weekEvents = ([
-    [-2, 9, 0, 10, 0, 'Team standup'], [-1, 10, 0, 11, 30, 'Investor prep'], [-1, 10, 30, 11, 0, 'Call with Jordan'], [0, 9, 30, 10, 0, 'Standup'],
-    [0, 11, 0, 12, 30, 'Evoke pilot check-in'], [0, 16, 0, 17, 0, 'HKSTP mentor session'], [1, 13, 0, 14, 0, 'Lunch with Sam'], [2, 22, 0, 25, 30, 'Overnight deploy'],
-    [3, 15, 0, 16, 30, 'Design review'], [5, 10, 0, 11, 0, 'Weekly planning'],
-  ] as [number, number, number, number, number, string][]).map(([days, h1, m1, h2, m2, summary], index) => ({ id: 100 + index, google_id: `sample-week-${index}`, summary, description: null, location: index === 4 ? 'Cyberport' : null, start_time: localIso(days, h1, m1), end_time: localIso(days, h2, m2), attendees: '', status: 'confirmed', account: null }));
-  weekEvents.push({ id: 120, google_id: 'sample-allday', summary: 'Public holiday', description: null, location: null, start_time: shift(1), end_time: shift(2), attendees: '', status: 'confirmed', account: null });
-  weekEvents.push({ id: 121, google_id: 'sample-trip', summary: 'Trip to Shenzhen', description: null, location: null, start_time: shift(-3), end_time: shift(0), attendees: '', status: 'confirmed', account: null });
+  const triageStatus = () => ({ enabled: triageEnabled, typesafe_key: true, openai_key: true, chosen_ai: homeNeedsAi ? null : currentAiValue?.label ?? null, untriaged: 3, attention: messages.filter(m => m.triage.attention).length, open_items: mailItems.filter(i => i.status === 'open').length, categories: ['work', 'jobs', 'finance', 'schedule', 'account', 'personal', 'promotions'].map(c => [c, messages.filter(m => m.triage.category === c).length]) });
+  let tasks = TASKS.map(([title, days], index) => ({ id: index + 1, title_i18n: title, deadline: shift(days), priority: 1, status: 'pending', source: 'manual', created_at: null }));
+  const localTasks = () => tasks.map(({ title_i18n, ...t }) => ({ ...t, title: tr(title_i18n), description: null }));
+  // Events added in this page (New event, or by asking the assistant) keep the title they were given.
+  const added: SampleEvent[] = [];
+  let lastAdded: SampleEvent | null = null;
+  const allEvents = () => [...sampleEvents(now, locale()), ...added];
+  const addEvent = (summary: string, start_time: string, end_time: string, description: string | null = null) => {
+    const id = 500 + added.length;
+    const event: SampleEvent = { id, google_id: `preview-event-${id}`, summary, description, location: null, start_time, end_time, attendees: '', status: 'confirmed', account: null };
+    added.push(event); return event;
+  };
   const github = [{ id: 1, title: 'Improve onboarding checklist', repo: 'example/workspace', number: 42, state: 'open', item_type: 'issue', url: 'https://github.com/example/workspace/issues/42', updated_at: now.toISOString() }];
   const notes = [{ id: 1, notion_id: '12345678901234567890123456789012ab', title: 'Customer onboarding playbook', url: 'https://www.notion.so/12345678901234567890123456789012ab', parent_type: 'workspace', last_edited: now.toISOString() }];
-  const jobs = [{ id: 1, name: 'Morning briefing', schedule: '0 0 9 * * MON-FRI', action_type: 'briefing', status: 'active', last_run: day + ' 09:00:00', next_run: null, description: 'Review my calendar every weekday at 9 am.' }, { id: 2, name: 'Weekly project review', schedule: '0 0 16 * * FRI', action_type: 'summary', status: 'paused', last_run: null, next_run: null, description: 'Summarize project progress on Friday.' }];
-  const runs = [{ id: 1, job_id: 1, started_at: day + ' 09:00:00', finished_at: day + ' 09:00:12', status: 'success', result: 'Your calendar has one customer review today.\n\nPrepare the rollout plan before the meeting.', error: null }];
+  // Automations run one of the real job types; the sample ones read in the interface language.
+  type Job = { id: number; name: string; schedule: string; action_type: string; status: string; last_run: string | null; next_run: null; description: string; i18n?: { name: Pair; description: Pair } };
+  const jobs: Job[] = JOBS.map(({ name, description, ...job }) => ({ ...job, name: name[0], description: description[0], last_run: job.status === 'active' ? day + ' 09:00:00' : null, next_run: null, i18n: { name, description } }));
+  const localJob = ({ i18n, ...job }: Job) => i18n ? { ...job, name: tr(i18n.name), description: tr(i18n.description) } : job;
+  const runs = [{ id: 1, job_id: 1, started_at: day + ' 09:00:00', finished_at: day + ' 09:00:12', status: 'success', result: runResult('email_sync'), error: null as string | null, trigger: 'scheduled', slot: null }];
   let wakeOn = false;
   // Home (Task 17). Add &home-needs-google or &home-needs-ai to the URL for the setup card.
   const homeFlags = new URLSearchParams(location.search);
   const homeNeedsGoogle = homeFlags.has('home-needs-google'), homeNeedsAi = homeFlags.has('home-needs-ai');
   // Add &first-run to the URL for the quick setup, with no AI chosen yet.
   const firstRun = homeFlags.has('first-run');
+  let onboarded = !firstRun;
+  // Add &ai=jarvis to start signed in with JARVIS AI already in use (and its sample credit), instead of OpenAI.
+  const startWithJarvisAi = homeFlags.get('ai') === 'jarvis';
   // Add &jarvis for the JARVIS AI option, where the sign-in and its test succeed; &jarvis=refused for an
   // account the service refuses, &jarvis=unavailable for one it has nothing for, &jarvis=unfinished for a
   // sign-in the browser never finishes, &jarvis=expired for someone signed in whose session the service no
   // longer accepts. Cancel sign-in ends the wait. No server is asked. &jarvis=credit is someone signed in
   // with sample credit (an allowance partly used, two top-ups, a notice), for Settings, Usage; its top-up
-  // buttons reach no service.
-  const jarvisAi = homeFlags.get('jarvis');
+  // buttons open no payment page.
+  const jarvisAi = homeFlags.get('jarvis') ?? (startWithJarvisAi ? '' : null);
   let jarvisAiExpired = jarvisAi === 'expired';
-  let jarvisAiSignedIn = jarvisAiExpired || jarvisAi === 'credit';
+  let jarvisAiSignedIn = jarvisAiExpired || jarvisAi === 'credit' || startWithJarvisAi;
   const at = (days: number) => `${shift(days)}T04:00:00.000Z`;
-  const jarvisAiCredit = jarvisAi !== 'credit' ? null : {
+  const jarvisAiCredit = jarvisAi !== 'credit' && !startWithJarvisAi ? null : {
     entitled: true, state: 'complimentary', used_micros: 15_800_000, cap_micros: 20_000_000, paused: false, period_ends_at: at(20),
     balance: { usd_micros: 8_102_564, hkd: '63.20' },
     allowance: { included_usd_micros: 20_000_000, used_usd_micros: 15_800_000, resets_at: at(20), hkd_rate: '7.8000', included_hkd: '156.00', used_hkd: '123.24', remaining_hkd: '32.76' },
@@ -72,15 +80,36 @@ export function installWorkspacePreview() {
   // A refused test request as the backend sends it (ai/failure.rs): its sentence in the interface language.
   const jarvisAiRefused = (code: string, en: string, zh: string) => JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code, provider_reason: null, message: saved.ui_locale === 'zh-HK' ? zh : en } } });
   let endSignIn: (() => void) | null = null;
-  const localDay = (iso: string) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
-  const homeBrief = { date: shift(0), shown_at: day + ' 08:30:00', trigger: 'scheduled', local: [now.toDateString(), 'Meetings: 4 today', '  09:30　Standup', '  11:00　Evoke pilot check-in', 'Tasks: 1 overdue, 1 due today', 'Mail: 3 unread'].join('\n'), summary: 'Four meetings today. **Reply to Jordan about the quote** before the onboarding review.', summary_pending: false, summary_error: null };
+  // The home page's briefing, as scheduler/scheduled_briefing.rs writes it, from the sample day.
+  const homeBrief = () => {
+    const today = shift(0), list = localTasks().filter(t => t.status === 'pending');
+    const local = briefText(locale(), now, eventsOn(allEvents(), today), list.filter(t => t.deadline < today).map(t => t.title), list.filter(t => t.deadline === today).map(t => t.title), 3);
+    return { date: today, shown_at: day + ' 08:30:00', trigger: 'scheduled', local, summary: tr(BRIEF_SUMMARY), summary_pending: false, summary_error: null };
+  };
   // Settings > Voice (Task 14). Nothing is spoken or downloaded.
   const voiceSettings: Record<string, unknown> = { enabled: true, tts_voice: 'Samantha', tts_voice_yue: 'Sinji', tts_rate: 200, tts_enabled: true, keep_recordings: true };
   const voiceFields: Record<string, string> = { tts_voice: 'tts_voice', tts_voice_yue: 'tts_voice_yue', tts_enabled: 'tts_enabled', tts_rate: 'tts_rate', keep_voice_recordings: 'keep_recordings' };
+  // "Reading the reply aloud": the time a spoken reply would take, with no sound. Esc (stop_speaking) ends it.
+  let endSpeech: (() => void) | null = null;
+  const speak = async (scope: Record<string, unknown>) => {
+    if (!voiceSettings.tts_enabled) return;
+    await emit('chat-state', { ...scope, state: 'speaking' });
+    await new Promise<void>(done => { const wait = setTimeout(done, 3500); endSpeech = () => { clearTimeout(wait); done(); }; });
+    endSpeech = null;
+  };
+  // An action that waits for the user's click, as src-tauri/src/tool_approval.rs asks for it. No answer in two minutes means no.
+  const approvals = new Map<string, (approved: boolean) => void>();
+  const askApproval = (tool_name: string, detail: string, session_id: string) => new Promise<boolean>(resolve => {
+    const approval_id = crypto.randomUUID();
+    const expire = setTimeout(() => { approvals.delete(approval_id); void emit('tool-approval-closed', { approval_id }); resolve(false); }, 120_000);
+    approvals.set(approval_id, approved => { clearTimeout(expire); resolve(approved); });
+    void emit('tool-approval-request', { approval_id, tool_name, detail, status: null, session_id });
+  });
+  const saveConversations = () => localStorage.setItem('jarvis-preview-conversations', JSON.stringify(conversations));
   let openAtLogin = false, keepAwake = false;
   let briefing = { enabled: false, time: '08:30', voice: true, speech_enabled: false };
-  // Settings > Connections, Privacy and data, Setup guide and About (Task 7).
-  let consents = [{ provider: 'openai', base_url: '', label: 'OpenAI', terms: 'needs_billing_confirmation', terms_now: 'needs_billing_confirmation', registry_version: 7, consented_at: day + 'T09:00:00Z', holds: true }];
+  // Settings > Connections, Privacy and data, Setup guide and About (Task 7). JARVIS AI asks for no consent (registry data_terms "safe").
+  let consents = startWithJarvisAi ? [] : [{ provider: 'openai', base_url: '', label: 'OpenAI', terms: 'needs_billing_confirmation', terms_now: 'needs_billing_confirmation', registry_version: 7, consented_at: day + 'T09:00:00Z', holds: true }];
   const integrations: Record<string, { status: string; identity: string | null; method: string | null; message: string | null; oauth_ready?: boolean }> = {
     notion: { status: 'connected', identity: 'Alex workspace', method: 'mcp', message: null },
     github: { status: 'not_connected', identity: null, method: null, message: null, oauth_ready: true },
@@ -93,7 +122,7 @@ export function installWorkspacePreview() {
   const catalog = {
     defaults: { openai: 'sample-luna', claude: 'sample-haiku', gemini_flash: 'sample-flash', gemini_pro: '', gemini_mail_sort: 'sample-lite', bedrock: '', whisper: 'sample-whisper' },
     cloud: [sampleModel('gemini', 'sample-lite', 'Gemini Flash-Lite (sample)', 0.25, 1.5), sampleModel('gemini', 'sample-flash', 'Gemini Flash (sample)', 0.75, 3.75), sampleModel('gemini', 'sample-smart', 'Gemini Smart (sample)', 1.5, 7.5), sampleModel('gemini', 'sample-pro', 'Gemini Pro (sample)', 2, 12), sampleModel('openai', 'sample-luna', 'GPT Luna (sample)', 0.1, 0.5), sampleModel('claude', 'sample-haiku', 'Claude Haiku (sample)', 0.1, 0.5)],
-    local: [], registry: { version: 7, issued_at: day + 'T00:00:00Z', source: 'bundled' }, registry_updates: false, app_version: '0.5.13 (preview)',
+    local: [], registry: { version: 7, issued_at: day + 'T00:00:00Z', source: 'bundled' }, registry_updates: false, app_version: appVersion,
     presets: [{ id: 'sample_primary', label: { en: 'Gemini (sample preset)', 'zh-HK': 'Gemini（示範預設）' } }, { id: 'sample_local', label: { en: 'Local first (sample preset)', 'zh-HK': '本機優先（示範預設）' } }], default_preset: 'sample_primary',
     setup: [sampleSetup('ollama', 'Ollama', 'required', null), sampleSetup('openai', 'OpenAI', 'optional', 'https://platform.openai.com/api-keys'), sampleSetup('gemini', 'Google Gemini', 'optional', 'https://aistudio.google.com/apikey'), sampleSetup('claude', 'Anthropic Claude', 'optional', 'https://console.anthropic.com/settings/keys'), sampleSetup('kimi', 'Kimi', 'required', null), sampleSetup('qwen', 'Qwen', 'required', null), sampleSetup('openai_compat', 'Other service', 'required', null)],
     compatible: [
@@ -106,7 +135,7 @@ export function installWorkspacePreview() {
   let endpoints = [{ id: 'sample-ollama', name: 'Ollama', url: 'http://127.0.0.1:11434', backend_type: 'ollama', use_tls: false, connection_timeout_ms: 5000, keep_alive_minutes: 5, is_active: true, last_health_status: true }];
   const keyStatus: Record<string, boolean> = { gemini: false, claude: true, openai: true };
   let aws: { configured: boolean; region: string | null } = { configured: true, region: 'ap-southeast-1' };
-  let currentAiValue: { provider: string; label: string; model: string | null; base_url: string | null } | null = firstRun ? null : { provider: 'openai', label: 'OpenAI', model: null, base_url: null };
+  let currentAiValue: { provider: string; label: string; model: string | null; base_url: string | null } | null = firstRun ? null : startWithJarvisAi ? { provider: 'jarvis_ai', label: 'JARVIS AI', model: null, base_url: null } : { provider: 'openai', label: 'OpenAI', model: null, base_url: null };
   // Settings > Usage (Task 12). Sample figures; add &usage-empty to the URL for the empty state.
   const usageEmpty = new URLSearchParams(location.search).has('usage-empty');
   const featureSplit: [string, number, number][] = [['mail_sort', 0.55, 0.62], ['chat', 0.22, 0.2], ['tools', 0.06, 0.09], ['briefing', 0.1, 0.06], ['mail_analysis', 0.07, 0.03]];
@@ -130,13 +159,18 @@ export function installWorkspacePreview() {
   };
   mockIPC(async (command, raw) => {
     const args = (raw || {}) as Record<string, any>;
+    if (command === 'plugin:app|version') return appVersion;
     if (command.startsWith('plugin:')) return null;
     switch (command) {
-      case 'check_onboarding_status': return !firstRun;
+      case 'check_onboarding_status': return onboarded;
+      case 'mark_onboarding_complete': onboarded = true; return null;
       case 'account_status': return { available: false, signed_in: false, email: null, tier: null, subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false };
       case 'jarvis_ai_status': return { offered: jarvisAi !== null && !(jarvisAi === 'unavailable' && jarvisAiSignedIn), signed_in: jarvisAiSignedIn, in_use: currentAiValue?.provider === 'jarvis_ai', credit: jarvisAiCredit };
       case 'jarvis_ai_in_build': return jarvisAi !== null;
       case 'jarvis_ai_request_access': return { requested_at: new Date().toISOString() };
+      // A top-up "opens" a payment page that is never shown, so the wait line appears; no credit is added.
+      case 'payments_start_topup': return { url: 'https://checkout.example/preview', browser_opened: true, session_generation: 1 };
+      case 'payments_reopen_url': return { url: args.url, browser_opened: true, session_generation: args.sessionGeneration };
       case 'jarvis_ai_usage': return { items: [
         { request_id: 'sample-request-2', time: at(0), feature: 'chat', model: 'sample-model', input_tokens: 1000, output_tokens: 500, billed_usd_micros: 1_090, billed_hkd: '0.01', status: 'ok', funding_source: 'allowance', allowance_usd_micros: 1_090, topup_usd_micros: 0, debt_usd_micros: 0, estimated: false },
         { request_id: 'sample-request-1', time: at(-1), feature: 'mail_sort', model: 'sample-model', input_tokens: 320, output_tokens: 12, billed_usd_micros: 40, billed_hkd: '0.00', status: 'ok', funding_source: 'topup', allowance_usd_micros: 0, topup_usd_micros: 40, debt_usd_micros: 0, estimated: false },
@@ -163,50 +197,129 @@ export function installWorkspacePreview() {
       case 'set_daily_briefing_settings': briefing = { ...briefing, enabled: args.enabled, time: args.time, voice: args.voice }; return briefing;
       case 'get_conversations': return conversations[args.sessionId || 'legacy'] || [];
       case 'list_chat_sessions': return Object.entries(conversations).map(([id, entries]) => ({ id, title: entries[0]?.content.slice(0, 60) || 'Task', updated_at: now.toISOString() }));
+      // Scripted answers for the requests the how-to videos type (src/dev/previewScript.ts classify), in the interface language.
       case 'send_message': {
-        const { sessionId, runId } = args; const scope = { session_id: sessionId, run_id: runId };
-        const user: ChatMessage = { id: null, role: 'user', content: args.message, created_at: now.toISOString() };
+        const { sessionId, runId } = args; const scope = { session_id: sessionId, run_id: runId }; const lang = locale();
+        const user: ChatMessage = { id: null, role: 'user', content: args.message, created_at: new Date().toISOString() };
         conversations[sessionId] = [...(conversations[sessionId] || []), user];
         await emit('chat-state', { ...scope, state: 'thinking' });
-        await emit('chat-status', { ...scope, phase: 'acting', status: 'Running: Checking calendar...', detail: day });
-        await new Promise(resolve => setTimeout(resolve, 1500));
-        await emit('chat-status', { ...scope, phase: 'acting', status: 'Running: Checking follow-ups...', detail: null });
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        await emit('chat-tool-result', { ...scope, tool_call_id: crypto.randomUUID(), tool_name: 'list_events', target: { view: 'calendar', accountId: 'legacy-google', dateRange: { from: day, to: day } }, result: { events } });
-        const content = 'You have a customer onboarding review at 14:00 UTC. I opened the calendar result so you can review the details.';
-        await emit('chat-token', { ...scope, token: content, done: false });
-        await new Promise(resolve => setTimeout(resolve, 1200));
+        await emit('chat-status', { ...scope, phase: 'thinking', status: 'Understanding your request...', detail: null });
+        await pause(700);
+        const step = async (status: string, detail: string | null = null, ms = 1300) => { await emit('chat-status', { ...scope, phase: 'acting', status: `Running: ${status}`, detail }); await pause(ms); };
+        const result = (tool_name: string, target: Record<string, unknown>, value: Record<string, unknown>) => emit('chat-tool-result', { ...scope, tool_call_id: crypto.randomUUID(), tool_name, target, result: value });
+        const intent = classify(args.message);
+        const latest = () => lastAdded && added.includes(lastAdded) ? lastAdded : added[added.length - 1] ?? null;
+        let content: string;
+        switch (intent.kind) {
+          case 'calendar': {
+            const date = shift(intent.day), list = eventsOn(allEvents(), date);
+            await step('Checking calendar...', date);
+            await result('list_events', { view: 'calendar', accountId: 'legacy-google', dateRange: { from: date, to: date } }, { events: list });
+            content = calendarAnswer(lang, now, intent.day, list); break;
+          }
+          case 'inbox': {
+            await step('Checking your inbox...');
+            content = inboxAnswer(lang, messages.filter(m => m.triage.attention).map(m => ({ sender: m.sender, subject: m.subject, summary: m.summary_i18n && tr(m.summary_i18n) }))); break;
+          }
+          case 'draft': {
+            const draft = draftReply(lang, intent);
+            await step('Searching emails...', intent.subject); await step('Reading email...'); await step('Drafting email...', draft.subject, 1600);
+            await result('draft_email', { view: 'email', store: 'legacy', accountId: 'legacy-google', draftId: `preview-draft-${crypto.randomUUID()}` }, { to: intent.senderAddress, subject: draft.subject, body: draft.body, state: 'saved_to_gmail' });
+            content = draft.answer; break;
+          }
+          case 'create': {
+            const title = tr(intent.title);
+            await step('Creating event...', title);
+            const event = lastAdded = addEvent(title, localAt(now, intent.day, intent.hour, intent.minute), localAt(now, intent.day, intent.hour + 1, intent.minute));
+            await result('create_event', { view: 'calendar', accountId: 'legacy-google', eventId: event.google_id }, { title, start: event.start_time, end: event.end_time, state: 'created' });
+            content = createAnswer(lang, now, event); break;
+          }
+          case 'move': {
+            const event = latest();
+            if (event) {
+              await step('Updating event...');
+              const start = new Date(event.start_time), length = new Date(event.end_time).getTime() - start.getTime();
+              start.setHours(intent.hour, intent.minute, 0, 0);
+              event.start_time = start.toISOString(); event.end_time = new Date(start.getTime() + length).toISOString();
+              await result('update_event', { view: 'calendar', accountId: 'legacy-google', eventId: event.google_id }, { state: 'updated' });
+            }
+            content = moveAnswer(lang, now, event); break;
+          }
+          case 'cancel': {
+            const event = latest(); let approved = false;
+            if (event) {
+              await step('Deleting event...', null, 500);
+              approved = await askApproval('delete_event', `“${event.summary}” ${stamp(event.start_time)}`, sessionId);
+              if (approved) { added.splice(added.indexOf(event), 1); lastAdded = null; await pause(800); }
+            }
+            content = cancelAnswer(lang, now, event, approved); break;
+          }
+          default: content = tr(OTHER_ANSWER);
+        }
+        for (let i = 0; i < content.length; i += 6) { await emit('chat-token', { ...scope, token: content.slice(i, i + 6), done: false }); await pause(25); }
+        await emit('chat-token', { ...scope, token: '', done: true });
+        await speak(scope);
         await emit('chat-state', { ...scope, state: 'idle' });
-        const answer: ChatMessage = { id: null, role: 'assistant', content, created_at: now.toISOString() };
-        conversations[sessionId].push(answer); localStorage.setItem('jarvis-preview-conversations', JSON.stringify(conversations)); return answer;
+        const answer: ChatMessage = { id: null, role: 'assistant', content, created_at: new Date().toISOString() };
+        conversations[sessionId].push(answer); saveConversations(); return answer;
       }
+      case 'resolve_tool_approval': { const answer = approvals.get(args.approvalId); if (!answer) throw 'This request has expired. Ask JARVIS again.'; approvals.delete(args.approvalId); answer(args.approved); return null; }
       case 'get_voice_state': return wakeOn ? 'WakeWordListening' : 'Idle';
-      case 'clear_conversations': delete conversations[args.sessionId]; localStorage.setItem('jarvis-preview-conversations', JSON.stringify(conversations)); return null;
+      // Push to talk with no microphone: Listening, then Processing, a fixed spoken request and its answer, then Idle.
+      case 'start_listening': void emit('voice-state', 'Listening'); return '';
+      case 'stop_listening': {
+        await emit('voice-state', 'Processing');
+        await pause(1200);
+        const lang = locale(), request = tr(SPOKEN_REQUEST), list = eventsOn(allEvents(), shift(0));
+        const spoken: ChatMessage = { id: null, role: 'user', content: request, created_at: new Date().toISOString() };
+        await emit('chat-new-message', { role: 'user', content: request, id: null, has_recording: false });
+        await emit('chat-state', { state: 'thinking' });
+        await pause(1500);
+        const content = calendarAnswer(lang, now, 0, list).split('\n\n')[0];
+        await emit('chat-new-message', { role: 'assistant', content });
+        if (voiceSettings.tts_enabled) { await emit('voice-state', 'Speaking'); await speak({}); }
+        await emit('chat-state', { state: 'idle' });
+        await emit('voice-state', wakeOn ? 'WakeWordListening' : 'Idle');
+        conversations.legacy = [...(conversations.legacy || []), spoken, { id: null, role: 'assistant', content, created_at: new Date().toISOString() }]; saveConversations();
+        return content;
+      }
+      case 'clear_conversations': delete conversations[args.sessionId]; saveConversations(); return null;
       case 'get_wallpaper_status': case 'is_wallpaper_raised': return false;
-      case 'get_tasks': return tasks;
+      case 'get_tasks': return localTasks();
       case 'update_task': tasks = tasks.map(t => t.id === args.id ? { ...t, status: args.status } : t); return null;
       case 'get_emails': case 'mail_list_memories': return [];
-      case 'get_events': return [...events, ...weekEvents];
+      case 'get_events': return allEvents();
       // Today only, as calendar.rs todays_events_query: the home page's Today column and Your day.
-      case 'get_todays_events': return [...events, ...weekEvents].filter(e => e.start_time.includes('T') ? shift(0) === localDay(e.start_time) : e.start_time === day);
-      case 'get_daily_briefing': return homeBrief;
+      case 'get_todays_events': return eventsOn(allEvents(), shift(0));
+      case 'get_daily_briefing': return homeBrief();
+      case 'sync_calendar': await pause(900); return `Synced ${allEvents().length} events`;
+      case 'create_event': { addEvent(args.summary, args.start, args.end, args.description ?? null); return 'preview-event | created'; }
       case 'get_github_items': return github;
       case 'get_notion_pages': return notes;
-      case 'get_cron_jobs': return jobs.map(j => ({ ...j }));
-      case 'get_cron_runs': return args.jobId === 1 ? runs : [];
+      case 'get_cron_jobs': return jobs.map(localJob);
+      case 'get_cron_runs': return runs.filter(r => r.job_id === args.jobId).reverse();
       case 'get_upcoming_runs': return [day + 'T09:00:00Z'];
-      case 'preview_custom_cron': return { name: 'Calendar sync', schedule: '0 0 9 * * MON-FRI', action_type: 'sync_calendar', description: args.description };
-      case 'create_reviewed_cron': { const j = { id: jobs.length + 1, ...args.interpretation, status: 'active', last_run: null, next_run: null }; jobs.push(j); return j; }
+      case 'preview_custom_cron': await pause(900); return interpretSchedule(locale(), args.description);
+      case 'create_reviewed_cron': { const j: Job = { id: jobs.length + 1, ...args.interpretation, status: 'active', last_run: null, next_run: null }; jobs.push(j); return j; }
       case 'set_cron_job_status': { const j = jobs.find(v => v.id === args.jobId); if (!j) throw 'Sample routine not found'; j.status = args.status; return j.status; }
       case 'toggle_cron_job': { const j = jobs.find(v => v.id === args.id); if (!j) throw 'Sample routine not found'; j.status = j.status === 'active' ? 'paused' : 'active'; return j.status; }
+      // Run now: a successful run with the result the scheduler writes for that job type.
+      case 'run_cron_job_now': {
+        const j = jobs.find(v => v.id === args.jobId); if (!j) throw 'Automation not found';
+        const stampNow = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${d.toTimeString().slice(0, 8)}`;
+        const started = new Date();
+        j.last_run = stampNow(started);
+        runs.push({ id: runs.length + 1, job_id: j.id, started_at: j.last_run, finished_at: stampNow(new Date(started.getTime() + 2000)), status: 'success', result: runResult(j.action_type), error: null, trigger: 'manual', slot: null });
+        return null;
+      }
       case 'mail_workspace': return { accounts, groups, settings: mailSettings, triage: triageStatus() };
-      case 'mail_list_messages': { const filtered = messages.filter(m => (!args.query || m.subject.toLowerCase().includes(args.query.toLowerCase())) && (!args.groupId || m.id <= 2) && (!args.view || (args.view === 'attention' ? m.triage.attention : args.view === 'untriaged' ? false : m.triage.category === args.view))); return { messages: filtered, total: args.query ? null : filtered.length, has_more: false }; }
+      case 'mail_list_messages': { const filtered = messages.filter(m => (!args.query || m.subject.toLowerCase().includes(args.query.toLowerCase())) && (!args.groupId || m.id <= 2) && (!args.view || (args.view === 'attention' ? m.triage.attention : args.view === 'untriaged' ? false : m.triage.category === args.view))); return { messages: filtered.map(localMessage), total: args.query ? null : filtered.length, has_more: false }; }
       case 'mail_set_attention': { const m = messages.find(v => v.id === args.messageId); if (m) m.triage.attention = args.attention; return null; }
-      case 'mail_list_items': return mailItems.filter(i => (args.messageId ? i.message_id === args.messageId : i.status === 'open'));
-      case 'mail_update_item': { mailItems = mailItems.map(i => i.id === args.itemId ? { ...i, status: args.status, remind_at: args.remindAt ?? null } : i); return mailItems.find(i => i.id === args.itemId); }
-      case 'mail_item_to_calendar': { mailItems = mailItems.map(i => i.id === args.itemId ? { ...i, calendar_event_id: 'preview' } : i); return mailItems.find(i => i.id === args.itemId); }
+      case 'mail_list_items': return mailItems.filter(i => (args.messageId ? i.message_id === args.messageId : i.status === 'open')).map(localItem);
+      case 'mail_update_item': { mailItems = mailItems.map(i => i.id === args.itemId ? { ...i, status: args.status, remind_at: args.remindAt ?? null } : i); const item = mailItems.find(i => i.id === args.itemId); return item && localItem(item); }
+      case 'mail_item_to_calendar': { mailItems = mailItems.map(i => i.id === args.itemId ? { ...i, calendar_event_id: 'preview' } : i); const item = mailItems.find(i => i.id === args.itemId); return item && localItem(item); }
       case 'mail_triage_run': return { triaged: 3, summarized: 2, items: 1, failed: 0, remaining: 0, jev_input_tokens: 4200, luna_input_tokens: 2600, luna_output_tokens: 300, cost_usd: 0.0006, price_unknown: false, warning: null };
-      case 'mail_get_message': return messages.find(m => m.id === args.messageId);
+      case 'mail_get_message': { const m = messages.find(v => v.id === args.messageId); return m && localMessage(m); }
       case 'mail_analyze_group': return { text: 'Two customer conversations need follow-up.\n\n- Confirm the project review date.\n- Send feedback on the proposal.', mode: 'local', model: 'Preview only', source_ids: [1, 2], omitted_messages: 0 };
       case 'get_api_key_status': return { ...keyStatus };
       case 'set_api_key': if (args.provider === 'typesafe') return null; keyStatus[args.provider] = !args.remove; return null;
@@ -244,7 +357,7 @@ export function installWorkspacePreview() {
       case 'download_model': throw 'Preview: the speech model is not downloaded.';
       case 'get_preference': return '';
       case 'is_model_downloaded': return true;
-      case 'stop_speaking': return null;
+      case 'stop_speaking': endSpeech?.(); void emit('chat-state', { state: 'idle' }); return null;
       case 'google_accounts': return { main: { state: homeNeedsGoogle ? 'not_connected' : 'connected', name: 'Alex Chan', email: 'alex@example.com', gmail: !homeNeedsGoogle, calendar: !homeNeedsGoogle }, others: [] };
       case 'current_ai': return homeNeedsAi ? null : currentAiValue;
       // Nothing is sent or saved: the preview answers as if the test passed and keeps no key.
