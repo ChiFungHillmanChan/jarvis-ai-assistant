@@ -257,7 +257,8 @@ export function balanceLabel(balance: { usd_micros: number; hkd: string }, text:
  * A top-up balance is said beside it, in the server's HK$; a server without
  * top-ups reports none, and the line is then what it always was. What is
  * left of the allowance is said in the server's HK$ when it sent them, and
- * in US$ when it did not.
+ * in US$ when it did not; a line in US$ leaves the balance to its own figure,
+ * so no line has two currencies.
  */
 export function creditLine(credit: JarvisAiCredit | null, text: Text): string {
   if (!credit) return '';
@@ -287,10 +288,11 @@ export function creditLine(credit: JarvisAiCredit | null, text: Text): string {
     if (/^0+\.00$/.test(inHkd.left)) return text(`Less than HK$0.01 of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘不足 HK$0.01（共 ${total}）。`) + also;
     return text(`${hkd(inHkd.left)} of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘 ${hkd(inHkd.left)}（共 ${total}）。`) + also;
   }
+  // In US$ the line says the allowance alone: the top-up balance, in the server's HK$, is in its own figure beside it.
   const total = dollars(credit.cap_micros);
   // Something is left, but under a cent: not "US$0.00", which reads as nothing.
-  if (left < 10_000) return text(`Less than US$0.01 of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘不足 US$0.01（共 ${total}）。`) + also;
-  return text(`${dollars(left)} of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘 ${dollars(left)}（共 ${total}）。`) + also;
+  if (left < 10_000) return text(`Less than US$0.01 of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘不足 US$0.01（共 ${total}）。`);
+  return text(`${dollars(left)} of ${total} JARVIS AI credit left.`, `JARVIS AI 額度尚餘 ${dollars(left)}（共 ${total}）。`);
 }
 
 /** The top-ups on sale, in HK$. The server refuses an amount it does not sell. */

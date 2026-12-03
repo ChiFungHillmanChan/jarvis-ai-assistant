@@ -73,7 +73,8 @@ test('an HK$ amount is the server\'s string with its digits grouped, never a fig
 test('the credit line in each state of an account, in both languages', () => {
   const lines: [string, JarvisAiCredit, string, string][] = [
     ['allowance left, no top-up', { ...both, balance: { usd_micros: 0, hkd: '0.00' }, lots: [] }, 'US$4.20 of US$20.00 JARVIS AI credit left.', 'JARVIS AI 額度尚餘 US$4.20（共 US$20.00）。'],
-    ['allowance left, and a top-up balance', both, 'US$4.20 of US$20.00 JARVIS AI credit left. Top-up balance: HK$63.20.', 'JARVIS AI 額度尚餘 US$4.20（共 US$20.00）。增值餘額：HK$63.20。'],
+    // In US$ (a server before the HK$ amounts): the allowance alone, the balance is in its own figure.
+    ['allowance left, and a top-up balance', both, 'US$4.20 of US$20.00 JARVIS AI credit left.', 'JARVIS AI 額度尚餘 US$4.20（共 US$20.00）。'],
     ['allowance used up, a positive balance', usedUp, 'The JARVIS AI credit included with your account is used up. Top-up balance: HK$63.20.', '你的帳戶所包含的 JARVIS AI 額度已用完。增值餘額：HK$63.20。'],
     ['allowance used up, no balance', { ...usedUp, balance: { usd_micros: 0, hkd: '0.00' } }, 'Your JARVIS AI credit is used up.', '你的 JARVIS AI 額度已用完。'],
     ['top-up only, with a balance', topUpOnly, 'JARVIS AI top-up balance: HK$63.20.', 'JARVIS AI 增值餘額：HK$63.20。'],
@@ -89,9 +90,9 @@ test('the credit line in each state of an account, in both languages', () => {
   // The order the server refuses in: a suspension, then an amount owing, then a pause for everyone.
   assert.equal(creditLine({ ...inDebt, state: 'suspended', paused: true }, en), 'JARVIS AI is suspended on this account.');
   assert.match(creditLine({ ...inDebt, paused: true }, en), /^This account has an amount owing/);
-  // A balance with no credit yet said: under a cent of allowance left, the balance still follows.
-  assert.equal(creditLine({ ...both, used_micros: 19_999_000 }, en), 'Less than US$0.01 of US$20.00 JARVIS AI credit left. Top-up balance: HK$63.20.');
-  assert.equal(creditLine({ ...both, used_micros: 19_999_000 }, zh), 'JARVIS AI 額度尚餘不足 US$0.01（共 US$20.00）。增值餘額：HK$63.20。');
+  // Under a cent of allowance left, in US$: the allowance alone.
+  assert.equal(creditLine({ ...both, used_micros: 19_999_000 }, en), 'Less than US$0.01 of US$20.00 JARVIS AI credit left.');
+  assert.equal(creditLine({ ...both, used_micros: 19_999_000 }, zh), 'JARVIS AI 額度尚餘不足 US$0.01（共 US$20.00）。');
   // Entitled, no allowance and no balance reported: no figure is made up.
   assert.equal(creditLine({ ...topUpOnly, balance: undefined }, en), '');
 });

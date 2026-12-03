@@ -75,13 +75,19 @@ test('the credit line says the allowance in the server\'s HK$ when it sent them,
   assert.equal(creditLine(used(19_999_900, '156.00', '0.00'), zh), 'JARVIS AI 額度尚餘不足 HK$0.01（共 HK$156.00）。增值餘額：HK$63.20。');
   // Used up reads as it did: no amount is in it.
   assert.equal(creditLine(used(20_000_000, '156.00', '0.00'), en), 'The JARVIS AI credit included with your account is used up. Top-up balance: HK$63.20.');
-  // A server before the HK$ amounts, and one that sent only some of them: US$, as before.
-  assert.equal(creditLine(before, en), 'US$4.20 of US$20.00 JARVIS AI credit left. Top-up balance: HK$63.20.');
-  assert.equal(creditLine(before, zh), 'JARVIS AI 額度尚餘 US$4.20（共 US$20.00）。增值餘額：HK$63.20。');
-  assert.equal(creditLine({ ...withHkd, allowance: { ...withHkd.allowance!, remaining_hkd: undefined } }, en), 'US$4.20 of US$20.00 JARVIS AI credit left. Top-up balance: HK$63.20.');
+  // A server before the HK$ amounts, and one that sent only some of them: US$, and the HK$ balance is not put
+  // in the same line (its own figure shows it), so no line has two currencies.
+  assert.equal(creditLine(before, en), 'US$4.20 of US$20.00 JARVIS AI credit left.');
+  assert.equal(creditLine(before, zh), 'JARVIS AI 額度尚餘 US$4.20（共 US$20.00）。');
+  assert.equal(creditLine({ ...withHkd, allowance: { ...withHkd.allowance!, remaining_hkd: undefined } }, en), 'US$4.20 of US$20.00 JARVIS AI credit left.');
+  assert.equal(creditLine({ ...before, used_micros: 19_999_000 }, en), 'Less than US$0.01 of US$20.00 JARVIS AI credit left.');
+  assert.deepEqual(creditFigures(before, 'en', en).map(figure => [figure.key, figure.value]), [['balance', 'HK$63.20'], ['allowance', 'US$4.20']]);
+  for (const line of [creditLine(before, en), creditLine(before, zh), creditLine({ ...before, cap_micros: 5_000_000, used_micros: 0 }, en)]) {
+    assert.equal(/US\$/.test(line) && /HK\$/.test(line), false, line);
+  }
   // The line is about the limit the server stops at. Were the HK$ amounts about another figure, they are not put beside it.
-  assert.equal(creditLine({ ...withHkd, cap_micros: 25_000_000 }, en), 'US$9.20 of US$25.00 JARVIS AI credit left. Top-up balance: HK$63.20.');
-  assert.equal(creditLine({ ...withHkd, used_micros: 15_000_000 }, en), 'US$5.00 of US$20.00 JARVIS AI credit left. Top-up balance: HK$63.20.');
+  assert.equal(creditLine({ ...withHkd, cap_micros: 25_000_000 }, en), 'US$9.20 of US$25.00 JARVIS AI credit left.');
+  assert.equal(creditLine({ ...withHkd, used_micros: 15_000_000 }, en), 'US$5.00 of US$20.00 JARVIS AI credit left.');
 });
 
 test('the figures: the allowance and the amount owing in the server\'s HK$, or in US$ from a server before them', () => {
