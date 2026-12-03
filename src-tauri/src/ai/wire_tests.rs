@@ -3261,8 +3261,8 @@ pub(crate) mod jarvis_wire {
     async fn the_two_top_up_refusals_each_say_their_own_thing() {
         let text = |code: &str, language| failure::reason_text(failure::code_of(&format!("JARVIS AI refused: {code}")), "JARVIS AI", "chat", None, language);
         let (en, zh) = (crate::ai::bedrock::UiLanguage::En, crate::ai::bedrock::UiLanguage::ZhHk);
-        assert_eq!(text("settle_balance", en), "This account has an amount owing, so JARVIS AI has stopped. Your next top-up pays it off first, and JARVIS AI works again once it is cleared: open Settings, Usage.");
-        assert_eq!(text("settle_balance", zh), "這個帳戶有欠款，JARVIS AI 已停止服務。下一次增值會先償還欠款，還清後即可繼續使用 JARVIS AI：請開啟「設定」的「用量」。");
+        assert_eq!(text("settle_balance", en), "This account has an amount owing, so JARVIS AI has stopped. Your next top-up pays it off first, and JARVIS AI can be used again once it is paid off and credit is left: open Settings, Usage.");
+        assert_eq!(text("settle_balance", zh), "這個帳戶有欠款，JARVIS AI 已停止服務。下一次增值會先償還欠款；欠款還清而仍有額度時，即可繼續使用 JARVIS AI：請開啟「設定」的「用量」。");
         assert_eq!(text("insufficient_credit", en), "Your JARVIS AI credit left is not enough for this request. Top up to keep going: open Settings, Usage. If other requests are still running, try again once they finish.");
         assert_eq!(text("insufficient_credit", zh), "你的 JARVIS AI 額度餘額不足以支付這個請求。如要繼續使用，請增值：請開啟「設定」的「用量」。如有其他請求仍在進行，可待其完成後再試。");
         for code in ["settle_balance", "insufficient_credit"] {

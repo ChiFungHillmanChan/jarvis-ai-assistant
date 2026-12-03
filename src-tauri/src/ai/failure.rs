@@ -339,8 +339,8 @@ pub(crate) fn reason_text(code: Code, name: &str, key: &str, status: Option<u16>
             format!("{name} 目前暫停服務。請稍後再試，或改用自己的 API 密鑰：請開啟「設定」的「你的 AI」。"),
         ),
         Code::SettleBalance => language.pick(
-            format!("This account has an amount owing, so {name} has stopped. Your next top-up pays it off first, and {name} works again once it is cleared: open Settings, Usage."),
-            format!("這個帳戶有欠款，{name} 已停止服務。下一次增值會先償還欠款，還清後即可繼續使用 {name}：請開啟「設定」的「用量」。"),
+            format!("This account has an amount owing, so {name} has stopped. Your next top-up pays it off first, and {name} can be used again once it is paid off and credit is left: open Settings, Usage."),
+            format!("這個帳戶有欠款，{name} 已停止服務。下一次增值會先償還欠款；欠款還清而仍有額度時，即可繼續使用 {name}：請開啟「設定」的「用量」。"),
         ),
         Code::InsufficientCredit => language.pick(
             format!("Your {name} credit left is not enough for this request. Top up to keep going: open Settings, Usage. If other requests are still running, try again once they finish."),
