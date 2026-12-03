@@ -26,7 +26,7 @@ export function writeLog(entry: RequestLog): void {
 /** The only shapes logged about automatic trials: which event, a hash of the user id and the Hong Kong day. */
 export type TrialLog =
   | { event: 'auto_trial_created'; userHash: string; hkDay: string }
-  | { event: 'auto_trial_refused'; reason: 'daily_limit' | 'total_limit'; userHash: string; hkDay: string };
+  | { event: 'auto_trial_refused'; reason: 'daily_limit'; userHash: string; hkDay: string };
 
 export function writeTrialLog(entry: TrialLog): void {
   console.log(JSON.stringify(entry));

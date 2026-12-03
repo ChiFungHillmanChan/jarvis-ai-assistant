@@ -196,13 +196,10 @@ export async function addGlobalDailyTotal(send: Send, table: string, billedMicro
   return out.Attributes.billedMicros as number;
 }
 
-/**
- * One of the automatic trials of a counter (a day's, or the total's): true when the user is counted (now or
- * already), false when that counter is full.
- */
-export async function reserveTrialSlot(send: Send, table: string, userId: string, slot: string, max: number): Promise<boolean> {
+/** One of the day's automatic trials: true when the user is counted (now or already), false when the day is full. */
+export async function reserveTrialSlot(send: Send, table: string, userId: string, day: string, max: number): Promise<boolean> {
   try {
-    await send(new UpdateCommand(autoTrialSlotUpdate(table, userId, slot, max)));
+    await send(new UpdateCommand(autoTrialSlotUpdate(table, userId, day, max)));
     return true;
   } catch (error) {
     if (isConditionFailed(error)) return false;
@@ -246,7 +243,7 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
     loadConfig: config,
     loadGrants: userId => queryGrants(send, grantsTable, userId, true),
     createTrial: item => putTrial(send, grantsTable, item),
-    reserveTrial: (userId, slot, max) => reserveTrialSlot(send, grantsTable, userId, slot, max),
+    reserveTrial: (userId, day, max) => reserveTrialSlot(send, grantsTable, userId, day, max),
     async periodUsed(userId, periodKey) {
       const out = await ddb.send(new GetCommand({ TableName: periodTable, Key: { userId, periodKey } }));
       return (out.Item?.billedMicros as number | undefined) ?? 0;

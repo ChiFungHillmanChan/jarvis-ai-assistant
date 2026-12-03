@@ -18,8 +18,6 @@ export interface AiConfig {
   autoTrialDays: number;
   /** Most automatic trials created per Hong Kong day, across all users. 0 turns automatic trials off. */
   autoTrialMaxPerDay: number;
-  /** Most automatic trials ever created in this environment, across all users and days. 0 turns automatic trials off. */
-  autoTrialMaxTotal: number;
   globalPause: boolean;
   /** False: a Stripe subscription alone never gives JARVIS AI; only an admin grant does. */
   subscriptionAccess: boolean;
@@ -50,8 +48,6 @@ const MAX_AUTO_TRIAL_DAYS = 366;
 const MAX_AUTO_TRIAL_CREDIT_MICROS = 20_000_000;
 /** The day's counter row holds one user id per trial, so the limit also bounds the size of that row. */
 const MAX_AUTO_TRIALS_PER_DAY = 1000;
-/** The total's counter row holds one user id per trial ever given, so the limit also bounds that row (about 40 KB). */
-const MAX_AUTO_TRIALS_TOTAL = 1000;
 const wholeUpTo = (value: unknown, max: number): value is number => Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= max;
 /** HK$7.00 to HK$9.00: the peg band is 7.75 to 7.85, so a value outside this is a typing mistake (7.8 or 780 entered raw). */
 const MIN_HKD_PER_USD_E4 = 70_000;
@@ -79,13 +75,12 @@ export function parseConfig(value: unknown): AiConfig | null {
   // A row written before this field existed gets the shipped ceiling, never no ceiling.
   const globalDailyCapMicros = value.globalDailyCapMicros === undefined ? DEFAULT_CONFIG.globalDailyCapMicros : value.globalDailyCapMicros;
   if (!positive(globalDailyCapMicros)) return null;
-  // Automatic trials give credit away, so a stored row has them only when it states all four fields. A row that
+  // Automatic trials give credit away, so a stored row has them only when it states all three fields. A row that
   // lacks any of them (written before they existed, or with one left out) means off, never the shipped trial.
-  const { autoTrialCreditMicros: credit = 0, autoTrialDays = DEFAULT_CONFIG.autoTrialDays, autoTrialMaxPerDay = 0, autoTrialMaxTotal = 0 } = value;
+  const { autoTrialCreditMicros: credit = 0, autoTrialDays = DEFAULT_CONFIG.autoTrialDays, autoTrialMaxPerDay = 0 } = value;
   if (!wholeUpTo(credit, MAX_AUTO_TRIAL_CREDIT_MICROS) || !wholeUpTo(autoTrialMaxPerDay, MAX_AUTO_TRIALS_PER_DAY)) return null;
-  if (!wholeUpTo(autoTrialMaxTotal, MAX_AUTO_TRIALS_TOTAL)) return null;
   if (!positive(autoTrialDays) || autoTrialDays > MAX_AUTO_TRIAL_DAYS) return null;
-  const autoTrialCreditMicros = value.autoTrialDays === undefined || value.autoTrialMaxPerDay === undefined || value.autoTrialMaxTotal === undefined ? 0 : credit;
+  const autoTrialCreditMicros = value.autoTrialDays === undefined || value.autoTrialMaxPerDay === undefined ? 0 : credit;
   // Commercial settings for top-ups. A row written before they existed takes the shipped values; a row that states
   // one wrongly is invalid as a whole, so a mistyped rate can never price a purchase.
   const { hkdPerUsdE4 = DEFAULT_CONFIG.hkdPerUsdE4, topUpPacksHkd = DEFAULT_CONFIG.topUpPacksHkd, creditExpiryMonths = DEFAULT_CONFIG.creditExpiryMonths } = value;
@@ -122,7 +117,6 @@ export function parseConfig(value: unknown): AiConfig | null {
     autoTrialCreditMicros,
     autoTrialDays,
     autoTrialMaxPerDay,
-    autoTrialMaxTotal,
     globalPause,
     subscriptionAccess,
     globalDailyCapMicros,

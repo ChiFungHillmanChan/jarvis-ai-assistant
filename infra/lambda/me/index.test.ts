@@ -105,11 +105,11 @@ test('a signed-in user with no grant gets the automatic trial when they read the
   const body = await me();
   // The fields /me had before top-ups keep their names and meanings; the top-up fields are added beside them.
   const { periodEndsAt, balance, allowance, lots, debt_usd_micros, debt_hkd, usage_by_feature, notices, ...status } = body.jarvisAi;
-  assert.deepEqual(status, { entitled: true, source: 'grant', state: 'grant_trial', periodKey: 'gauto-trial', usedMicros: 1234, includedMicros: 20_000_000, capMicros: 20_000_000, hardStop: true, paused: false, accessRequestedAt: null });
+  assert.deepEqual(status, { entitled: true, source: 'grant', state: 'grant_trial', periodKey: 'gauto-trial', usedMicros: 1234, includedMicros: 1_000_000, capMicros: 1_000_000, hardStop: true, paused: false, accessRequestedAt: null });
   assert.deepEqual({ balance, allowance, lots, debt_usd_micros, debt_hkd, notices }, {
     balance: { usd_micros: 0, hkd: '0.00' },
-    // US$20 of trial at 7.80, of which 1,234 micros (0.96 of a cent) is used.
-    allowance: { included_usd_micros: 20_000_000, used_usd_micros: 1234, resets_at: periodEndsAt, hkd_rate: '7.8000', included_hkd: '156.00', used_hkd: '0.01', remaining_hkd: '155.99' },
+    // US$1 of trial at 7.80, of which 1,234 micros (0.96 of a cent) is used.
+    allowance: { included_usd_micros: 1_000_000, used_usd_micros: 1234, resets_at: periodEndsAt, hkd_rate: '7.8000', included_hkd: '7.80', used_hkd: '0.01', remaining_hkd: '7.79' },
     lots: [], debt_usd_micros: 0, debt_hkd: '0.00', notices: [],
   });
   assert.deepEqual(Object.keys(usage_by_feature), ['chat', 'mail_analysis', 'mail_sort', 'voice']);
@@ -119,20 +119,19 @@ test('a signed-in user with no grant gets the automatic trial when they read the
   assert.equal(grantRows.length, 1);
   const [row] = grantRows;
   assert.deepEqual(Object.keys(row).sort(), ['createdAt', 'createdBy', 'creditMicros', 'grantId', 'type', 'userId', 'validFrom', 'validUntil']);
-  assert.deepEqual([row.userId, row.grantId, row.type, row.creditMicros, row.createdBy, row.validUntil], ['u1', 'auto-trial', 'trial', 20_000_000, 'auto-trial', periodEndsAt]);
+  assert.deepEqual([row.userId, row.grantId, row.type, row.creditMicros, row.createdBy, row.validUntil], ['u1', 'auto-trial', 'trial', 1_000_000, 'auto-trial', periodEndsAt]);
   assert.deepEqual(grantPuts, [{ TableName: 'grants', Item: row, ConditionExpression: 'attribute_not_exists(userId)' }]);
   assert.equal(grantReads.at(-1).ConsistentRead, true, 'the read just before the write is strongly consistent');
-  // One of the Hong Kong day's trials, then one of the total, was taken first, with the same conditional update the proxy uses.
+  // One of the Hong Kong day's trials was taken first, with the same conditional update the proxy uses.
   const hkDay = new Date(Date.parse(row.createdAt) + 8 * 3_600_000).toISOString().slice(0, 10);
-  const slot = (grantId: string, max: number) => ({
+  assert.deepEqual(dayUpdates, [{
     TableName: 'grants',
-    Key: { userId: '#auto-trial-day', grantId },
+    Key: { userId: '#auto-trial-day', grantId: hkDay },
     UpdateExpression: 'ADD #u :user',
     ConditionExpression: 'attribute_not_exists(#u) OR contains(#u, :id) OR size(#u) < :max',
     ExpressionAttributeNames: { '#u': 'userIds' },
-    ExpressionAttributeValues: { ':user': new Set(['u1']), ':id': 'u1', ':max': max },
-  });
-  assert.deepEqual(dayUpdates, [slot(hkDay, 50), slot('total', 100)]);
+    ExpressionAttributeValues: { ':user': new Set(['u1']), ':id': 'u1', ':max': 5 },
+  }]);
 
   // Reading the status again reports the same trial and writes nothing.
   const again = await me();
@@ -147,7 +146,7 @@ test('two status reads at the same moment create one trial', async () => {
   assert.equal(grantPuts.length, 2, 'both tried, one conditional write won');
   assert.deepEqual(a.jarvisAi, b.jarvisAi);
   assert.equal(a.jarvisAi.state, 'grant_trial');
-  assert.deepEqual(Object.entries(dayUsers).map(([slot, users]) => [slot === 'total' ? slot : 'day', [...users]]), [['day', ['u1']], ['total', ['u1']]], 'and one of the day\'s trials and of the total, not two');
+  assert.deepEqual(Object.values(dayUsers).map(users => [...users]), [['u1']], 'and one of the day\'s trials, not two');
 });
 
 test('a status read that loses the trial write reports the row that won, not the one it tried to write', async () => {
@@ -166,7 +165,7 @@ test('when the day\'s automatic trials are all given, /me reports no access and 
   reset([], true);
   const today = new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
   const tomorrow = new Date(Date.now() + 32 * 3_600_000).toISOString().slice(0, 10);
-  for (const day of [today, tomorrow]) dayUsers[day] = new Set(Array.from({ length: 50 }, (_, i) => `d${i}`));
+  for (const day of [today, tomorrow]) dayUsers[day] = new Set(['a', 'b', 'c', 'd', 'e']);
   const log = t.mock.method(console, 'log', () => {});
   const body = await me();
   assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state], [false, 'none']);
@@ -175,18 +174,6 @@ test('when the day\'s automatic trials are all given, /me reports no access and 
   const lines = log.mock.calls.map(c => JSON.parse(c.arguments[0]));
   assert.deepEqual(lines.map(l => Object.keys(l).sort()), [['event', 'hkDay', 'reason', 'userHash']]);
   assert.deepEqual([lines[0].event, lines[0].reason], ['auto_trial_refused', 'daily_limit']);
-});
-
-test('when the total of automatic trials is all given, /me reports no access and writes no trial row', async (t) => {
-  reset([], true);
-  dayUsers.total = new Set(Array.from({ length: 100 }, (_, i) => `p${i}`));
-  const log = t.mock.method(console, 'log', () => {});
-  const body = await me();
-  assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state], [false, 'none']);
-  assert.deepEqual(dayUpdates.map(u => u.Key.grantId === 'total'), [false, true], 'the day, then the total');
-  assert.deepEqual([grantPuts.length, grantRows.length, dayUsers.total.size, dayUsers.total.has('u1')], [0, 0, 100, false]);
-  const lines = log.mock.calls.map(c => JSON.parse(c.arguments[0]));
-  assert.deepEqual(lines.map(l => [l.event, l.reason]), [['auto_trial_refused', 'total_limit']]);
 });
 
 test('a failing counter update leaves /me at 200 with jarvisAi null and writes no trial', async () => {
