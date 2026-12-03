@@ -4,6 +4,7 @@ import { chooseAi, type CurrentAi } from '../lib/ai-choice.ts';
 import { parseAiError, type FailureCode } from '../lib/ai-error.ts';
 import { NOT_AVAILABLE, NOT_OFFERED, cancelSignIn, refusalLine, signInAndUse, signInCancelled, status as readStatus, type JarvisAiStatus } from '../lib/jarvis-ai-service.ts';
 import { jarvisAiAvailable } from '../settings/ai-choice.ts';
+import { catalog, type MessageKey } from '../i18n/catalog.ts';
 
 type Text = (en: string, zh: string) => string;
 
@@ -21,6 +22,8 @@ export type JarvisAiStep = 'sign-in' | 'test' | null;
 export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (error: unknown, during: JarvisAiStep) => void) {
   const [status, setStatus] = useState<JarvisAiStatus>(NOT_OFFERED);
   const [step, setStep] = useState<JarvisAiStep>(null);
+  // The code the last attempt's test request was refused with: what the account can do about it is offered beside the line.
+  const [refused, setRefused] = useState<FailureCode | null>(null);
   const live = useRef(true);
   // The step as it is now, not as of the last render, and the attempt whose result still counts.
   const now = useRef<JarvisAiStep>(null);
@@ -46,6 +49,7 @@ export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (err
     const mine = ++attempt.current;
     const counts = () => live.current && attempt.current === mine;
     go(status.signed_in ? 'test' : 'sign-in');
+    setRefused(null);
     let chosen = null as CurrentAi | null;
     let ended = false;
     try {
@@ -64,6 +68,7 @@ export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (err
     } catch (e) {
       ended = refusalCode(e) === 'signed_out';
       if (counts()) {
+        setRefused(refusalCode(e));
         const during = now.current;
         go(null);
         // For a tester's report: an error string or the error card's data, never a token.
@@ -93,29 +98,35 @@ export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (err
     void cancelSignIn().catch(() => {});
   }
 
-  return { offered: jarvisAiAvailable(status), signedIn: status.signed_in, step, checking, use, cancel };
+  return { offered: jarvisAiAvailable(status), signedIn: status.signed_in, step, checking, use, cancel, refused, credit: status.credit, reread: () => read(true) };
 }
 
 /** The code of a refused test request (the error card's data, ai/failure.rs), or null for any other error. */
-function refusalCode(error: unknown): FailureCode | null {
+export function refusalCode(error: unknown): FailureCode | null {
   const problem = parseAiError(error);
   return problem?.kind === 'failure' ? problem.failure.code : null;
 }
 
+/** A catalog message through the screen's `text`. */
+const said = (key: MessageKey, text: Text) => text(catalog.en[key], catalog['zh-HK'][key]);
+
 /**
  * A refused test request on this screen. The backend's sentence sends the
- * reader to Settings, Your AI; here the services a key is brought for are
- * right below, so the line gives the reason the code gives and points there.
- * It says nothing of why an account cannot use the service, which the
- * server does not tell apart for a new account.
+ * reader to Settings; here the services a key is brought for are right
+ * below, and for an account without credit, the request for test credit
+ * and a top-up are offered beside the line (jarvis-ai-access.ts
+ * firstRunActions), so the line points there. It says nothing of why an
+ * account has no credit, which the server does not tell apart for a new
+ * account, and promises none.
  */
 function refusedLine(code: FailureCode | null, text: Text): string {
   switch (code) {
     case 'signed_out':
       return text('Please sign in to your JARVIS account again.', '請重新登入 JARVIS 帳戶。');
-    // An amount owing, or too little left for the request, reads the same here: this screen has no Settings to top up in.
-    case 'not_entitled': case 'credit_used': case 'cap_reached': case 'settle_balance': case 'insufficient_credit':
-      return text('JARVIS AI cannot be used with this account right now. You can use your own API key below.', '這個帳戶目前未能使用 JARVIS AI。你可在下方使用自己的 API 密鑰。');
+    case 'not_entitled': case 'credit_used': case 'cap_reached': case 'insufficient_credit':
+      return said('firstRunNoCredit', text);
+    case 'settle_balance':
+      return said('firstRunOwing', text);
     case 'suspended':
       return text('This account cannot use JARVIS AI. You can use your own API key below.', '這個帳戶不能使用 JARVIS AI。你可在下方使用自己的 API 密鑰。');
     case 'paused': case 'unavailable':

@@ -10,6 +10,7 @@ import { aiModels, useAiModels, type AiModelCatalog } from '../lib/ai-models';
 import { localized, serviceFor, serviceLabel, setupOptions, splitSetupOptions, type SetupOption } from '../lib/ai-catalog';
 import { actionLabel, disclosure } from '../lib/jarvis-ai-service';
 import { setupFailureLine, useJarvisAiSetup } from '../hooks/useJarvisAiSetup';
+import JarvisAiCreditActions from './JarvisAiCreditActions';
 import { setupDefaultModel } from '../settings/ai-choice';
 import LocalMailSetup from './LocalMailSetup';
 import Select from '../ui/Select';
@@ -236,16 +237,18 @@ export default function ChooseAi({ onChosen, onBusyChange, onJarvisAiOffered }: 
         ? text('No API key needed. JARVIS tests that your account can use it.', '無須 API 密鑰。JARVIS 會測試你的帳戶能否使用。')
         : text('No API key needed. Sign in with a JARVIS account, and JARVIS tests that the account can use it.', '無須 API 密鑰。以 JARVIS 帳戶登入後，JARVIS 會測試該帳戶能否使用。')}</p>
       <p className="setup-hint" role="note">{disclosure(text)}</p>
-      <div className="setup-actions">
+      {/* Once JARVIS AI is the AI in use, the line above says so: no button to choose it again. */}
+      {!(jarvisChosen && !jarvis.step) && <div className="setup-actions">
         <button ref={jarvisButton} type="button" className="setup-primary" disabled={!!ownBusy} aria-disabled={!!jarvis.step || jarvis.checking || undefined} aria-describedby="choose-ai-jarvis-about" onClick={chooseJarvisAi}>{actionLabel(jarvis.signedIn, text)}</button>
         {jarvis.step === 'sign-in' && <button type="button" onClick={cancelJarvisSignIn}>{text('Cancel sign-in', '取消登入')}</button>}
-      </div>
+      </div>}
       {jarvis.step && <div role="status">
         <p>{jarvisBusy}…</p>
         {jarvis.step === 'sign-in' && <p className="setup-hint">{t('signingIn')}</p>}
       </div>}
     </section>}
     {jarvisError && <p ref={jarvisAlert} tabIndex={-1} className="setup-error choose-ai-jarvis-said" role="alert">{jarvisError}</p>}
+    {jarvis.offered && jarvis.refused && <JarvisAiCreditActions code={jarvis.refused} credit={jarvis.credit} disabled={!!busy} onCredit={() => void jarvis.reread()} />}
     {notice && jarvisChosen && <p className="setup-notice choose-ai-jarvis-said" role="status">{notice}</p>}
     <fieldset className="choose-ai-options" disabled={!!busy}>
       <legend>{text('Your AI', '你的 AI')}</legend>

@@ -65,6 +65,7 @@
 .choose-ai-jarvis [role=status] p + p { margin-top: 4px; }
 .choose-ai-jarvis button[aria-disabled=true] { opacity: .45; cursor: default; }
 .choose-ai-jarvis-said { margin: 14px 0; }
+.choose-ai-jarvis-credit { margin: 14px 0; }
 .choose-ai-details button { margin: 4px 8px 4px 0; }
 .welcome-card .setup-hint { margin-top: 14px; }
 .setup-screen > .setup-guide { margin: auto; min-height: 0; }

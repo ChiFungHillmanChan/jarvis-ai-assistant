@@ -135,6 +135,8 @@ export function installWorkspacePreview() {
       case 'check_onboarding_status': return !firstRun;
       case 'account_status': return { available: false, signed_in: false, email: null, tier: null, subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false };
       case 'jarvis_ai_status': return { offered: jarvisAi !== null && !(jarvisAi === 'unavailable' && jarvisAiSignedIn), signed_in: jarvisAiSignedIn, in_use: currentAiValue?.provider === 'jarvis_ai', credit: jarvisAiCredit };
+      case 'jarvis_ai_in_build': return jarvisAi !== null;
+      case 'jarvis_ai_request_access': return { requested_at: new Date().toISOString() };
       case 'jarvis_ai_usage': return { items: [
         { request_id: 'sample-request-2', time: at(0), feature: 'chat', model: 'sample-model', input_tokens: 1000, output_tokens: 500, billed_usd_micros: 1_090, billed_hkd: '0.01', status: 'ok', funding_source: 'allowance', allowance_usd_micros: 1_090, topup_usd_micros: 0, debt_usd_micros: 0, estimated: false },
         { request_id: 'sample-request-1', time: at(-1), feature: 'mail_sort', model: 'sample-model', input_tokens: 320, output_tokens: 12, billed_usd_micros: 40, billed_hkd: '0.00', status: 'ok', funding_source: 'topup', allowance_usd_micros: 0, topup_usd_micros: 40, debt_usd_micros: 0, estimated: false },

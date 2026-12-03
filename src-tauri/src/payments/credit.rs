@@ -178,6 +178,40 @@ pub async fn history_page(cursor: Option<String>, session: &CognitoSession, gene
     request("billing/history", &query, None, session, generation).await
 }
 
+/// What `POST /me/ai-access-request` answered: the time of the request the
+/// server holds for this account. Within 24 hours of an earlier request the
+/// server keeps that one and answers with its time, so a time older than
+/// the click is a request already sent. None when the reply did not say.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct AccessRequest {
+    pub requested_at: Option<String>,
+}
+
+/// Asks the founder for free JARVIS AI test credit for the signed-in account.
+/// Nothing is sent but the account's token: no body, no content. Whether
+/// and how much credit is given is decided by hand on the server's side; the
+/// reply says only that the request is recorded. Any success counts as
+/// recorded, a body of a shape not expected included; a reply that arrives
+/// after the account changed is not handed on.
+pub async fn request_ai_access(session: &CognitoSession, generation: u64) -> Result<AccessRequest, CreditError> {
+    let url = format!("{}/me/ai-access-request", session.api_base().map_err(|_| CreditError::Failed)?);
+    let client = crate::util::http_client();
+    let resp = session
+        .send_authed_in_generation(generation, |token| client.post(&url).bearer_auth(token))
+        .await
+        .map_err(|e| match e {
+            AccountError::NotSignedIn => CreditError::NotSignedIn,
+            _ => CreditError::Failed,
+        })?;
+    if !resp.status().is_success() {
+        return Err(CreditError::Failed);
+    }
+    let body = resp.text().await.map_err(|_| CreditError::Failed)?;
+    session.with_current_generation(generation, || ()).map_err(|_| CreditError::NotSignedIn)?;
+    let requested_at = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|reply| reply.get("requestedAt")?.as_str().map(str::to_string));
+    Ok(AccessRequest { requested_at })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +378,71 @@ mod tests {
         let seen = server.seen();
         assert_eq!((seen[0].method.as_str(), seen[0].path.as_str()), ("GET", "/billing/history"));
         assert_eq!(seen[1].path, "/billing/history?cursor=page-2");
+    }
+
+    /// The free test credit request: a POST with the token and nothing else,
+    /// the server's time read leniently, and the honest codes for the rest.
+    #[tokio::test]
+    async fn an_access_request_sends_nothing_but_the_token_and_reads_the_servers_time() {
+        let server = serve(vec![
+            Reply::json(200, json!({ "requestedAt": "2026-12-03T04:00:00.000Z" })),
+            // Already asked within 24 hours: the server answers with the first request's time.
+            Reply::json(200, json!({ "requestedAt": "2026-12-02T09:00:00.000Z" })),
+            // A success of a shape not expected is still a recorded request, with no time.
+            Reply::json(200, json!({ "requestedAt": 7 })),
+            Reply::json(200, json!(["ok"])),
+            Reply::json(500, json!({ "message": "Internal Server Error" })),
+            Reply::json(429, json!({ "message": "Too Many Requests" })),
+        ])
+        .await;
+        let session = CognitoSession::signed_in_for_tests(&server.base);
+        let generation = session.generation();
+
+        assert_eq!(request_ai_access(&session, generation).await.unwrap().requested_at.as_deref(), Some("2026-12-03T04:00:00.000Z"));
+        let sent = &server.seen()[0];
+        assert_eq!((sent.method.as_str(), sent.path.as_str(), sent.header("authorization")), ("POST", "/me/ai-access-request", Some("Bearer live")));
+        assert_eq!(sent.body, json!(""), "no body, so no content of any kind");
+        assert_eq!(request_ai_access(&session, generation).await.unwrap().requested_at.as_deref(), Some("2026-12-02T09:00:00.000Z"));
+        assert_eq!(request_ai_access(&session, generation).await.unwrap(), AccessRequest { requested_at: None });
+        assert_eq!(request_ai_access(&session, generation).await.unwrap(), AccessRequest { requested_at: None });
+        assert_eq!(request_ai_access(&session, generation).await.unwrap_err(), CreditError::Failed, "a server error");
+        assert_eq!(request_ai_access(&session, generation).await.unwrap_err(), CreditError::Failed, "throttled");
+        // Signed out since, and no account settings at all: nothing is sent.
+        assert_eq!(request_ai_access(&session, generation.wrapping_add(1)).await.unwrap_err(), CreditError::NotSignedIn);
+        assert_eq!(request_ai_access(&CognitoSession::new(None), 0).await.unwrap_err(), CreditError::Failed);
+        assert_eq!(server.seen().len(), 6);
+        // What reaches the frontend.
+        assert_eq!(serde_json::to_value(AccessRequest { requested_at: Some("t".into()) }).unwrap(), json!({ "requested_at": "t" }));
+    }
+
+    /// The account changed while the reply was on its way: the request was
+    /// recorded for the account before, so this one is told it is signed out.
+    #[tokio::test]
+    async fn an_access_request_answered_after_the_account_changed_is_not_handed_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let session = std::sync::Arc::new(CognitoSession::signed_in_for_tests(&base));
+        let switched = session.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert!(count > 0, "the request ended early");
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let body = json!({ "requestedAt": "2026-12-03T04:00:00.000Z" }).to_string();
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            switched.next_generation_for_tests();
+            stream.write_all(body.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+        assert_eq!(request_ai_access(&session, session.generation()).await.unwrap_err(), CreditError::NotSignedIn);
+        server.await.unwrap();
     }
 }

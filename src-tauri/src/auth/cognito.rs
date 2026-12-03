@@ -361,6 +361,11 @@ pub struct JarvisAiCredit {
     /// The latest notices, newest first.
     #[serde(default, deserialize_with = "lenient_notices", skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<CreditNotice>,
+    /// When the account last asked for free test credit (POST
+    /// /me/ai-access-request), as the server wrote it; None when it never
+    /// did. It stays after a request is approved.
+    #[serde(alias = "accessRequestedAt", default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub access_requested_at: Option<String>,
 }
 
 // The HK$ strings below are each read alone, like every other HK$ amount:
@@ -1906,6 +1911,24 @@ mod tests {
         ], "only what is not an object is dropped");
         assert_eq!(JarvisAiCredit { balance: None, allowance: None, lots: Vec::new(), debt_usd_micros: None, usage_by_feature: Default::default(), notices: Vec::new(), ..credit }, read_as_before);
         server.await.unwrap();
+    }
+
+    /// When the account asked for free test credit reaches the frontend as
+    /// the server wrote it; null, a missing member or a wrong type is none,
+    /// and costs nothing else.
+    #[test]
+    fn the_time_of_an_access_request_is_read_alone() {
+        let read = |requested: serde_json::Value| -> JarvisAiCredit {
+            serde_json::from_value(serde_json::json!({ "entitled": false, "state": "none", "usedMicros": 0, "capMicros": 0, "paused": false, "accessRequestedAt": requested })).unwrap()
+        };
+        let asked = read(serde_json::json!("2026-12-03T04:00:00.000Z"));
+        assert_eq!(asked.access_requested_at.as_deref(), Some("2026-12-03T04:00:00.000Z"));
+        assert_eq!(serde_json::to_value(&asked).unwrap()["access_requested_at"], "2026-12-03T04:00:00.000Z");
+        for none in [serde_json::json!(null), serde_json::json!(7), serde_json::json!({ "at": "x" })] {
+            let credit = read(none.clone());
+            assert_eq!((credit.access_requested_at.clone(), credit.state.as_str()), (None, "none"), "{none}");
+            assert!(serde_json::to_value(&credit).unwrap().get("access_requested_at").is_none(), "{none}: not sent on as null");
+        }
     }
 
     /// The balance's, the allowance's and each purchase's HK$ strings are

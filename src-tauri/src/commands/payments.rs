@@ -5,7 +5,7 @@ use tauri::State;
 
 use crate::auth::cognito::CognitoSession;
 use crate::payments::{create_checkout_session, Tier};
-use crate::payments::credit::{create_topup_session, history_page, usage_page, HistoryPage, UsagePage};
+use crate::payments::credit::{create_topup_session, history_page, request_ai_access, usage_page, AccessRequest, HistoryPage, UsagePage};
 use crate::payments::stripe::{create_portal_session, validate_payment_url, PaymentLocale};
 
 #[derive(Debug, Serialize)]
@@ -129,6 +129,15 @@ pub async fn jarvis_ai_billing_history(cursor: Option<String>, session: State<'_
     history_page(cursor, session.inner(), session.generation()).await.map_err(|e| e.to_string())
 }
 
+/// Asks for free JARVIS AI test credit for the signed-in account (POST
+/// /me/ai-access-request). Credit is given only when the founder approves;
+/// the reply says only that the request is recorded, and when.
+#[tauri::command]
+pub async fn jarvis_ai_request_access(session: State<'_, Arc<CognitoSession>>) -> Result<AccessRequest, String> {
+    refused_without_jarvis_ai(&session, "credit_request_failed")?;
+    request_ai_access(session.inner(), session.generation()).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn payments_reopen_url(url: String, session_generation: u64, session: State<'_, Arc<CognitoSession>>) -> Result<PaymentPage, String> {
     session.with_current_generation(session_generation, || ()).map_err(|e| e.to_string())?;
@@ -195,6 +204,7 @@ mod tests {
         assert_eq!(body("start_topup"), r#"refused_without_jarvis_ai(session, "topup_unavailable")?;"#);
         assert_eq!(body("jarvis_ai_usage"), r#"refused_without_jarvis_ai(&session, "credit_request_failed")?;"#);
         assert_eq!(body("jarvis_ai_billing_history"), r#"refused_without_jarvis_ai(&session, "credit_request_failed")?;"#);
+        assert_eq!(body("jarvis_ai_request_access"), r#"refused_without_jarvis_ai(&session, "credit_request_failed")?;"#);
         assert!(code.contains("    start_topup(pack, locale.unwrap_or_default(), session.inner(), open_browser).await\n}"), "the command is that function and nothing else");
     }
 

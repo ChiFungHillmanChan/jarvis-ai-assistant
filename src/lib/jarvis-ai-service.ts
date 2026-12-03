@@ -71,6 +71,8 @@ export interface JarvisAiCredit {
   usage_by_feature?: Record<string, { requests: number; billed_usd_micros: number; billed_hkd?: string }>;
   /** Newest first. */
   notices?: CreditNotice[];
+  /** When the account last asked for free test credit, as the server wrote it; absent when it never did. */
+  access_requested_at?: string;
 }
 
 /** Mirrors commands::ai_choice::JarvisAiStatus. */

@@ -75,18 +75,31 @@ export function creditFigures(credit: JarvisAiCredit, locale: UiLocale, text: Te
       hint: text(`${used} of ${included} used.`, `已使用 ${used}（共 ${included}）。`) + ending,
     });
   }
-  if (credit.state === 'debt' || debtMicros(credit) > 0) {
-    // The account's own figure, which the server rounds up; never an amount from a notice, which is the history of one event.
-    const owed = debtHkd(credit);
-    const micros = debtMicros(credit);
+  if (owes(credit)) {
     figures.push({
       key: 'debt',
       label: text('Amount owing', '欠款'),
-      value: owed && (micros > 0 || !nothing(owed)) ? hkdFor(micros, owed, text) : micros > 0 ? usd(micros) : '–',
+      value: owedLabel(credit, text),
       hint: text('Your next top-up pays this off first. JARVIS AI is stopped until it is cleared.', '下一次增值會先償還欠款。欠款還清前，JARVIS AI 會停止服務。'),
     });
   }
   return figures;
+}
+
+/** Whether the account owes an amount: by its state, or by the server's figure. */
+export function owes(credit: JarvisAiCredit): boolean {
+  return credit.state === 'debt' || debtMicros(credit) > 0;
+}
+
+/**
+ * The amount owing: the account's own figure, which the server rounds up (the least a top-up must be to clear
+ * it), in its HK$, in US$ from a server before that, or "–" when no amount could be read. Never an amount from a
+ * notice, which is the history of one event.
+ */
+export function owedLabel(credit: JarvisAiCredit, text: Text): string {
+  const owed = debtHkd(credit);
+  const micros = debtMicros(credit);
+  return owed && (micros > 0 || !nothing(owed)) ? hkdFor(micros, owed, text) : micros > 0 ? usd(micros) : '–';
 }
 
 /**

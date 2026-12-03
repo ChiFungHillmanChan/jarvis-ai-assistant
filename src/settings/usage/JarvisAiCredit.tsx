@@ -8,6 +8,8 @@ import type { PaymentPage } from '../../lib/types';
 import Button from '../../ui/Button';
 import { sectionLabel } from '../sections';
 import { useSettingsDialog } from '../SettingsContext';
+import { useTestCreditRequest } from '../../hooks/useJarvisAiCredit';
+import { accessView, settingsMayRequest } from '../../lib/jarvis-ai-access';
 import { afterFailedRead, creditFigures, dayLabel, emptyPages, featureLines, hasMore, historyLine, loadNext, lotLine, noticeLine, rateNote, requestLine, topUpBlocked, topUpStateLine, topUpTerms, type Paged } from '../jarvis-credit-view';
 
 /**
@@ -36,6 +38,8 @@ export default function JarvisAiCredit({ id, title }: { id: string; title: strin
   const before = useRef<Credit | null>(null);
   const forget = () => { before.current = null; };
   const monitor = useRef<ReturnType<typeof createAccountMonitor> | null>(null);
+  // Free test credit, given only when the founder approves a request.
+  const ask = useTestCreditRequest();
 
   // `refresh` asks the server again; without it a figure read in the last minute is shown.
   const read = (refresh = true) => jarvisAiStatus(refresh).then(next => {
@@ -129,6 +133,7 @@ export default function JarvisAiCredit({ id, title }: { id: string; title: strin
     const features = featureLines(credit, text);
     const state = topUpStateLine(payment, text);
     const rate = rateNote(credit, text);
+    const access = settingsMayRequest(credit) ? accessView(credit, ask.outcome, locale, t) : null;
     body = <>
       <p className="ui-hint" role="status">{creditLine(credit, text)}</p>
       <div className="settings-usage-tiles">
@@ -145,7 +150,9 @@ export default function JarvisAiCredit({ id, title }: { id: string; title: strin
         {TOP_UP_PACKS_HKD.map(pack => <Button key={pack} kind="secondary" disabled={blocked !== null || busy || payment === 'waiting'} onClick={() => topUp(pack)} onError={failed}>{text(`Top up HK$${pack}`, `增值 HK$${pack}`)}</Button>)}
         {page && payment !== 'confirmed' && <Button kind="quiet" onClick={reopen} onError={failed}>{t('reopenCheckout')}</Button>}
         {payment === 'unconfirmed' && <Button kind="quiet" onClick={() => read()}>{t('refresh')}</Button>}
+        {access?.button && <Button kind="secondary" busy={ask.busy} onClick={ask.ask}>{ask.busy ? t('testCreditSending') : t('testCreditRequest')}</Button>}
       </div>
+      {access?.line && <p className={access.alert ? 'ui-secret-error' : 'ui-hint'} role={access.alert ? 'alert' : 'status'}>{access.line}</p>}
       {blocked && <p className="ui-hint">{blocked}</p>}
       {state && <p className="ui-hint" role="status">{state}</p>}
       {error && <p className="ui-secret-error" role="alert">{error}</p>}

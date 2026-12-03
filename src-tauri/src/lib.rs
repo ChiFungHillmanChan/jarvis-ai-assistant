@@ -496,6 +496,7 @@ pub fn run() {
             commands::payments::payments_start_topup,
             commands::payments::jarvis_ai_usage,
             commands::payments::jarvis_ai_billing_history,
+            commands::payments::jarvis_ai_request_access,
             commands::account::account_status,
             commands::account::account_sign_in,
             commands::account::account_cancel_sign_in,
@@ -719,6 +720,7 @@ mod tests {
             "commands::payments::payments_start_topup",
             "commands::payments::jarvis_ai_usage",
             "commands::payments::jarvis_ai_billing_history",
+            "commands::payments::jarvis_ai_request_access",
         ] {
             assert!(handler_block.contains(command), "{command} must be registered in generate_handler!");
         }
