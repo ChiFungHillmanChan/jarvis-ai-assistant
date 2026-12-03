@@ -31,7 +31,21 @@ test('a new access request may publish to its env\'s credit-alerts topic only, a
   const publish = statements.filter((st: any) => JSON.stringify(st.Action).includes('sns:'));
   assert.deepEqual(publish, [{ Action: 'sns:Publish', Effect: 'Allow', Resource: { Ref: topicId } }]);
   const cognito = statements.filter((st: any) => JSON.stringify(st.Action).includes('cognito-idp:'));
-  assert.deepEqual(cognito.map((st: any) => st.Action), ['cognito-idp:AdminGetUser']);
+  // AdminGetUser only, and only on this env's user pool.
+  assert.deepEqual(cognito.map((st: any) => [st.Action, st.Resource]), [['cognito-idp:AdminGetUser',
+    { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, ':cognito-idp:ap-southeast-1:111111111111:userpool/ap-southeast-1_fixture']] }]]);
+  // It reads the grants table (to skip users who already have access) and writes nothing there.
+  assert.equal(vars.AI_GRANTS_TABLE, 'fixture-ai-grants');
+  const grantsArn = { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, ':dynamodb:ap-southeast-1:111111111111:table/fixture-ai-grants']] };
+  const onGrants = statements.filter((st: any) => JSON.stringify(st.Resource) === JSON.stringify([grantsArn]) || JSON.stringify(st.Resource) === JSON.stringify(grantsArn));
+  assert.ok(onGrants.length > 0);
+  assert.deepEqual(onGrants.flatMap((st: any) => [].concat(st.Action)), ['dynamodb:Query']);
+  // A failed or late alert is counted from its EMF log line and alarms on the same topic.
+  const alarms = ofType(template, 'AWS::CloudWatch::Alarm').filter((al: any) => al.Properties.AlarmName === 'jarvis-sandbox-access-request-alert-failed');
+  assert.equal(alarms.length, 1);
+  const al = alarms[0].Properties;
+  assert.deepEqual([al.Namespace, al.MetricName, al.Dimensions, al.Statistic, al.Period, al.Threshold, al.ComparisonOperator, al.EvaluationPeriods, al.TreatMissingData, al.AlarmActions],
+    ['Jarvis/AccessRequests', 'AlertFailed', [{ Name: 'Env', Value: 'sandbox' }], 'Sum', 300, 1, 'GreaterThanOrEqualToThreshold', 1, 'notBreaching', [{ Ref: topicId }]]);
   // The topic emails the founder, who is its only subscriber when billingAlertEmail is set.
   const subs = ofType(template, 'AWS::SNS::Subscription').filter((sub: any) => sub.Properties.TopicArn?.Ref === topicId);
   assert.ok(subs.every((sub: any) => sub.Properties.Protocol === 'email'));

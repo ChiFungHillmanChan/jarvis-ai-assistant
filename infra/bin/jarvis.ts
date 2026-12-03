@@ -56,7 +56,8 @@ const payment = new PaymentStack(app, `Jarvis-${env}-Payment`, {
   userMetaTable: data.userMetaTable,
   userPool: auth.userPool,
   userPoolClient: auth.userPoolClient,
-  // Every env runs the AI proxy, so /me gives every env's signed-in users their one automatic trial.
+  // Only lets /me write an automatic trial. Trials stay off until a stored config row turns them on
+  // (autoTrialCreditMicros is 0 in the shipped config), so this alone gives no one free credit.
   aiAutoTrial: true,
   aiTables: data.aiTables,
   billingAlertEmail: ctx.billingAlertEmail,

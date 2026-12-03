@@ -334,7 +334,7 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 | 每名用戶每分鐘 | `chat` 30、`voice` 30、`mail_analysis` 30、`mail_sort` 150（各自計算） |
 | 每名用戶同時進行 | 8 個請求 |
 | 單次請求時限 | 300 秒（Lambda timeout） |
-| 全域每日上限 | 已收費 US$200（`globalDailyCapMicros`，可在設定列更改） |
+| 全域每日上限 | 已收費 prod US$20、dev US$5、sandbox US$10（`globalDailyCapMicrosByEnv`，可在設定列以 `globalDailyCapMicros` 更改；見「JARVIS AI 營運」） |
 | Bedrock 月度預算 | 每個環境各一個，預設 sandbox US$100、dev US$20、prod US$200（部署時以 `--context bedrockBudgetUsd=<美元>` 更改）；實際花費達 150% 時該環境的 kill switch 自動啟動。預算計算的是整個 AWS 帳戶的 Bedrock 花費，見「JARVIS AI 營運」 |
 
 ### `GET /me` 的 `jarvisAi`
@@ -655,7 +655,9 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 
 設定列（見下文「JARVIS AI 營運」）的三個欄位：`hkdPerUsdE4`（70000 至 90000）、`topUpPacksHkd`（1 至 10 個互不相同的正整數，每個不多於 10000）、`creditExpiryMonths`（1 至 60）。預設值在 `config/jarvis-ai.json`，並有測試確保與 `registry/registry.json` 的 `managed.hkd_per_usd`、`managed.top_up_packs_hkd`、`managed.credit_expiry_months` 相同。設定列存在但缺少這三個欄位時使用預設值；任何一個超出範圍時整個設定列無效，等同全域暫停。更改匯率只影響其後入帳的額度。更改面額時，須同時部署對應的 `stripeTopUpPriceIds`。
 
-Pro 訂閱的月度額度是 `includedMicros`，預設 12820512 微美元，即 HK$100 按 7.8 的匯率換算並向下取整（與 HK$100 面額入帳的微美元相同），`allowance.included_hkd` 顯示 `"100.00"`；測試確保它與 `registry/registry.json` 的 `managed.allowances_usd_micros.pro` 相同。這個額度只在設定列的 `subscriptionAccess` 為 `true` 時適用（預設 `false`，即訂閱本身不給予 JARVIS AI）；Pro 每月可用的上限是 `defaultCapMicros`（US$60），不是 `includedMicros`。更改匯率不會改變 `includedMicros`，HK$ 顯示會隨之改變。
+Pro 訂閱的月度額度是 `includedMicros`，預設 12820512 微美元，即 HK$100 按 7.8 的匯率換算並向下取整（與 HK$100 面額入帳的微美元相同），`allowance.included_hkd` 顯示 `"100.00"`；測試確保它與 `registry/registry.json` 的 `managed.allowances_usd_micros.pro` 相同。這個額度只在設定列的 `subscriptionAccess` 為 `true` 時適用（預設 `false`，即訂閱本身不給予 JARVIS AI）。**`includedMicros` 是硬性上限**：該期用完後，請求只可由增值額度支付（先用月度額度，再按到期日最早的增值額度），沒有增值額度時回 402 `cap_reached`。伺服器不會向 Stripe 按用量收費，所以不存在超額收費。`/me` 的 `includedMicros` 及 `capMicros` 就是代理執行的數字（用戶列的 `aiCapMicros` 仍可個別改變上限）。`defaultCapMicros` 已不再使用，只為令舊的設定列仍然有效而保留。Team 訂閱沒有 JARVIS AI 額度。
+
+**警告：除非確定要讓訂閱本身給予 JARVIS AI，否則不要把 `subscriptionAccess` 設為 `true`。** 設為 `true` 後（最遲約 30 秒生效），每個 `active` 的 Pro 訂閱即時每期得到 HK$100 的用量，`trialing` 的訂閱得到 `trialCreditMicros`（US$20 已收費），都不經創辦人批准，並且計入全域每日上限及 Bedrock 預算（見「全域每日上限的設定」）。這一項只能經設定列更改；建立設定列時須檢查它仍是 `false`。更改匯率不會改變 `includedMicros`，HK$ 顯示會隨之改變。
 
 ### Stripe 設定
 
@@ -678,7 +680,7 @@ Pro 訂閱的月度額度是 `includedMicros`，預設 12820512 微美元，即 
 - 逾時的預留如果其請求的用量紀錄已經存在（正常流程不會出現：結算時用量紀錄與預留是同一個交易），排程會釋放該預留，不再寫第二筆用量紀錄，亦不扣額度，並記下標記 `hold_already_recorded` 讓創辦人核對。
 - **寫入失敗的處理**：帳本的每次變動只有在「另一個寫入搶先更改了同一用戶的資料」（帳戶版本檢查不成立）或 DynamoDB 回報交易衝突時才會重新讀取再試，最多 24 次，仍失敗才回報忙碌。其他原因（另一個條件不成立、節流、驗證錯誤）會立即失敗，並在日誌寫入一行 `credit_write_rejected`，內容只有每項被拒寫入的次序、種類、資料表及 DynamoDB 的原因代碼，沒有用戶、金額或內容。
 - **單一交易的上限**：DynamoDB 一個交易最多 100 項寫入。到期處理每筆額度一個交易，不受影響。一筆退款（或敗訴的爭議）如果要從大約 45 筆以上的其他額度扣回不足之數，便會超出上限，永遠無法寫入：這時帳本不作任何變更，記下標記 `change_too_large`（`details` 有種類、退款或爭議 id、額度 id、金額及所需寫入數目），webhook 回覆成功以免 Stripe 反覆重送，須由創辦人人手處理（爭議敗訴的話，該用戶會維持停用直至處理）。一般使用不會遇到：用戶須同時持有數十筆仍有餘額的額度。
-- 需要人手處理的事件會寫入帳本的 `#flag` 分割區，並送出 CloudWatch 指標 `Jarvis/Credits` 的 `CreditFlag`；警報 `jarvis-<env>-credit-flag` 及 `jarvis-<env>-credit-maintenance-errors` 經 SNS topic `jarvis-<env>-credit-alerts` 以電郵通知（首次部署後須在電郵內確認訂閱）。同一 topic 亦送出 JARVIS AI 使用權申請的電郵（見「JARVIS AI 營運」的「批准用戶的免費額度」）。種類：`payment_mismatch`（付款與任何面額不符，沒有入帳）、`currency_mismatch`、`dispute_opened`、`dispute_lost`、`dispute_status_unknown`、`debt_recorded`、`refund_exceeds_purchase`、`refund_reversed`（已收回額度的退款其後失敗或取消，額度不會自動補回；用戶同時收到 `refund_failed` 通知；處理方法見下文「創辦人處理標記的方法」）、`refund_not_applied`（退款先被回報失敗，其後到達的「已成功」事件沒有收回額度；每筆退款只記一次）、`stale_reservation`（按估算收費）、`hold_already_recorded`（逾時的預留已有用量紀錄，已釋放而沒有再收費）、`unfunded_spend`（實際收費超出預留，超出部分沒有扣除）、`change_too_large`（變更超出單一交易上限，沒有寫入）。`debt_recorded` 有兩個來源：退款或爭議敗訴時記下的欠款（`ref` 是退款或爭議 id），以及請求結算時記下的欠款（`ref` 是請求 id，`details` 有 `requestId`、`lotId`、`debtMicros`）。
+- 需要人手處理的事件會寫入帳本的 `#flag` 分割區，並送出 CloudWatch 指標 `Jarvis/Credits` 的 `CreditFlag`；警報 `jarvis-<env>-credit-flag` 及 `jarvis-<env>-credit-maintenance-errors` 經 SNS topic `jarvis-<env>-credit-alerts` 以電郵通知（首次部署後須在電郵內確認訂閱）。同一 topic 亦送出 JARVIS AI 使用權申請的電郵（見「JARVIS AI 營運」的「批准用戶的免費額度」），**所以這個 topic 的訊息含有申請人的電郵地址**。訂閱者只有 `billingAlertEmail`。topic 沒有伺服器端加密：AWS 管理的 SNS 金鑰（`alias/aws/sns`）不可用，因為 CloudWatch 警報不能發送到以它加密的 topic（它的金鑰政策不可更改），這裏的所有警報都會靜默失效；要加密須另建自管 KMS 金鑰並容許 CloudWatch 使用，現時沒有實行。種類：`payment_mismatch`（付款與任何面額不符，沒有入帳）、`currency_mismatch`、`dispute_opened`、`dispute_lost`、`dispute_status_unknown`、`debt_recorded`、`refund_exceeds_purchase`、`refund_reversed`（已收回額度的退款其後失敗或取消，額度不會自動補回；用戶同時收到 `refund_failed` 通知；處理方法見下文「創辦人處理標記的方法」）、`refund_not_applied`（退款先被回報失敗，其後到達的「已成功」事件沒有收回額度；每筆退款只記一次）、`stale_reservation`（按估算收費）、`hold_already_recorded`（逾時的預留已有用量紀錄，已釋放而沒有再收費）、`unfunded_spend`（實際收費超出預留，超出部分沒有扣除）、`change_too_large`（變更超出單一交易上限，沒有寫入）。`debt_recorded` 有兩個來源：退款或爭議敗訴時記下的欠款（`ref` 是退款或爭議 id），以及請求結算時記下的欠款（`ref` 是請求 id，`details` 有 `requestId`、`lotId`、`debtMicros`）。
 - **JARVIS 自行承擔的金額有記錄，可以加總。** `unfunded_spend` 的 `details.unfundedMicros` 是確實承擔的金額（已收費金額中，月度額度及增值額度都沒有支付的部分）；同一數字亦寫在該請求的用量列（`unfundedMicros`）及該期的統計列（`unfundedMicros` 累計）。`stale_reservation` 的 `details.absorbedMaxMicros` 是按估算收費時**最多可能**承擔的金額（該請求的最高可能收費減去已收的估算），同一數字亦寫在該用量列（`absorbedMaxMicros`）；實際數字無從得知，因為回覆從未送達伺服器。兩者都是整數微美元、已收費金額。查詢帳本 `#flag` 分割區並按種類加總，即得出總數。請求結算時記為欠款的金額不是 JARVIS 承擔的金額：它記在用量列及統計列的 `debtMicros`，由用戶下一次增值償還。
 - 日誌及資料列只有 id、金額、時間及種類，沒有電郵或任何內容。
 
@@ -771,6 +773,18 @@ caffeinate -i npm run deploy:dev -- --exclusively Jarvis-dev-Payment
 
 **dev 實測（測試卡）。** 以 debug／QA 版 App 連接 dev，五個值只在指令行設定，絕不寫入 `.env`：`JARVIS_PAYMENT_API`（`Jarvis-dev-Payment` 的 `ApiBaseUrl`）、`JARVIS_COGNITO_DOMAIN`（`Jarvis-dev-Auth` 的 `UserPoolDomainUrl`）、`JARVIS_COGNITO_CLIENT_ID`（`Jarvis-dev-Auth` 的 `UserPoolClientId`）、`JARVIS_AI_PROXY_URL`（`Jarvis-dev-AiProxy` 的 `AiProxyUrl`）及 `JARVIS_ACCOUNTS_ONLY=1`。核對：新帳戶登入後 `/me` 顯示 `state: "none"`（沒有自動試用），以 JARVIS AI 對話得到 402 `not_entitled`；以 `4242 4242 4242 4242` 購買 HK$50，餘額顯示 HK$50.00，對話一次後由增值額度扣減；按「JARVIS AI 營運」的「批准用戶的免費額度」以 `--env dev` 為另一個測試帳戶授出 US$20、30 日，`/me` 顯示 `state: "grant_trial"`，有授權而又有增值額度時，請求先由授權支付，`GET /usage` 的 `funding_source` 可以核對；在 Stripe 測試模式全額退款，額度被收回並出現退款通知。
 
+### sandbox：下次部署時的改變
+
+sandbox 沒有設定列，所以使用 `config/jarvis-ai.json` 的新預設值。與 `main` 比較，下次部署 sandbox 的 AiProxy 及 Payment 後：
+
+- **自動試用停止**：`autoTrialCreditMicros` 由 US$1 改為 0。新的 sandbox 用戶沒有任何免費額度，對話得到 402 `not_entitled`；已送出的自動試用維持至到期。
+- 全域每日上限維持 US$10 已收費；Bedrock 預算維持 US$100，kill switch 在 US$150，名稱不變。
+- Pro 的月度額度改為 HK$100（12820512 微美元）並成為硬性上限；sandbox 的 `subscriptionAccess` 是 `false`，所以實際上沒有影響。
+- 使用權申請（`POST /me/ai-access-request`）新記下時，經 `jarvis-sandbox-credit-alerts` 發電郵（含申請人電郵地址）；申請人已有有效授權時不發。該函式新增環境變數 `ENV_NAME`、`USER_POOL_ID`、`ACCESS_ALERT_TOPIC_ARN`、`AI_GRANTS_TABLE`，新增權限：該 topic 的 `sns:Publish`、user pool 的 `cognito-idp:AdminGetUser`、grants 表的 `dynamodb:Query`（及資料金鑰的 `kms:Decrypt`）。
+- 新增警報 `jarvis-sandbox-access-request-alert-failed`。
+
+AiProxy、Auth、Data、Observability 及 Audit 的 template 除 Lambda 程式外沒有改變。
+
 ### prod：部署
 
 prod 的 live webhook endpoint 已存在（網址是 `Jarvis-prod-Payment` 的輸出 `StripeWebhookUrl`），先在 Stripe（live 模式）為它加入上述五個事件；live 金鑰已在 `jarvis/prod/stripe`。
@@ -804,9 +818,24 @@ caffeinate -i npm run deploy:prod -- --exclusively Jarvis-prod-Registry
 
 第 3 步（Payment）同時把 Stripe secret 的讀取鎖擴大至新的 `jarvis-prod-stripe-topup` 函式。部署後確認 `jarvis-prod-ai-alerts` 及 `jarvis-prod-credit-alerts` 的電郵訂閱。
 
+**prod 煙霧測試（部署後、發佈 App 之前）。** 用一個測試帳戶，不用真實用戶：
+
+1. 以 debug／QA 版 App 連接 prod（與上文 dev 實測相同的五個值，改用 prod 的輸出，只在指令行設定），以測試帳戶登入一次。
+2. 授出一個小額授權：`node scripts/grant.ts create <測試帳戶電郵> --type trial --usd 1 --days 1 --env prod`。
+3. App 顯示的 JARVIS AI 狀態取自 `/me`，核對：`state` 為 `grant_trial`，`includedMicros` 及 `capMicros` 都是 1000000，`hardStop` 為 `true`，`usedMicros` 為 0。
+4. 以 JARVIS AI 對話一次，訊息內放一個獨特字詞（例如 `smoke-` 加上幾個隨機字母）。再看 `/me`：`usedMicros` 大於 0 而小於 1000000。
+5. 確認日誌沒有內容：下面的指令應該不列出任何事件（只看最近 15 分鐘）。
+   ```bash
+   aws logs filter-log-events --profile jarvis-deploy --region ap-southeast-1 \
+     --log-group-name /aws/lambda/jarvis-prod-ai-proxy --start-time "$(( ($(date +%s) - 900) * 1000 ))" \
+     --filter-pattern '"<獨特字詞>"' --query 'length(events)'
+   ```
+   結果應為 `0`。同一時段不加 `--filter-pattern` 時應有該請求的日誌行（證明查對了日誌群組）。
+6. 收回授權：`node scripts/grant.ts list <測試帳戶電郵> --env prod` 取得 grantId，然後 `node scripts/grant.ts revoke <測試帳戶電郵> <grantId> --env prod`。
+
 另可選擇部署 `Jarvis-prod-Auth`：prod 的 app client 仍容許 `ALLOW_USER_SRP_AUTH`，現行程式只容許 refresh token（只經 hosted UI 登入）。這是收緊，app client id 不變；App 不使用 SRP 登入。
 
-**prod 註冊表的發佈。** 第 4 步之後：
+**prod 註冊表的發佈。** 發佈要經 GitHub Actions。2026-11-21 Actions 曾因帳單問題停止執行；2026-12-02 Registry 及 CI workflow 已再次成功執行，但發佈前仍先在 Actions 頁確認最近的 run 成功。**沒有人手的替代方法**：簽署私鑰只存在於 GitHub secret `REGISTRY_SIGNING_KEY`（擁有人 2026-11-16 的決定，沒有其他副本），本機無法簽署。Actions 不可用時跳過這一節：帳戶版 App 使用內置的註冊表，不受影響（見本節最後一段）。第 4 步之後：
 
 1. 讀出 `Jarvis-prod-Registry` 的輸出 `RegistryPublisherRoleArn`、`RegistryBucketName` 及 `RegistryUrl`，以及 `Jarvis-dev-Registry` 的 `RegistryUrl`。
 2. 在 GitHub 的 environment `registry-prod`（已存在）加入三個變數：`REGISTRY_ROLE_ARN`、`REGISTRY_BUCKET`（prod 的兩個輸出）及 `REGISTRY_DEV_URL`（dev 的 `RegistryUrl`）。現時這個 environment 沒有任何變數，所以 prod 發佈會失敗。
@@ -868,7 +897,7 @@ aws budgets execute-budget-action --profile jarvis-deploy \
 
 若本月花費仍高於 150%，reset 後 action 可能立即再次觸發；先處理花費來源，或接受它再次封鎖。不要為了繞過它而移除 policy 或預算。
 
-**為所有人暫停 AI，或調整全域每日上限。** 兩者都在 DynamoDB 表 `jarvis-<env>-ai-config`，鍵為 `{"config": "current"}` 的那一列，設定以 JSON 字串存放在 `body` 欄位內：`globalPause`（`true` 即暫停，請求回 503 `paused`）及 `globalDailyCapMicros`（當日香港時間所有用戶合計的 billed 微美元上限，整數；shipped default 為 200000000，即 US$200）。同一列亦有 `autoTrialCreditMicros`、`autoTrialDays` 及 `autoTrialMaxPerDay`（自動試用的額度、日數及每日名額）以及 `multiplierBps`（收費倍數，20000 即 2 倍）；設定列一旦存在，列內的值會蓋過 `config/jarvis-ai.json` 的預設值，而且列內缺少任何一個自動試用欄位即代表自動試用關閉。proxy 最多快取 30 秒，`/me` 每次重讀，毋須部署；改動最遲約 30 秒生效。
+**為所有人暫停 AI，或調整全域每日上限。** 兩者都在 DynamoDB 表 `jarvis-<env>-ai-config`，鍵為 `{"config": "current"}` 的那一列，設定以 JSON 字串存放在 `body` 欄位內：`globalPause`（`true` 即暫停，請求回 503 `paused`）及 `globalDailyCapMicros`（當日香港時間所有用戶合計的 billed 微美元上限，整數；列內沒有這個欄位時用該環境的預設：prod 20000000、dev 5000000、sandbox 10000000，即已收費 US$20、US$5、US$10）。同一列亦有 `autoTrialCreditMicros`、`autoTrialDays` 及 `autoTrialMaxPerDay`（自動試用的額度、日數及每日名額）以及 `multiplierBps`（收費倍數，20000 即 2 倍）；設定列一旦存在，列內的值會蓋過 `config/jarvis-ai.json` 的預設值，而且列內缺少任何一個自動試用欄位即代表自動試用關閉。proxy 最多快取 30 秒，`/me` 每次重讀，毋須部署；改動最遲約 30 秒生效。
 
 ```bash
 # 1. 在 infra/ 內把現有的列存成 ai-config-item.json；內容為 null 代表尚未建立，第 2 步會改用 defaults
@@ -876,11 +905,12 @@ aws dynamodb get-item --profile jarvis-deploy --region ap-southeast-1 \
   --table-name jarvis-<env>-ai-config --key '{"config":{"S":"current"}}' \
   --query Item --output json > ai-config-item.json
 
-# 2. 以現有列的 body 為底（列不存在時用 config/jarvis-ai.json 的完整 defaults），只修改指定的欄位，
+# 2. 以現有列的 body 為底（列不存在時用 config/jarvis-ai.json 的 defaults，但不寫入 globalDailyCapMicros，
+#    令該環境繼續使用自己的預設上限；加 CAP 時才寫入），只修改指定的欄位，
 #    其餘欄位原樣保留，結果寫回 ai-config-item.json。指令前不加變數即不作任何修改。
 #    暫停：在指令前加 PAUSE=true；恢復：加 PAUSE=false；改上限：加 CAP=<微美元整數>（例如 CAP=5000000 即 US$5）
 #    關閉自動試用：加 TRIALS=off（把 autoTrialCreditMicros 設為 0）；開啟：加 TRIALS=on TRIAL_CREDIT=<微美元整數>（例如 1000000 即 US$1，最多 20000000；日數及每日名額改回 defaults 的值）
-node -e 'const fs=require("fs");const row=JSON.parse(fs.readFileSync("ai-config-item.json","utf8"));const defaults=require("./config/jarvis-ai.json").defaults;const d=row?JSON.parse(row.body.S):{...defaults};if(process.env.PAUSE&&!["true","false"].includes(process.env.PAUSE))throw new Error("PAUSE must be true or false");if(process.env.PAUSE)d.globalPause=process.env.PAUSE==="true";if(process.env.CAP)d.globalDailyCapMicros=Number(process.env.CAP);if(!Number.isSafeInteger(d.globalDailyCapMicros)||d.globalDailyCapMicros<=0)throw new Error("CAP must be a positive integer");if(process.env.TRIALS&&!["on","off"].includes(process.env.TRIALS))throw new Error("TRIALS must be on or off");if(process.env.TRIALS==="off")d.autoTrialCreditMicros=0;if(process.env.TRIALS==="on"){const c=Number(process.env.TRIAL_CREDIT);if(!/^\d+$/.test(process.env.TRIAL_CREDIT??"")||c<1||c>20000000)throw new Error("TRIALS=on needs TRIAL_CREDIT from 1 to 20000000");d.autoTrialCreditMicros=c;for(const k of ["autoTrialDays","autoTrialMaxPerDay"])d[k]=defaults[k]}fs.writeFileSync("ai-config-item.json",JSON.stringify({config:{S:"current"},body:{S:JSON.stringify(d)}}))'
+node -e 'const fs=require("fs");const row=JSON.parse(fs.readFileSync("ai-config-item.json","utf8"));const defaults=require("./config/jarvis-ai.json").defaults;const {globalDailyCapMicros:_envCap,...shipped}=defaults;const d=row?JSON.parse(row.body.S):{...shipped};if(process.env.PAUSE&&!["true","false"].includes(process.env.PAUSE))throw new Error("PAUSE must be true or false");if(process.env.PAUSE)d.globalPause=process.env.PAUSE==="true";if(process.env.CAP)d.globalDailyCapMicros=Number(process.env.CAP);if(d.globalDailyCapMicros!==undefined&&(!Number.isSafeInteger(d.globalDailyCapMicros)||d.globalDailyCapMicros<=0))throw new Error("CAP must be a positive integer");if(process.env.TRIALS&&!["on","off"].includes(process.env.TRIALS))throw new Error("TRIALS must be on or off");if(process.env.TRIALS==="off")d.autoTrialCreditMicros=0;if(process.env.TRIALS==="on"){const c=Number(process.env.TRIAL_CREDIT);if(!/^\d+$/.test(process.env.TRIAL_CREDIT??"")||c<1||c>20000000)throw new Error("TRIALS=on needs TRIAL_CREDIT from 1 to 20000000");d.autoTrialCreditMicros=c;for(const k of ["autoTrialDays","autoTrialMaxPerDay"])d[k]=defaults[k]}fs.writeFileSync("ai-config-item.json",JSON.stringify({config:{S:"current"},body:{S:JSON.stringify(d)}}))'
 
 # 3. 整列寫入
 aws dynamodb put-item --profile jarvis-deploy --region ap-southeast-1 \
@@ -889,15 +919,27 @@ aws dynamodb put-item --profile jarvis-deploy --region ap-southeast-1 \
 
 `body` 必須是完整、有效的設定，不可只寫 `globalPause` 或 `globalDailyCapMicros` 兩個欄位；內容無效時 proxy 會失效關閉（fail closed），等同全域暫停。列不存在時 proxy 使用 `config/jarvis-ai.json` 的 defaults，所以只有要暫停、改上限或更改自動試用時才需建立這一列。`ai-config-item.json` 寫入後即可刪除，不要提交。
 
-**設定列會凍結該環境的其他預設值。** 列不存在時，該環境使用 `config/jarvis-ai.json` 的現行預設值，部署新版本即會更新（例如 Pro 的 `includedMicros`、價格及模型）。上面第 2 步在列不存在時，會把當時的全部預設值複製入列；其後即使部署新的預設值，該環境仍使用列內的舊值，直至再寫一次該列（列內的值以 `config/jarvis-ai.json` 為準手動更新）。所以只有確實要暫停、改上限或更改自動試用時才建立這一列；建立前先確認列內的其他欄位就是想要的值。
+**設定列會凍結該環境的其他預設值。** 列不存在時，該環境使用 `config/jarvis-ai.json` 的現行預設值，部署新版本即會更新（例如 Pro 的 `includedMicros`、價格及模型）。上面第 2 步在列不存在時，會把當時的全部預設值（每日上限除外，它仍按環境預設，除非加了 `CAP`）複製入列；其後即使部署新的預設值，該環境仍使用列內的舊值，直至再寫一次該列（列內的值以 `config/jarvis-ai.json` 為準手動更新）。所以只有確實要暫停、改上限或更改自動試用時才建立這一列；建立前先確認列內的其他欄位就是想要的值。
 
 **全域每日上限的設定。** 每個環境有自己的設定表（`jarvis-<env>-ai-config`），所以上限本來就是按環境設定的：用上面三個步驟，在第 2 步加 `CAP=<微美元整數>`。上限按香港日計算所有用戶已收費金額的合計（不是 AWS 成本；以 2 倍收費計，US$10 已收費約等於 US$5 的 Bedrock 成本），到達後該環境所有請求回應 503 `paused`，直至香港時間翌日。DECISIONS 所訂的「上限 = 有使用權的活躍用戶數 × 每名用戶每日上限」並沒有自動計算：伺服器沒有每名用戶的每日上限（`registry.json` 的 `managed.per_user_daily_cap` 只是記錄，代理不會讀取；每名用戶每日只在超過已收費 US$20 時發出警報），上限是一個固定數字，須由創辦人隨用戶數目調整。
 
-預設的 US$200 已收費（約 US$100 Bedrock 成本）等於 100 名有使用權的用戶 × `per_user_daily_cap` 的 US$2，正常用量不會碰到上限；它的作用是防止單日失控，不是控制免費額度。免費額度由創辦人逐個批准（每人 US$20 已收費、30 日，即最多約 US$10 成本），所以送出多少由批准的人數決定；增值用戶則已預付，並按 2 倍收費。**真正的硬性限制是月度預算的 kill switch**：prod 的 kill switch 在 US$300 成本（約 US$600 已收費），即使每日都到達上限，亦要約 3 日才會觸發。kill switch 觸發後該環境**所有**用戶（包括已付款的增值用戶）停用至人手卸下為止。按此，同一個月內獲批准而又全數用完的用戶如超過約 30 人（30 × US$10 = US$300），單是免費額度已足以觸發 kill switch；批准人數接近這個數目之前，先提高 prod 的預算，並留意 50%、80% 的預算提示電郵。要收緊上限，可用設定列調低（例如 `CAP=70000000`，令 kill switch 最快約 9 日才觸發）。dev 及 sandbox 使用同一預設上限，但它們的預算較低（kill switch 在 US$30 及 US$150 成本），所以在這兩個環境由預算先起作用。
+**每個環境的預設上限。** 設定列不存在、或列內沒有 `globalDailyCapMicros` 時，代理按自己的環境（Lambda 的 `ENV`）使用 `config/jarvis-ai.json` 的 `globalDailyCapMicrosByEnv`；不在表內的環境用 `defaults` 的 US$10。設定列寫明的上限優先。計算方法：已收費 = 2 × Bedrock 成本，所以每日成本 = 上限 ÷ 2；kill switch 在預算的 150%；每日都到達上限時，觸發 kill switch 所需日數 = kill switch ÷ 每日成本。
+
+| 環境 | 每日上限（已收費） | 每日成本 | kill switch（成本） | 每日都到上限時觸發所需日數 |
+| --- | --- | --- | --- | --- |
+| prod | US$20 | US$10 | US$300（預算 US$200） | 300 ÷ 10 = 30 日 |
+| dev | US$5 | US$2.50 | US$30（預算 US$20） | 30 ÷ 2.5 = 12 日 |
+| sandbox | US$10 | US$5 | US$150（預算 US$100） | 150 ÷ 5 = 30 日 |
+
+**預算計算的是整個帳戶的 Bedrock 花費**（三個環境合計）。三個環境每日都到達上限時，合計每日成本 US$17.50：dev 的 kill switch 在第 2 日觸發（30 ÷ 17.5 ≈ 1.7，只停用 dev），prod 的在第 18 日觸發（300 ÷ 17.5 ≈ 17.1）。
+
+上限計算該環境所有用戶的合計，包括已付款的增值用戶，到達後**所有**請求回 503 `paused`，直至香港時間翌日。prod 的 US$20 已收費只等於一名用戶的每日警報門檻，亦等於一名獲批准的用戶一日內用完全部 US$20 免費額度；所以這是上線初期的保守值。付費用戶增加、或有用戶回報 `paused` 時，以設定列提高（例如 `CAP=50000000`：每日成本 US$25，kill switch 最快第 12 日觸發），提高前先按上表重新計算日數。
+
+免費額度由創辦人逐個批准（每人 US$20 已收費、30 日，即最多約 US$10 成本），所以送出多少由批准的人數決定；增值用戶則已預付，並按 2 倍收費。**真正的硬性限制是月度預算的 kill switch**，觸發後該環境**所有**用戶（包括已付款的增值用戶）停用至人手卸下為止。同一個月內獲批准而又全數用完的用戶如超過約 30 人（30 × US$10 = US$300），單是免費額度已足以觸發 prod 的 kill switch；批准人數接近這個數目之前，先提高 prod 的預算，並留意 50%、80% 的預算提示電郵。
 
 **批准用戶的免費額度（推廣：US$20、30 日）。** 自動試用預設關閉，新用戶沒有任何免費額度，對話得到 402 `not_entitled`；他們有兩個選擇：申請免費測試額度（由創辦人批准），或購買增值額度。亦可使用自己的 API key。
 
-**申請通知。** 用戶以 `POST /me/ai-access-request` 申請時，伺服器在 `user-meta` 記下時間（每名用戶每 24 小時最多一次）。只有新記下的申請會經該環境的 SNS topic `jarvis-<env>-credit-alerts` 發一封電郵給 `billingAlertEmail`；24 小時內重複的申請不會再發。電郵內容只有：環境、申請時間、Cognito user id、**申請人的電郵地址**，以及批准指令。**這封電郵含有申請人的電郵地址**，不要轉寄或貼到公開地方。讀不到申請人的電郵時，電郵照發，該欄寫「（未能讀取）」。發送失敗不影響申請（用戶仍得到 200，申請已記下），只記錄一行日誌 `access_request_alert_failed`（環境、用戶 id 的雜湊、步驟 `email` 或 `publish`、錯誤名稱；沒有電郵地址）；所以收不到電郵時，以下面的 `pending` 查看。
+**申請通知。** 用戶以 `POST /me/ai-access-request` 申請時，伺服器在 `user-meta` 記下時間（每名用戶每 24 小時最多一次）。只有新記下的申請會經該環境的 SNS topic `jarvis-<env>-credit-alerts` 發一封電郵給 `billingAlertEmail`；24 小時內重複的申請不會再發；申請人已有有效授權時，申請照樣記下，但不發電郵（讀取授權失敗時照發）。電郵內容只有：環境、申請時間、Cognito user id、**申請人的電郵地址**，以及批准指令。**這封電郵含有申請人的電郵地址**，不要轉寄或貼到公開地方。讀不到申請人的電郵時，電郵照發，該欄寫「（未能讀取）」。發送失敗或太慢不影響申請（用戶仍得到 200，申請已記下）：Cognito 及 SNS 每次呼叫最多試 2 次，每次 1.5 秒沒有回應即放棄，整個通知最多等 3 秒。失敗時記錄一行日誌 `access_request_alert_failed`（環境、用戶 id 的雜湊、步驟 `email`、`publish` 或 `deadline`、錯誤名稱；沒有電郵地址），同一行以 EMF 計入指標 `Jarvis/AccessRequests` 的 `AlertFailed`，警報 `jarvis-<env>-access-request-alert-failed`（5 分鐘內有 1 次即觸發）經同一 topic 通知。SNS 本身故障時這個警報亦可能送不到，所以收不到電郵時，以下面的 `pending` 查看。
 
 **批准步驟。** 用戶須先登入一次（令 user pool 內有該帳戶），然後：
 

@@ -179,7 +179,9 @@ test('each function gets exactly the ledger actions its code calls, on table ARN
     TblConfig: ['dynamodb:GetItem'],
   });
   // Subscriptions, the portal and access requests have nothing to do with the ledger.
-  for (const name of ['stripe-checkout', 'stripe-portal', 'ai-access-request']) assert.deepEqual(only(granted(t, name), 'TblCredits', 'TblUsage', 'TblPeriod', 'TblConfig', 'TblGrants'), {}, name);
+  for (const name of ['stripe-checkout', 'stripe-portal']) assert.deepEqual(only(granted(t, name), 'TblCredits', 'TblUsage', 'TblPeriod', 'TblConfig', 'TblGrants'), {}, name);
+  // An access request only checks for an active grant, so it may query the grants and nothing else of JARVIS AI.
+  assert.deepEqual(only(granted(t, 'ai-access-request'), 'TblCredits', 'TblUsage', 'TblPeriod', 'TblConfig', 'TblGrants'), { TblGrants: ['dynamodb:Query'] });
   // Nobody may scan the ledger or reach it through a wildcard.
   for (const name of ['stripe-webhook', 'stripe-topup', 'me', 'ai-history', 'ai-credit-maintenance']) {
     for (const s of statements(t, name)) {

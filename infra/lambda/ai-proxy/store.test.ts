@@ -328,3 +328,14 @@ test('a ledger write the database refuses is logged by the proxy as wired with k
   const state = await deps.credits.load('u1');
   assert.deepEqual([state.lots[0].remainingMicros, state.reservations.length], [6_410_256, 1]);
 });
+
+test('the proxy reads its own env ceiling when no config row is stored', async (t) => {
+  for (const [env, cap] of [['prod', 20_000_000], ['dev', 5_000_000], ['sandbox', 10_000_000]] as [string, number][]) {
+    const db = createFakeDynamo({ config: { key: ['config'] } });
+    const { DynamoDBDocumentClient } = require('@aws-sdk/lib-dynamodb');
+    t.mock.method(DynamoDBDocumentClient, 'from', () => ({ send: (command: any) => db[ROUTES[command.constructor.name]](command.input) }));
+    const deps = createDeps({ ...ENV, ENV: env });
+    t.mock.restoreAll();
+    assert.equal((await deps.loadConfig()).globalDailyCapMicros, cap, env);
+  }
+});

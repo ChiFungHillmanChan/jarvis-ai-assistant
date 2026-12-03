@@ -51,9 +51,9 @@ test('subscriptionAccess ships off, is false when a stored row omits it, and mus
   }
 });
 
-test('globalDailyCapMicros ships at US$200, takes the default when a stored row omits it, and must be a positive safe integer', () => {
-  // 100 entitled users at the registry's per-user daily cap (US$2 billed): normal use never meets it; the budget kill switch is the hard stop.
-  assert.equal(DEFAULT_CONFIG.globalDailyCapMicros, 200_000_000);
+test('globalDailyCapMicros ships at US$10, takes the default when a stored row omits it, and must be a positive safe integer', () => {
+  // Sandbox's ceiling, unchanged from main; dev and prod have their own (GLOBAL_DAILY_CAP_BY_ENV).
+  assert.equal(DEFAULT_CONFIG.globalDailyCapMicros, 10_000_000);
   const { globalDailyCapMicros, ...missing } = DEFAULT_CONFIG;
   assert.equal(parseConfig(missing).globalDailyCapMicros, DEFAULT_CONFIG.globalDailyCapMicros);
   assert.deepEqual(effectiveConfig({ config: 'current', body: JSON.stringify(missing) }), { config: DEFAULT_CONFIG, invalid: false });
@@ -172,4 +172,30 @@ test('a stored row that omits the top-up settings takes the shipped ones; a wron
   // The parsed packs are a copy: changing them cannot change the shipped defaults.
   parseConfig(DEFAULT_CONFIG).topUpPacksHkd.push(1);
   assert.deepEqual(DEFAULT_CONFIG.topUpPacksHkd, [50, 100, 200]);
+});
+
+test('each env has its own daily ceiling below its kill switch: prod US$20, dev US$5, sandbox US$10 billed', () => {
+  const { GLOBAL_DAILY_CAP_BY_ENV, defaultDailyCap } = loadTs('lambda/ai-proxy/config.ts');
+  assert.deepEqual(GLOBAL_DAILY_CAP_BY_ENV, { sandbox: 10_000_000, dev: 5_000_000, prod: 20_000_000 });
+  // Billed is 2x cost, so a day at the ceiling costs half of it; the kill switch is 150% of the env's Bedrock budget.
+  const killSwitchUsd = { sandbox: 150, dev: 30, prod: 300 } as Record<string, number>;
+  for (const [env, cap] of Object.entries(GLOBAL_DAILY_CAP_BY_ENV) as [string, number][]) {
+    assert.ok((cap / DEFAULT_CONFIG.multiplierBps * 10_000) / 1e6 * 5 < killSwitchUsd[env], `${env}: five days at the ceiling stay under the kill switch`);
+  }
+  assert.equal(defaultDailyCap('prod'), 20_000_000);
+  assert.equal(defaultDailyCap('dev'), 5_000_000);
+  assert.equal(defaultDailyCap('sandbox'), 10_000_000);
+  for (const other of [undefined, 'test', 'unknown', '__proto__', 'constructor']) assert.equal(defaultDailyCap(other), DEFAULT_CONFIG.globalDailyCapMicros, String(other));
+
+  // No row: the env's ceiling, everything else shipped.
+  assert.deepEqual(effectiveConfig(undefined, 'prod'), { config: { ...DEFAULT_CONFIG, globalDailyCapMicros: 20_000_000 }, invalid: false });
+  assert.equal(effectiveConfig(undefined, 'dev').config.globalDailyCapMicros, 5_000_000);
+  assert.equal(effectiveConfig(undefined).config, DEFAULT_CONFIG);
+  // A row without a ceiling takes the env's; a row that states one keeps it.
+  const { globalDailyCapMicros, ...missing } = DEFAULT_CONFIG;
+  assert.equal(effectiveConfig({ config: 'current', body: JSON.stringify(missing) }, 'prod').config.globalDailyCapMicros, 20_000_000);
+  assert.equal(effectiveConfig({ config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, globalDailyCapMicros: 7_000_000 }) }, 'prod').config.globalDailyCapMicros, 7_000_000);
+  // An invalid row pauses, and still carries the env's ceiling.
+  const bad = effectiveConfig({ config: 'current', body: '{' }, 'prod');
+  assert.deepEqual([bad.invalid, bad.config.globalPause, bad.config.globalDailyCapMicros], [true, true, 20_000_000]);
 });

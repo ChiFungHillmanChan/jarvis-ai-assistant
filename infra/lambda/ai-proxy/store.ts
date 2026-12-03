@@ -95,13 +95,14 @@ export function cachedConfig(
   read: () => Promise<Record<string, unknown> | undefined>,
   clock: () => number,
   ttlMs = 30_000,
+  env?: string,
 ): () => Promise<AiConfig> {
   let value: AiConfig | null = null;
   let readAt = 0;
   return async () => {
     const t = clock();
     if (value && t - readAt <= ttlMs) return value;
-    value = effectiveConfig(await read()).config;
+    value = effectiveConfig(await read(), env).config;
     readAt = t;
     return value;
   };
@@ -229,7 +230,7 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
       console.log(JSON.stringify({ event: 'config_invalid' }));
     }
     return out.Item;
-  }, Date.now);
+  }, Date.now, undefined, env.ENV);
 
   return {
     now: () => new Date(),
