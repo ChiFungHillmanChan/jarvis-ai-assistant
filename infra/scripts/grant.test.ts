@@ -319,7 +319,7 @@ test('pending parses with no user, and takes only --env and --profile', () => {
   for (const line of [`pending ${EMAIL}`, 'pending --usd 20', 'pending --env staging', 'pending --days 30']) assert.equal(typeof (args(line) as any).error, 'string', line);
 });
 
-test('pending lists requests from users with no active grant, oldest first, each with the US$20 / 30-day approve command, and writes nothing', async () => {
+test('pending lists requests from users with no active grant, oldest first, each with the US$5 / 30-day approve command, and writes nothing', async () => {
   const active = grantItem(OTHER, { type: 'trial', creditMicros: 20_000_000, days: 30 }, new Date(NOW.getTime() - 86_400_000), 'aa11');
   const expired = grantItem(THIRD, { type: 'trial', creditMicros: 1_000_000, days: 1 }, new Date(NOW.getTime() - 5 * 86_400_000), 'bb22');
   const { io, calls, text } = fake({
@@ -336,9 +336,9 @@ test('pending lists requests from users with no active grant, oldest first, each
   // OTHER has an active grant, so is not pending; THIRD's grant has expired, so is.
   assert.equal(text(), [
     `2026-12-01T09:00:00.000Z  ${SUB}  ${EMAIL}`,
-    `  node infra/scripts/grant.ts create ${SUB} --type trial --usd 20 --days 30 --env prod`,
+    `  node infra/scripts/grant.ts create ${SUB} --type trial --usd 5 --days 30 --env prod`,
     `2026-12-02T08:00:00.000Z  ${THIRD}  ${EMAIL}`,
-    `  node infra/scripts/grant.ts create ${THIRD} --type trial --usd 20 --days 30 --env prod`,
+    `  node infra/scripts/grant.ts create ${THIRD} --type trial --usd 5 --days 30 --env prod`,
     '2 pending access request(s) in prod. Nothing was written.',
   ].join('\n'));
   assert.equal(writes(calls), 0);
@@ -353,7 +353,7 @@ test('pending lists a user who asked again after their in-date grant was made, w
   assert.equal(text(), [
     `2026-12-02T08:30:00.000Z  ${OTHER}  ${EMAIL}`,
     `  asked again while holding an in-date trial grant (until ${active.validUntil}); it may be used up`,
-    `  node infra/scripts/grant.ts create ${OTHER} --type trial --usd 20 --days 30 --env prod`,
+    `  node infra/scripts/grant.ts create ${OTHER} --type trial --usd 5 --days 30 --env prod`,
     '1 pending access request(s) in prod. Nothing was written.',
   ].join('\n'));
 });
@@ -364,11 +364,11 @@ test('pending with no requests says so', async () => {
   assert.equal(text(), 'No pending access requests in sandbox.');
 });
 
-test('the approve command is the same in the CLI and in the access-request email, and it parses to US$20 for 30 days', () => {
+test('the approve command is the same in the CLI and in the access-request email, and it parses to US$5 for 30 days', () => {
   const { approveCommand: emailed } = loadTs('lambda/me/access.ts');
   for (const env of ['sandbox', 'dev', 'prod']) {
     assert.equal(approveCommand(env, SUB), emailed(env, SUB));
     const [, , ...argv] = approveCommand(env, SUB).split(' ');
-    assert.deepEqual(parseArgs(argv), { command: 'create', target: SUB, env, profile: 'jarvis-deploy', type: 'trial', creditMicros: 20_000_000, days: 30 });
+    assert.deepEqual(parseArgs(argv), { command: 'create', target: SUB, env, profile: 'jarvis-deploy', type: 'trial', creditMicros: 5_000_000, days: 30 });
   }
 });
