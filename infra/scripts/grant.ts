@@ -3,6 +3,7 @@
 //   node scripts/grant.ts list   <email-or-userId>
 //   node scripts/grant.ts create <email-or-userId> --type trial|complimentary_pro --usd <billed dollars> --days <n>
 //   node scripts/grant.ts revoke <email-or-userId> <grantId>
+//   node scripts/grant.ts pending      (read-only: access requests from users with no active grant)
 //   Options: --env sandbox|dev|prod (default sandbox), --profile <aws profile> (default jarvis-deploy)
 //
 // Run from infra/ with Node 24, after `npm ci` in lambda/me (the AWS SDK is loaded from there).
@@ -21,6 +22,7 @@ export const USAGE = `Usage:
   node scripts/grant.ts list   <email-or-userId>
   node scripts/grant.ts create <email-or-userId> --type trial|complimentary_pro --usd <billed dollars> --days <n>
   node scripts/grant.ts revoke <email-or-userId> <grantId>
+  node scripts/grant.ts pending
 Options:
   --env sandbox|dev|prod   default sandbox
   --profile <aws profile>  default jarvis-deploy
@@ -43,6 +45,7 @@ export type Args =
   | ({ command: 'list' } & Common)
   | ({ command: 'create'; type: string; creditMicros: number; days: number } & Common)
   | ({ command: 'revoke'; grantId: string } & Common)
+  | { command: 'pending'; env: string; profile: string }
   | { error: string };
 
 /** Billed dollars as whole micro-dollars, from the digits themselves so 0.1 is exactly 100000. Null when outside the contract. */
@@ -67,7 +70,13 @@ export function parseArgs(argv: string[]): Args {
   }
 
   const [command, target, ...rest] = positional;
-  if (command !== 'list' && command !== 'create' && command !== 'revoke') return { error: 'The command must be list, create or revoke' };
+  if (command === 'pending') {
+    const env = flags.env ?? 'sandbox';
+    if (!ENVS.includes(env)) return { error: `--env must be one of ${ENVS.join(', ')}` };
+    if (positional.length > 1 || ['type', 'usd', 'days'].some(name => name in flags)) return { error: 'pending takes no user and only --env and --profile' };
+    return { command, env, profile: flags.profile ?? 'jarvis-deploy' };
+  }
+  if (command !== 'list' && command !== 'create' && command !== 'revoke') return { error: 'The command must be list, create, revoke or pending' };
   if (target === undefined || !(EMAIL.test(target) || UUID.test(target))) return { error: 'Give the user as an email address or a Cognito user id' };
   const env = flags.env ?? 'sandbox';
   if (!ENVS.includes(env)) return { error: `--env must be one of ${ENVS.join(', ')}` };
@@ -131,6 +140,8 @@ export interface Io {
   /** Cognito ListUsers in the env's user pool. */
   users(filter: string): Promise<FoundUser[]>;
   query(input: Record<string, unknown>): Promise<GrantRow[]>;
+  /** Every user-meta row with an access request: its user id and request time only. */
+  accessRequests(table: string): Promise<{ userId: string; aiAccessRequestedAt: string }[]>;
   get(input: Record<string, unknown>): Promise<GrantRow | undefined>;
   put(input: Record<string, unknown>): Promise<void>;
   update(input: Record<string, unknown>): Promise<void>;
@@ -190,6 +201,7 @@ export async function run(args: Args, io: Io): Promise<number> {
     return 2;
   }
   const table = `jarvis-${args.env}-ai-grants`;
+  if (args.command === 'pending') return pending(args.env, table, io);
   const user = await resolveUser(args.target, io);
   if (!user) return 1;
   const now = io.now();
@@ -240,6 +252,27 @@ export async function run(args: Args, io: Io): Promise<number> {
   return 0;
 }
 
+/** The approve command for one user: US$20 of billed usage for 30 days (the same one the access-request email gives). */
+export const approveCommand = (env: string, userId: string): string =>
+  `node infra/scripts/grant.ts create ${userId} --type trial --usd 20 --days 30 --env ${env}`;
+
+/** Read-only: users who asked for access and have no active grant, oldest request first, each with its approve command. */
+async function pending(env: string, table: string, io: Io): Promise<number> {
+  const now = io.now();
+  const requests = (await io.accessRequests(`jarvis-${env}-user-meta`)).sort((a, b) => a.aiAccessRequestedAt.localeCompare(b.aiAccessRequestedAt));
+  let shown = 0;
+  for (const request of requests) {
+    const grants = await io.query({ TableName: table, KeyConditionExpression: 'userId = :u', ExpressionAttributeValues: { ':u': request.userId }, ConsistentRead: true });
+    if (grants.some(g => stateOf(g, now) === 'active')) continue;
+    const [user] = await io.users(`sub = "${request.userId}"`);
+    io.print(`${request.aiAccessRequestedAt}  ${request.userId}  ${user?.email ?? '(no account)'}${user && !user.enabled ? '  DISABLED' : ''}`);
+    io.print(`  ${approveCommand(env, request.userId)}`);
+    shown++;
+  }
+  io.print(shown === 0 ? `No pending access requests in ${env}.` : `${shown} pending access request(s) in ${env}. Nothing was written.`);
+  return 0;
+}
+
 /**
  * Shows the prompt and resolves with the line typed, or with null when the input closes first (stdin closed,
  * or piped from something that ended). Without this a closed stdin would end the process silently with exit 0.
@@ -264,7 +297,7 @@ function providersOf(identities: string | undefined): string[] {
 }
 
 /** The real client. Uses only the named profile: credentials in environment variables are ignored. */
-function awsIo(args: Common): Io {
+function awsIo(args: { env: string; profile: string }): Io {
   for (const name of ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN']) delete process.env[name];
   process.env.AWS_PROFILE = args.profile;
   const infra = path.resolve(path.dirname(process.argv[1]), '..');
@@ -272,7 +305,7 @@ function awsIo(args: Common): Io {
   const load = createRequire(path.join(infra, 'lambda/me/package.json'));
   const cognitoSdk = load('@aws-sdk/client-cognito-identity-provider');
   const { DynamoDBClient } = load('@aws-sdk/client-dynamodb');
-  const { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } = load('@aws-sdk/lib-dynamodb');
+  const { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand } = load('@aws-sdk/lib-dynamodb');
   const cognito = new cognitoSdk.CognitoIdentityProviderClient({ region });
   const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region }));
   const poolName = `jarvis-${args.env}-users`;
@@ -305,6 +338,19 @@ function awsIo(args: Common): Io {
       do {
         const page = await ddb.send(new QueryCommand({ ...input, ExclusiveStartKey: startKey }));
         items.push(...(page.Items ?? []));
+        startKey = page.LastEvaluatedKey;
+      } while (startKey);
+      return items;
+    },
+    async accessRequests(table) {
+      const items: { userId: string; aiAccessRequestedAt: string }[] = [];
+      let startKey: Record<string, unknown> | undefined;
+      do {
+        const page = await ddb.send(new ScanCommand({
+          TableName: table, FilterExpression: 'attribute_exists(aiAccessRequestedAt)',
+          ProjectionExpression: 'userId, aiAccessRequestedAt', ExclusiveStartKey: startKey,
+        }));
+        items.push(...(page.Items ?? []).filter((i: any) => typeof i.userId === 'string' && typeof i.aiAccessRequestedAt === 'string'));
         startKey = page.LastEvaluatedKey;
       } while (startKey);
       return items;

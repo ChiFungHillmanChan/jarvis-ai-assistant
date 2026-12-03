@@ -11,3 +11,27 @@ export function accessRequest(row: Record<string, unknown> | undefined, now: Dat
   }
   return { write: true, requestedAt: now.toISOString() };
 }
+
+/** The approval the founder runs for a request: a trial grant of US$20 billed usage for 30 days. */
+export const approveCommand = (env: string, userId: string): string =>
+  `node infra/scripts/grant.ts create ${userId} --type trial --usd 20 --days 30 --env ${env}`;
+
+/**
+ * The founder's email for a newly recorded access request: the env, the request time, the Cognito user id, the
+ * account email (null when it could not be read) and the approve command. Nothing else about the user.
+ */
+export function accessAlert(env: string, requestedAt: string, userId: string, email: string | null): { Subject: string; Message: string } {
+  return {
+    // SNS subjects are ASCII only.
+    Subject: `JARVIS ${env}: JARVIS AI access request`,
+    Message: [
+      `環境：${env}`,
+      `申請時間：${requestedAt}`,
+      `Cognito user id：${userId}`,
+      `電郵：${email ?? '（未能讀取）'}`,
+      '',
+      '批准（US$20 已收費用量、30 日），在 repo 根目錄執行：',
+      approveCommand(env, userId),
+    ].join('\n'),
+  };
+}

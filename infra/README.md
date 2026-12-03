@@ -678,7 +678,7 @@ Pro 訂閱的月度額度是 `includedMicros`，預設 12820512 微美元，即 
 - 逾時的預留如果其請求的用量紀錄已經存在（正常流程不會出現：結算時用量紀錄與預留是同一個交易），排程會釋放該預留，不再寫第二筆用量紀錄，亦不扣額度，並記下標記 `hold_already_recorded` 讓創辦人核對。
 - **寫入失敗的處理**：帳本的每次變動只有在「另一個寫入搶先更改了同一用戶的資料」（帳戶版本檢查不成立）或 DynamoDB 回報交易衝突時才會重新讀取再試，最多 24 次，仍失敗才回報忙碌。其他原因（另一個條件不成立、節流、驗證錯誤）會立即失敗，並在日誌寫入一行 `credit_write_rejected`，內容只有每項被拒寫入的次序、種類、資料表及 DynamoDB 的原因代碼，沒有用戶、金額或內容。
 - **單一交易的上限**：DynamoDB 一個交易最多 100 項寫入。到期處理每筆額度一個交易，不受影響。一筆退款（或敗訴的爭議）如果要從大約 45 筆以上的其他額度扣回不足之數，便會超出上限，永遠無法寫入：這時帳本不作任何變更，記下標記 `change_too_large`（`details` 有種類、退款或爭議 id、額度 id、金額及所需寫入數目），webhook 回覆成功以免 Stripe 反覆重送，須由創辦人人手處理（爭議敗訴的話，該用戶會維持停用直至處理）。一般使用不會遇到：用戶須同時持有數十筆仍有餘額的額度。
-- 需要人手處理的事件會寫入帳本的 `#flag` 分割區，並送出 CloudWatch 指標 `Jarvis/Credits` 的 `CreditFlag`；警報 `jarvis-<env>-credit-flag` 及 `jarvis-<env>-credit-maintenance-errors` 經 SNS topic `jarvis-<env>-credit-alerts` 以電郵通知（首次部署後須在電郵內確認訂閱）。種類：`payment_mismatch`（付款與任何面額不符，沒有入帳）、`currency_mismatch`、`dispute_opened`、`dispute_lost`、`dispute_status_unknown`、`debt_recorded`、`refund_exceeds_purchase`、`refund_reversed`（已收回額度的退款其後失敗或取消，額度不會自動補回；用戶同時收到 `refund_failed` 通知；處理方法見下文「創辦人處理標記的方法」）、`refund_not_applied`（退款先被回報失敗，其後到達的「已成功」事件沒有收回額度；每筆退款只記一次）、`stale_reservation`（按估算收費）、`hold_already_recorded`（逾時的預留已有用量紀錄，已釋放而沒有再收費）、`unfunded_spend`（實際收費超出預留，超出部分沒有扣除）、`change_too_large`（變更超出單一交易上限，沒有寫入）。`debt_recorded` 有兩個來源：退款或爭議敗訴時記下的欠款（`ref` 是退款或爭議 id），以及請求結算時記下的欠款（`ref` 是請求 id，`details` 有 `requestId`、`lotId`、`debtMicros`）。
+- 需要人手處理的事件會寫入帳本的 `#flag` 分割區，並送出 CloudWatch 指標 `Jarvis/Credits` 的 `CreditFlag`；警報 `jarvis-<env>-credit-flag` 及 `jarvis-<env>-credit-maintenance-errors` 經 SNS topic `jarvis-<env>-credit-alerts` 以電郵通知（首次部署後須在電郵內確認訂閱）。同一 topic 亦送出 JARVIS AI 使用權申請的電郵（見「JARVIS AI 營運」的「批准用戶的免費額度」）。種類：`payment_mismatch`（付款與任何面額不符，沒有入帳）、`currency_mismatch`、`dispute_opened`、`dispute_lost`、`dispute_status_unknown`、`debt_recorded`、`refund_exceeds_purchase`、`refund_reversed`（已收回額度的退款其後失敗或取消，額度不會自動補回；用戶同時收到 `refund_failed` 通知；處理方法見下文「創辦人處理標記的方法」）、`refund_not_applied`（退款先被回報失敗，其後到達的「已成功」事件沒有收回額度；每筆退款只記一次）、`stale_reservation`（按估算收費）、`hold_already_recorded`（逾時的預留已有用量紀錄，已釋放而沒有再收費）、`unfunded_spend`（實際收費超出預留，超出部分沒有扣除）、`change_too_large`（變更超出單一交易上限，沒有寫入）。`debt_recorded` 有兩個來源：退款或爭議敗訴時記下的欠款（`ref` 是退款或爭議 id），以及請求結算時記下的欠款（`ref` 是請求 id，`details` 有 `requestId`、`lotId`、`debtMicros`）。
 - **JARVIS 自行承擔的金額有記錄，可以加總。** `unfunded_spend` 的 `details.unfundedMicros` 是確實承擔的金額（已收費金額中，月度額度及增值額度都沒有支付的部分）；同一數字亦寫在該請求的用量列（`unfundedMicros`）及該期的統計列（`unfundedMicros` 累計）。`stale_reservation` 的 `details.absorbedMaxMicros` 是按估算收費時**最多可能**承擔的金額（該請求的最高可能收費減去已收的估算），同一數字亦寫在該用量列（`absorbedMaxMicros`）；實際數字無從得知，因為回覆從未送達伺服器。兩者都是整數微美元、已收費金額。查詢帳本 `#flag` 分割區並按種類加總，即得出總數。請求結算時記為欠款的金額不是 JARVIS 承擔的金額：它記在用量列及統計列的 `debtMicros`，由用戶下一次增值償還。
 - 日誌及資料列只有 id、金額、時間及種類，沒有電郵或任何內容。
 
@@ -895,22 +895,26 @@ aws dynamodb put-item --profile jarvis-deploy --region ap-southeast-1 \
 
 預設的 US$200 已收費（約 US$100 Bedrock 成本）等於 100 名有使用權的用戶 × `per_user_daily_cap` 的 US$2，正常用量不會碰到上限；它的作用是防止單日失控，不是控制免費額度。免費額度由創辦人逐個批准（每人 US$20 已收費、30 日，即最多約 US$10 成本），所以送出多少由批准的人數決定；增值用戶則已預付，並按 2 倍收費。**真正的硬性限制是月度預算的 kill switch**：prod 的 kill switch 在 US$300 成本（約 US$600 已收費），即使每日都到達上限，亦要約 3 日才會觸發。kill switch 觸發後該環境**所有**用戶（包括已付款的增值用戶）停用至人手卸下為止。按此，同一個月內獲批准而又全數用完的用戶如超過約 30 人（30 × US$10 = US$300），單是免費額度已足以觸發 kill switch；批准人數接近這個數目之前，先提高 prod 的預算，並留意 50%、80% 的預算提示電郵。要收緊上限，可用設定列調低（例如 `CAP=70000000`，令 kill switch 最快約 9 日才觸發）。dev 及 sandbox 使用同一預設上限，但它們的預算較低（kill switch 在 US$30 及 US$150 成本），所以在這兩個環境由預算先起作用。
 
-**批准用戶的免費額度（推廣：US$20、30 日）。** 自動試用預設關閉，新用戶沒有任何免費額度，對話得到 402 `not_entitled`；他們可以購買增值額度或使用自己的 API key。免費額度只由創辦人逐個批准：用戶須先登入一次（令 user pool 內有該帳戶），然後：
+**批准用戶的免費額度（推廣：US$20、30 日）。** 自動試用預設關閉，新用戶沒有任何免費額度，對話得到 402 `not_entitled`；他們有兩個選擇：申請免費測試額度（由創辦人批准），或購買增值額度。亦可使用自己的 API key。
+
+**申請通知。** 用戶以 `POST /me/ai-access-request` 申請時，伺服器在 `user-meta` 記下時間（每名用戶每 24 小時最多一次）。只有新記下的申請會經該環境的 SNS topic `jarvis-<env>-credit-alerts` 發一封電郵給 `billingAlertEmail`；24 小時內重複的申請不會再發。電郵內容只有：環境、申請時間、Cognito user id、**申請人的電郵地址**，以及批准指令。**這封電郵含有申請人的電郵地址**，不要轉寄或貼到公開地方。讀不到申請人的電郵時，電郵照發，該欄寫「（未能讀取）」。發送失敗不影響申請（用戶仍得到 200，申請已記下），只記錄一行日誌 `access_request_alert_failed`（環境、用戶 id 的雜湊、步驟 `email` 或 `publish`、錯誤名稱；沒有電郵地址）；所以收不到電郵時，以下面的 `pending` 查看。
+
+**批准步驟。** 用戶須先登入一次（令 user pool 內有該帳戶），然後：
 
 ```bash
 cd infra && (cd lambda/me && npm ci)
 
-# 誰申請了使用權（POST /me/ai-access-request 只在 user-meta 記下時間，不會通知任何人）；只列出 userId 及時間
-aws dynamodb scan --profile jarvis-deploy --region ap-southeast-1 --table-name jarvis-prod-user-meta \
-  --filter-expression 'attribute_exists(aiAccessRequestedAt)' --projection-expression 'userId, aiAccessRequestedAt' --output table
+# 待批准的申請（只讀）：有申請、而沒有有效授權的用戶，最早的先列出，每人附批准指令
+node scripts/grant.ts pending --env prod
 
-# 批准一名用戶：US$20 已收費用量、30 日。可用電郵或上面的 userId。會先顯示帳戶狀態及將寫入的列，prod 須輸入 prod 才寫入
-node scripts/grant.ts create user@example.com --type trial --usd 20 --days 30 --env prod
-node scripts/grant.ts list   user@example.com --env prod                                # 核對
-node scripts/grant.ts revoke user@example.com <grantId> --env prod                      # 收回
+# 批准一名用戶：US$20 已收費用量、30 日（申請電郵內的指令相同，在 repo 根目錄執行）。可用電郵或 Cognito user id。
+# 會先顯示帳戶狀態及將寫入的列，prod 須輸入 prod 才寫入
+node scripts/grant.ts create <user-id-或電郵> --type trial --usd 20 --days 30 --env prod
+node scripts/grant.ts list   <user-id-或電郵> --env prod                                # 核對
+node scripts/grant.ts revoke <user-id-或電郵> <grantId> --env prod                      # 收回
 ```
 
-`--env` 預設是 `sandbox`，批准 prod 用戶時必須加 `--env prod`。`--usd` 是已收費美元（最多 100），`--days` 最多 366；兩者都沒有預設值，每次都要寫明。授權是硬性上限：用完或到期後回 402，不會收費。已有授權的用戶再獲授權時，以最新建立的一筆為準。申請時間在 `/me` 的 `accessRequestedAt` 回報給 App，但批准後不會自動清除；App 現時亦沒有呼叫這個路由的按鈕。
+`--env` 預設是 `sandbox`，批准 prod 用戶時必須加 `--env prod`。`--usd` 是已收費美元（最多 100），`--days` 最多 366；兩者都沒有預設值，每次都要寫明。授權是硬性上限：用完或到期後回 402，不會收費。已有授權的用戶再獲授權時，以最新建立的一筆為準。申請時間在 `/me` 的 `accessRequestedAt` 回報給 App，批准後不會自動清除；`pending` 以有沒有有效授權判斷，所以已批准的用戶不會再列出，授權到期後如曾申請則會再列出。
 
 **重新開啟自動試用。** 依上面三個步驟，在第 2 步的指令前加 `TRIALS=on TRIAL_CREDIT=<微美元整數>`；關閉則加 `TRIALS=off`。寫入後最遲約 30 秒生效。開啟時任何能登入的人都可以得到試用（每日最多 `autoTrialMaxPerDay` 人），所以只在確實要公開送出時使用。
 

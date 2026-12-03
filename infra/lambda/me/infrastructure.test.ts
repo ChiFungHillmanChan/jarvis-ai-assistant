@@ -16,6 +16,27 @@ test('POST /me/ai-access-request needs a Cognito access token and is throttled',
   assert.deepEqual(stage.Properties.RouteSettings['POST /me/ai-access-request'], { ThrottlingRateLimit: 2, ThrottlingBurstLimit: 5 });
 });
 
+test('a new access request may publish to its env\'s credit-alerts topic only, and look up the requester\'s email', () => {
+  const template = paymentTemplate();
+  const topics = Object.entries(template.Resources).filter(([, r]: any) => r.Type === 'AWS::SNS::Topic' && r.Properties.TopicName === 'jarvis-sandbox-credit-alerts');
+  assert.equal(topics.length, 1);
+  const [topicId] = topics[0];
+  const fn = ofType(template, 'AWS::Lambda::Function').find((f: any) => f.Properties.FunctionName === 'jarvis-sandbox-ai-access-request');
+  const vars = fn.Properties.Environment.Variables;
+  assert.deepEqual([vars.ENV_NAME, vars.ACCESS_ALERT_TOPIC_ARN, vars.USER_POOL_ID], ['sandbox', { Ref: topicId }, 'ap-southeast-1_fixture']);
+  const role = fn.Properties.Role['Fn::GetAtt'][0];
+  const statements = ofType(template, 'AWS::IAM::Policy')
+    .filter((p: any) => p.Properties.Roles.some((r: any) => r.Ref === role))
+    .flatMap((p: any) => p.Properties.PolicyDocument.Statement);
+  const publish = statements.filter((st: any) => JSON.stringify(st.Action).includes('sns:'));
+  assert.deepEqual(publish, [{ Action: 'sns:Publish', Effect: 'Allow', Resource: { Ref: topicId } }]);
+  const cognito = statements.filter((st: any) => JSON.stringify(st.Action).includes('cognito-idp:'));
+  assert.deepEqual(cognito.map((st: any) => st.Action), ['cognito-idp:AdminGetUser']);
+  // The topic emails the founder, who is its only subscriber when billingAlertEmail is set.
+  const subs = ofType(template, 'AWS::SNS::Subscription').filter((sub: any) => sub.Properties.TopicArn?.Ref === topicId);
+  assert.ok(subs.every((sub: any) => sub.Properties.Protocol === 'email'));
+});
+
 test('the me function reads the AI tables and may write user-meta', () => {
   const template = paymentTemplate();
   const me = ofType(template, 'AWS::Lambda::Function').find((f: any) => f.Properties.FunctionName === 'jarvis-sandbox-me');

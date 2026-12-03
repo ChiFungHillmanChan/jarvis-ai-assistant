@@ -361,10 +361,15 @@ export class PaymentStack extends cdk.Stack {
       memorySize: 256,
       environment: {
         USER_META_TABLE: props.userMetaTable.tableName,
+        ENV_NAME: props.envName,
+        USER_POOL_ID: props.userPool.userPoolId,
+        ACCESS_ALERT_TOPIC_ARN: creditAlerts.topicArn,
       },
       bundling: { minify: true, sourceMap: true },
     });
     props.userMetaTable.grantReadWriteData(accessRequestFn);
+    // A new request emails the founder (with the requester's email address) through this env's credit-alerts topic.
+    accessRequestFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['sns:Publish'], resources: [creditAlerts.topicArn] }));
 
     // These look up the signed-in user's email; the access token does not carry it.
     const adminGetUser = new iam.PolicyStatement({
@@ -374,6 +379,7 @@ export class PaymentStack extends cdk.Stack {
     meFn.addToRolePolicy(adminGetUser);
     checkoutFn.addToRolePolicy(adminGetUser);
     topUpFn.addToRolePolicy(adminGetUser);
+    accessRequestFn.addToRolePolicy(adminGetUser);
 
     const authorizer = new HttpJwtAuthorizer(
       'CognitoAuthorizer',
