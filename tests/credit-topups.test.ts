@@ -149,6 +149,11 @@ test('each purchase shows what was paid, what is left, and when it expires or ho
   assert.deepEqual(ended('depleted'), ['Used up', '已用完']);
   assert.deepEqual(ended('expired'), ['Expired 1 Nov 2027', '已於 2027年11月1日 到期']);
   assert.deepEqual(ended('refunded'), ['Refunded', '已退款']);
+  // Credit left that two decimals show as nothing reads as the balance figure reads it, not "HK$0.00".
+  const crumb = { ...lots[0], remaining_usd_micros: 900, remaining_hkd: '0.00' };
+  assert.deepEqual([lotLine(crumb, 'en', en).left, lotLine(crumb, 'zh-HK', zh).left], ['less than HK$0.01', '不足 HK$0.01']);
+  assert.equal(lotLine(crumb, 'en', en).left, balanceLabel({ usd_micros: 900, hkd: '0.00' }, en));
+  assert.equal(lotLine({ ...lots[0], remaining_usd_micros: 0, remaining_hkd: '0.00', status: 'depleted' }, 'en', en).left, 'HK$0.00');
   // A status this version does not know is said as the server wrote it, with the date.
   assert.deepEqual(ended('on_hold'), ['on_hold (expiry date 1 Nov 2027)', 'on_hold（到期日 2027年11月1日）']);
   // A date that cannot be read is shown as it came.

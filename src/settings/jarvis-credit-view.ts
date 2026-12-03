@@ -142,7 +142,8 @@ export function lotLine(lot: CreditLot, locale: UiLocale, text: Text): LotLine {
     // A status this version does not know: said as the server wrote it, beside the date.
     default: status = text(`${lot.status} (expiry date ${expires})`, `${lot.status}（到期日 ${expires}）`);
   }
-  return { id: lot.id, bought: dayLabel(lot.purchased_at, locale), paid: hkd(lot.hkd_paid), left: hkd(lot.remaining_hkd), status };
+  // What is left reads as the balance figure does: credit its two decimals show as nothing is "less than HK$0.01".
+  return { id: lot.id, bought: dayLabel(lot.purchased_at, locale), paid: hkd(lot.hkd_paid), left: hkdFor(lot.remaining_usd_micros, lot.remaining_hkd, text), status };
 }
 
 /**
