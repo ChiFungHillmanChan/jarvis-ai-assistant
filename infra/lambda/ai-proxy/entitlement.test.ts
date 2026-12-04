@@ -38,9 +38,14 @@ test('no row and no grant is not entitled', () => assert.deepEqual(resolvePlan(u
 test('active Pro uses the Stripe period with HK$50 included, and the allowance is a hard stop (nothing is billed past it)', () =>
   assert.deepEqual(resolvePlan(pro, [], SUBS, now), { entitled: true, source: 'subscription', state: 'pro', periodKey: 's2026-11-03T00:00:00.000Z', periodEndsAt: '2026-12-03T00:00:00.000Z', includedMicros: PRO_ALLOWANCE, capMicros: PRO_ALLOWANCE, hardStop: true, meterToStripe: false }));
 
-test('a Stripe trial stops hard at the trial credit and is never metered', () => {
+test('a Stripe trial stops hard at the trial credit, never more than a paid period gets, and is never metered', () => {
   const p = resolvePlan({ ...pro, subscriptionStatus: 'trialing' }, [], SUBS, now);
-  assert.deepEqual([p.state, p.capMicros, p.hardStop, p.meterToStripe], ['trial', 20_000_000, true, false]);
+  // trialCreditMicros is US$20, more than the HK$50 a paying Pro subscriber gets: the trial is held to HK$50.
+  assert.equal(DEFAULT_CONFIG.trialCreditMicros, 20_000_000);
+  assert.deepEqual([p.state, p.includedMicros, p.capMicros, p.hardStop, p.meterToStripe], ['trial', PRO_ALLOWANCE, PRO_ALLOWANCE, true, false]);
+  // A trial credit below the allowance is kept as it is.
+  const small = resolvePlan({ ...pro, subscriptionStatus: 'trialing' }, [], { ...SUBS, trialCreditMicros: 1_000_000 }, now);
+  assert.deepEqual([small.includedMicros, small.capMicros], [1_000_000, 1_000_000]);
 });
 
 test('a subscriber without periodStartsAt falls back to the Hong Kong month', () => {

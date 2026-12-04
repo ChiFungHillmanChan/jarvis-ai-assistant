@@ -25,8 +25,15 @@ async function paidTier(stripe: Stripe, subscription: Stripe.Subscription): Prom
   }
   // Asynchronous Checkout methods can report an active subscription before the
   // first invoice is paid. Never provision from the Checkout snapshot alone.
-  return invoice.paid || invoice.status === 'paid' ? tier : 'free';
+  if (invoice.paid || invoice.status === 'paid') return tier;
+  // A renewal (or plan change) is invoiced on a subscription that was already paid for: Stripe advances the
+  // period with a draft invoice and charges it about an hour later, and a failed charge makes the subscription
+  // past_due. Its unpaid invoice therefore keeps the tier. Only the first invoice (or one of unknown reason)
+  // must be paid before the plan is given.
+  return RENEWAL_REASONS.has(invoice.billing_reason ?? '') ? tier : 'free';
 }
+
+const RENEWAL_REASONS = new Set(['subscription_cycle', 'subscription_update', 'subscription_threshold']);
 
 function isoFromSeconds(value: number | null | undefined): string | null {
   return typeof value === 'number' && value > 0 ? new Date(value * 1000).toISOString() : null;

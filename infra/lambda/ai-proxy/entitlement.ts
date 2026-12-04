@@ -91,9 +91,11 @@ function subscriptionPlan(meta: Record<string, unknown> | undefined, config: AiC
   const periodKey = stripePeriod ? `s${periodStartsAt}` : month.key;
   const periodEnd = stripePeriod ? periodEndsAt : month.endsAt;
   if (status === 'trialing') {
+    // A trial (only possible if added by hand in Stripe: Pro checkout offers none) never gets more than a paid period.
+    const trialCredit = Math.min(config.trialCreditMicros, config.includedMicros);
     return {
       entitled: true, source: 'subscription', state: 'trial', periodKey, periodEndsAt: periodEnd,
-      includedMicros: config.trialCreditMicros, capMicros: override ?? config.trialCreditMicros, hardStop: true, meterToStripe: false,
+      includedMicros: trialCredit, capMicros: override ?? trialCredit, hardStop: true, meterToStripe: false,
     };
   }
   // No usage is billed to Stripe, so the allowance is a hard stop: past it, only prepaid top-up credit pays.
