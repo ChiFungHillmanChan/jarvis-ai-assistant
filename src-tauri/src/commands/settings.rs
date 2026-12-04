@@ -21,6 +21,8 @@ const SECRET_PREFERENCE_KEYS: [&str; 6] = [
     "notion_api_key",
     "obsidian_api_key",
     "minimax_api_key",
+    // No longer used (TypeSafe was removed); a row an older version left
+    // stays redacted.
     "typesafe_api_key",
     "google_refresh_token",
 ];
@@ -173,13 +175,12 @@ fn save_api_key(provider: &str, value: &str, remove: Option<bool>, db: &Database
     // Keychain item plus the marker row that `store` writes. Routing it through
     // the provider branch below would save the secret but leave
     // `minimax_api_key_configured` false forever.
-    if provider == "minimax" || provider == "typesafe" {
+    if provider == "minimax" {
         let secret = match change {
             KeyChange::Save(ref s) => s.as_str(),
             KeyChange::Remove => "",
         };
-        let key = if provider == "minimax" { "minimax_api_key" } else { "typesafe_api_key" };
-        return crate::integration_keys::store(db, key, secret);
+        return crate::integration_keys::store(db, "minimax_api_key", secret);
     }
     let account = match provider {
         "gemini" => "gemini_api_key",

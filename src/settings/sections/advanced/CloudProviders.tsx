@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useUiLocale } from '../../../i18n';
 import { clearAwsCredentials, getApiKeyStatus, getAwsCredentialsStatus, removeApiKey, setApiKey, setAwsCredentials } from '../../../lib/commands';
-import { mailWorkspace } from '../../../lib/mail';
 import { AWS_REGIONS } from '../../../lib/aws-regions';
 import type { AwsCredsStatus } from '../../../lib/types';
 import Button from '../../../ui/Button';
@@ -11,7 +10,7 @@ import SettingGroup from '../../../ui/SettingGroup';
 import SettingRow from '../../../ui/SettingRow';
 import { useRow } from './useRow';
 
-type Key = 'gemini' | 'claude' | 'openai' | 'typesafe';
+type Key = 'gemini' | 'claude' | 'openai';
 type Copy = { en: string; zh: string };
 
 /** One field per key, each entered only here. `stops` is what the key's Remove ends. */
@@ -19,7 +18,6 @@ const KEYS: { id: Key; row: string; name: string; stops: Copy }[] = [
   { id: 'gemini', row: 'key-gemini', name: 'Google Gemini', stops: { en: 'Chat, voice and mail that use Gemini stop until you add a key again.', zh: '使用 Gemini 的對話、語音及郵件功能會停止，直至你再次加入密鑰。' } },
   { id: 'claude', row: 'key-claude', name: 'Anthropic Claude', stops: { en: 'Requests that use Claude stop until you add a key again.', zh: '使用 Claude 的請求會停止，直至你再次加入密鑰。' } },
   { id: 'openai', row: 'key-openai', name: 'OpenAI', stops: { en: 'Requests and mail analysis that use OpenAI stop until you add a key again.', zh: '使用 OpenAI 的請求及郵件分析會停止，直至你再次加入密鑰。' } },
-  { id: 'typesafe', row: 'key-typesafe', name: 'TypeSafe', stops: { en: 'Mail sorting goes back to using only the AI you chose, which costs more.', zh: '郵件整理會改為只使用你選擇的 AI，成本會較高。' } },
 ];
 
 /**
@@ -41,9 +39,7 @@ export default function CloudProviders() {
   const [refreshNote, setRefreshNote] = useState('');
 
   async function readKeys() {
-    // TypeSafe's saved state comes from the mail workspace, which never returns the key.
-    const [status, mail] = await Promise.all([getApiKeyStatus(), mailWorkspace()]);
-    setKeys({ ...status, typesafe: mail.triage.typesafe_key });
+    setKeys(await getApiKeyStatus());
   }
   async function loadKeys() {
     setLoadError(false);

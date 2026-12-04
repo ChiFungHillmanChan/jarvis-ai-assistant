@@ -11,12 +11,12 @@ export interface MailMemory { id: number; group_id: number; content: string; kin
 export interface MailMemoryInput { id: number | null; group_id: number; content: string; kind: string; source_message_id: number | null; expires_at: string | null; status: string }
 export interface MailSettings { processing_mode: string; local_model: string; bedrock_model: string; openai_model: string }
 export interface MailWorkspace { accounts: MailAccount[]; groups: MailGroup[]; settings: MailSettings; triage: MailTriageStatus }
-/** Jev's raw answers plus the policy decided in code (src-tauri/src/mail/triage.rs). */
-export interface MailTriage { category: MailCategory; category_confidence: number; needs_reply: number; action_required: number; has_date: number; importance: number; sent_by_owner: boolean; attention: boolean; summary: string | null; decided_by: 'jev' | 'luna' | 'ai' }
+/** The chosen AI's answers plus the policy decided in code (src-tauri/src/mail/triage.rs). */
+export interface MailTriage { category: MailCategory; category_confidence: number; needs_reply: number; action_required: number; has_date: number; importance: number; sent_by_owner: boolean; attention: boolean; summary: string | null; /** 'ai' for mail sorted now; rows sorted by an older version may hold another value. */ decided_by: string }
 export type MailCategory = 'work' | 'jobs' | 'finance' | 'schedule' | 'account' | 'personal' | 'promotions';
 export type MailView = 'attention' | 'due' | 'untriaged' | MailCategory;
-export interface MailTriageStatus { enabled: boolean; typesafe_key: boolean; openai_key: boolean; chosen_ai: string | null; untriaged: number; /** Not sorted after 3 paid attempts; no longer picked until "Try again". */ given_up: number; attention: number; open_items: number; categories: [MailCategory, number][] }
-export interface MailTriageRun { triaged: number; summarized: number; items: number; failed: number; remaining: number; jev_input_tokens: number; luna_input_tokens: number; luna_output_tokens: number; cost_usd: number | null; price_unknown: boolean; warning: string | null }
+export interface MailTriageStatus { enabled: boolean; openai_key: boolean; chosen_ai: string | null; untriaged: number; /** Not sorted after 3 paid attempts; no longer picked until "Try again". */ given_up: number; attention: number; open_items: number; categories: [MailCategory, number][] }
+export interface MailTriageRun { triaged: number; summarized: number; items: number; failed: number; remaining: number; luna_input_tokens: number; luna_output_tokens: number; cost_usd: number | null; price_unknown: boolean; warning: string | null }
 export interface MailItem { id: number; message_id: number; kind: 'task' | 'deadline' | 'event' | 'reply'; title: string; due_date: string | null; due_time: string | null; end_time: string | null; location: string | null; evidence: string; evidence_verified: boolean; status: 'open' | 'done' | 'dismissed'; remind_at: string | null; reminded_at: string | null; calendar_event_id: string | null; subject: string; sender: string; superseded_by: number | null }
 // total is null for a search: the backend does not count every match.
 export interface MailPage { messages: MailMessage[]; total: number | null; has_more: boolean }

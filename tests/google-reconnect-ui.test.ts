@@ -54,7 +54,7 @@ const main = (state: string) => ({ main: { state, name: 'Alex', email: 'me@examp
 const mailWorkspace = (accounts: MailAccount[]) => ({
   accounts, groups: [],
   settings: { processing_mode: 'local', local_model: '', bedrock_model: '', openai_model: '' },
-  triage: { enabled: false, typesafe_key: false, openai_key: false, chosen_ai: null, untriaged: 0, attention: 0, open_items: 0, categories: [] },
+  triage: { enabled: false, openai_key: false, chosen_ai: null, untriaged: 0, attention: 0, open_items: 0, categories: [] },
 });
 
 // A page left on screen keeps its timers, and the test process, alive.

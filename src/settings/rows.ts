@@ -69,7 +69,7 @@ export const ROWS: RowMeta[] = [
   row('usage-details', 'usage', ['Show details', '顯示詳情'], ['Per-request table and the most expensive requests.', '逐項請求表及費用最高的請求。'], ['table', 'tokens', 'expensive', 'group by', '180 days', '2 years']),
 
   // Mail and follow-ups
-  row('mail-auto-sort', 'mail', ['Sort new mail with AI', '以 AI 整理新郵件'], ['Finds replies you owe and follow-ups. Recommended.', '找出需要回覆的郵件及跟進事項。建議開啟。'], ['triage', 'automatic', 'recommended', 'typesafe']),
+  row('mail-auto-sort', 'mail', ['Sort new mail with AI', '以 AI 整理新郵件'], ['Finds replies you owe and follow-ups. Recommended.', '找出需要回覆的郵件及跟進事項。建議開啟。'], ['triage', 'automatic', 'recommended']),
   row('mail-triage-consent', 'mail', ['Email text is sent to the AI', '郵件文字會傳送給 AI'], ['Tick to confirm you understand before sorting turns on.', '開啟整理前，請勾選以確認你已了解。'], ['consent', 'privacy']),
   row('mail-ai-status', 'mail', ['Which AI sorts your mail', '由哪個 AI 整理郵件'], ['Shows "No AI chosen yet" until you pick one in Your AI.', '在「你的 AI」選定前，會顯示「尚未選擇 AI」。'], ['status', 'sorting']),
   row('mail-processing', 'mail', ['Processing', '處理方式'], ['Same AI as the assistant, Ollama on this Mac, OpenAI or your AWS Bedrock account.', '與助理相同的 AI、本機 Ollama、OpenAI 或你的 AWS Bedrock 帳戶。'], ['provider', 'ollama', 'openai', 'bedrock', 'analysis']),
@@ -139,9 +139,7 @@ export const ROWS: RowMeta[] = [
   // Advanced: Cloud providers
   row('key-gemini', 'advanced-cloud', ['Google Gemini API key', 'Google Gemini API 密鑰'], ['Stored in the Keychain.', '儲存於鑰匙圈。'], ['api key', 'secret', 'remove', 'gemini']),
   row('key-claude', 'advanced-cloud', ['Anthropic Claude API key', 'Anthropic Claude API 密鑰'], ['Stored in the Keychain.', '儲存於鑰匙圈。'], ['api key', 'secret', 'remove', 'anthropic']),
-  row('key-openai', 'advanced-cloud', ['OpenAI API key', 'OpenAI API 密鑰'], ['Stored in the Keychain.', '儲存於鑰匙圈。'], ['api key', 'secret', 'remove', 'gpt']),
-  row('key-typesafe', 'advanced-cloud', ['TypeSafe API key', 'TypeSafe API 密鑰'], ['Optional. Cheaper mail sorting.', '可選。令郵件整理成本更低。'], ['typesafe', 'mail', 'sorting', 'api key', 'remove', '移除']),
-  row('aws-access-key', 'advanced-cloud', ['AWS Access Key ID', 'AWS Access Key ID'], ['For Bedrock. Stored in the Keychain.', '供 Bedrock 使用，儲存於鑰匙圈。'], ['bedrock', 'credentials']),
+  row('key-openai', 'advanced-cloud', ['OpenAI API key', 'OpenAI API 密鑰'], ['Stored in the Keychain.', '儲存於鑰匙圈。'], ['api key', 'secret', 'remove', 'gpt']),  row('aws-access-key', 'advanced-cloud', ['AWS Access Key ID', 'AWS Access Key ID'], ['For Bedrock. Stored in the Keychain.', '供 Bedrock 使用，儲存於鑰匙圈。'], ['bedrock', 'credentials']),
   row('aws-secret-key', 'advanced-cloud', ['AWS Secret Access Key', 'AWS Secret Access Key'], undefined, ['bedrock', 'credentials', 'remove key']),
   row('aws-region', 'advanced-cloud', ['AWS region', 'AWS 地區'], ['Where Bedrock requests run.', 'Bedrock 請求執行的地區。'], ['bedrock', 'singapore', 'tokyo', 'london', 'us east']),
 

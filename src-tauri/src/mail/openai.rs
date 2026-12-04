@@ -96,42 +96,6 @@ pub(super) async fn send(
     .await
 }
 
-/// One Responses API call whose output must match `schema` (strict JSON
-/// schema). Trusted rules go in `instructions`; untrusted mail text goes in
-/// `input` only, so a message cannot forge the rules around it. No tools.
-pub(super) async fn send_json(
-    key: &str,
-    model: &str,
-    instructions: &str,
-    input: &str,
-    schema_name: &str,
-    schema: Value,
-    endpoint: Endpoint,
-) -> Result<(Value, Usage), String> {
-    let (text, usage) = request(
-        key,
-        json!({
-            "model": model,
-            "instructions": instructions,
-            "input": input,
-            "store": false,
-            "stream": false,
-            "max_output_tokens": 2000,
-            "reasoning": {"effort": "low"},
-            "truncation": "disabled",
-            "text": {"format": {"type": "json_schema", "name": schema_name, "strict": true, "schema": schema}}
-        }),
-        endpoint,
-        60,
-        // Triage runs several requests at once; ride out a brief rate limit.
-        // Group analysis above never retries (a test holds it to one call).
-        2,
-    )
-    .await?;
-    let value = serde_json::from_str(&text).map_err(|_| "OpenAI 回覆格式無效，請重試。".to_string())?;
-    Ok((value, usage))
-}
-
 async fn request(
     key: &str,
     body: Value,

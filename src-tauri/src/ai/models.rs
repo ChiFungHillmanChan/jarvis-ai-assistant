@@ -46,11 +46,6 @@ pub fn bedrock_default() -> String {
     registry::current().default_model("chat", "bedrock")
 }
 
-/// TypeSafe Jev, the optional mail classifier.
-pub fn jev() -> String {
-    registry::current().default_model("mail_sort", "typesafe")
-}
-
 /// The model `provider` uses for `feature` when the user chose none.
 pub fn default_for(feature: &str, provider: &str) -> String {
     registry::current().default_model(feature, provider)
@@ -69,8 +64,6 @@ pub const GEMINI_FLASH: &str = "gemini-3.7-flash";
 pub const GEMINI_PRO: &str = "gemini-3.1-pro-preview";
 #[cfg(test)]
 pub const BEDROCK_DEFAULT: &str = "global.anthropic.claude-sonnet-4-6";
-#[cfg(test)]
-pub const JEV: &str = "jev-latest";
 
 // ---------------------------------------------------------------------------
 // Request limits.
@@ -451,7 +444,6 @@ mod tests {
         assert_eq!(gemini_flash(), GEMINI_FLASH);
         assert_eq!(gemini_pro(), GEMINI_PRO);
         assert_eq!(bedrock_default(), BEDROCK_DEFAULT);
-        assert_eq!(jev(), JEV);
     }
 
     /// The accessors read the registry in use, not a copy made at start-up.
@@ -578,11 +570,9 @@ mod tests {
     }
 
     #[test]
-    fn gpt_6_luna_and_jev_have_their_own_prices() {
+    fn gpt_6_luna_has_its_own_price() {
         let luna = price_for("gpt-6-luna").unwrap();
         assert_eq!((luna.input_per_million, luna.output_per_million), (0.10, 0.50));
-        let jev = price_for("jev-1.13.0").unwrap();
-        assert_eq!((jev.input_per_million, jev.output_per_million), (0.042, 0.0));
         assert_eq!(cost("gpt-6-luna", 200_000, 100_000, 0), 70_000);
         // Above 272K the whole request moves to 2x input.
         assert_eq!(cost("gpt-6-luna", 300_000, 0, 0), 60_000);
@@ -612,7 +602,7 @@ mod tests {
     #[test]
     fn every_default_model_has_a_real_price() {
         for registry in [registry::fixture(), registry::bundled()] {
-            for (feature, provider) in [("chat", "openai"), ("chat", "claude"), ("chat", "gemini"), ("premium", "gemini"), ("mail_sort", "gemini"), ("chat", "bedrock"), ("mail_sort", "typesafe")] {
+            for (feature, provider) in [("chat", "openai"), ("chat", "claude"), ("chat", "gemini"), ("premium", "gemini"), ("mail_sort", "gemini"), ("chat", "bedrock")] {
                 let id = registry.default_model(feature, provider);
                 assert!(registry.find_priced(&id).is_some(), "{id} has no price in registry version {}", registry.version);
             }

@@ -14,8 +14,7 @@ import { useMailSettings } from '../hooks/useMailSettings';
  * settings dialog. "Sort new mail with AI" saves on change once its consent
  * is ticked; the analysis form (processing mode and its consent) keeps one
  * Save, the one exception to save-as-you-change (spec 6.3). The mail models
- * are chosen only in Advanced > Models, and the TypeSafe key only in
- * Advanced > Cloud providers.
+ * are chosen only in Advanced > Models.
  */
 export default function Mail() {
   const { locale, text } = useUiLocale();
@@ -30,10 +29,7 @@ export default function Mail() {
   if (!m.ready || !m.triage) return <p className="ui-hint" role="status">{text('Loading settings…', '正在載入設定…')}</p>;
 
   const chosenAi = m.triage.chosen_ai;
-  const typesafe = m.triage.typesafe_key;
-  const sortingConsentLabel = typesafe
-    ? text(`I understand that email text is sent to TypeSafe and, for some emails, ${chosenAi ?? 'my AI'}, as described above.`, `我明白郵件內容會按上述方式傳送至 TypeSafe，部分郵件亦會傳送至${chosenAi ? ` ${chosenAi}` : '我選擇的 AI'}。`)
-    : text(`I understand that email text is sent to ${chosenAi ?? 'my AI'}, as described above.`, `我明白郵件內容會按上述方式傳送至${chosenAi ? ` ${chosenAi}` : '我選擇的 AI'}。`);
+  const sortingConsentLabel = text(`I understand that email text is sent to ${chosenAi ?? 'my AI'}, as described above.`, `我明白郵件內容會按上述方式傳送至${chosenAi ? ` ${chosenAi}` : '我選擇的 AI'}。`);
   const analysisConsentLabel = m.mode === 'openai'
     ? text("I understand that analysis sends the group's emails, instructions and active memories to OpenAI.", '我明白分析時，群組郵件、指示及有效記憶會傳送至 OpenAI。')
     : m.mode === 'bedrock'
@@ -59,18 +55,14 @@ export default function Mail() {
       <SettingRow {...row('mail-triage-consent')} control={
         <input type="checkbox" aria-label={sortingConsentLabel} checked={m.sortingConsent} disabled={m.sorting || m.sortBusy} onChange={e => m.tickSortingConsent(e.target.checked)} />
       }>
-        <div className="ui-hint">{typesafe
-          ? text(`Each new email is read once. TypeSafe Jev gets the sender, recipients, subject, the first 1,500 characters and your mailbox addresses to decide its category and whether it needs you. Only emails that need a summary or mention a date go to ${chosenAi ?? 'your AI'} (up to 6,000 characters). Nothing is sent from your Gmail or added to your calendar without your click.`, `每封新郵件只讀取一次：TypeSafe Jev 會收到寄件人、收件人、主旨、正文開頭 1,500 字及你的信箱地址，用來判斷分類及是否需要你處理；只有需要摘要或含日期的郵件，才會把最多 6,000 字傳送至${chosenAi ? ` ${chosenAi}` : '你選擇的 AI'}。未經你按下按鈕，不會寄出郵件或加入日曆。`)
-          : text(`Each new email is read once. The sender, recipients, subject and up to 6,000 characters go to ${chosenAi ?? 'the AI you choose'}, which decides the category, writes a summary and finds dates. Nothing is sent from your Gmail or added to your calendar without your click.`, `每封新郵件只讀取一次：寄件人、收件人、主旨及最多 6,000 字正文會傳送至${chosenAi ? ` ${chosenAi}` : '你選擇的 AI'}，用來判斷分類、撰寫摘要及找出日期。未經你按下按鈕，不會寄出郵件或加入日曆。`)}</div>
+        <div className="ui-hint">{text(`Each new email is read once. The sender, recipients, subject and up to 6,000 characters go to ${chosenAi ?? 'the AI you choose'}, which decides the category, writes a summary and finds dates. Nothing is sent from your Gmail or added to your calendar without your click.`, `每封新郵件只讀取一次：寄件人、收件人、主旨及最多 6,000 字正文會傳送至${chosenAi ? ` ${chosenAi}` : '你選擇的 AI'}，用來判斷分類、撰寫摘要及找出日期。未經你按下按鈕，不會寄出郵件或加入日曆。`)}</div>
         <div className="ui-hint">{sortingConsentLabel}</div>
       </SettingRow>
 
       <SettingRow {...row('mail-ai-status')} control={null}>
         {chosenAi
           ? <div className="ui-hint" role="status">{sortedByText(m.triage, text)}</div>
-          : <div className="ui-hint" role="status">{text('No AI chosen yet: choose one in Settings → Your AI.', '尚未選擇 AI：請到「設定 → 你的 AI」選擇。')} <Button kind="quiet" onClick={() => openSettings('ai')}>{text('Go to Your AI', '前往「你的 AI」')}</Button></div>}
-        {!typesafe && <div className="ui-hint">{text(`With a TypeSafe key, Jev sorts every email first and only the ones that need a summary go to ${chosenAi ?? 'your AI'}.`, `加入 TypeSafe 密鑰後，由 Jev 先分類每封郵件，只有需要摘要的郵件才交給${chosenAi ? ` ${chosenAi}` : '你選擇的 AI'}。`)} <Button kind="quiet" onClick={() => openSettings('advanced-cloud')}>{text('Add a key in Advanced → Cloud providers', '在進階 → 雲端服務中加入密鑰')}</Button></div>}
-      </SettingRow>
+          : <div className="ui-hint" role="status">{text('No AI chosen yet: choose one in Settings → Your AI.', '尚未選擇 AI：請到「設定 → 你的 AI」選擇。')} <Button kind="quiet" onClick={() => openSettings('ai')}>{text('Go to Your AI', '前往「你的 AI」')}</Button></div>}      </SettingRow>
     </SettingGroup>
 
     <SettingGroup title={text('Group analysis', '群組分析')}>
