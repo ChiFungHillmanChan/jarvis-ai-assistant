@@ -12,6 +12,9 @@ import { useUiLocale } from "../i18n";
 import { parseAiError, type AiProblem, type Pick } from "../lib/ai-error";
 import { reconnectErrorText } from "../lib/google-reconnect";
 import ConsentCard from "../components/ConsentCard";
+import { ProNotice } from "../components/ProUpgrade";
+import { usePlan } from "../hooks/usePlan";
+import { isProRequired, proNoticeLine } from "../lib/plan";
 import ModelErrorCard from "../components/ModelErrorCard";
 import Select from "../ui/Select";
 import "./email-workspace.css";
@@ -28,6 +31,9 @@ const storedState = (data: MailWorkspace) => JSON.stringify([data.accounts.map(a
 
 export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
   const { text, locale, t } = useUiLocale();
+  // A mailbox after the one Free includes: kept and readable, not synced, without Pro.
+  const { isPro } = usePlan();
+  const held = (item: MailAccount) => !isPro && item.extra === true;
   // The Mail page's settings live in Settings > Mail and follow-ups.
   const { openSettings } = useSettingsDialog();
   const openMailSettings = () => openSettings('mail');
@@ -191,6 +197,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
       } catch (e) {
         // Cancelling a sign-in the user abandoned is not a failure.
         if (connectCancelled.current) { setNotice(text("Gmail sign-in cancelled.", "已取消 Gmail 登入。")); return; }
+        if (isProRequired(e)) throw proNoticeLine("mailboxes", text);
         throw (target && reconnectErrorText(e, target.email, text)) || e;
       }
     }).then(() => { if (done.account) return sync(done.account); });
@@ -249,7 +256,8 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
     return summary;
   }
   async function sync(target: MailAccount | null, mode: "recent" | "older" | "restart" = "recent") {
-    const accounts = target ? [target] : (workspace?.accounts ?? []).filter(item => item.connected);
+    // Without Pro an extra mailbox is not synced (its mail stays readable).
+    const accounts = target ? [target] : (workspace?.accounts ?? []).filter(item => item.connected && !held(item));
     if (!accounts.length) return;
     await run(text("Sync mail", "同步郵件"), async () => {
       const notes: string[] = [];
@@ -261,9 +269,11 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
           saved += result.saved;
           if (result.warning) notes.push(accounts.length > 1 ? `${item.email}：${result.warning}` : result.warning);
         } catch (e) {
+          // An extra mailbox without Pro: the upgrade line, never the raw code.
+          const problem = isProRequired(e) ? proNoticeLine("mailboxes", text) : e;
           // Google may have just refused this mailbox: show that on its row now.
-          if (accounts.length === 1) { setFailedId(item.id); refreshWorkspace(); throw e; }
-          notes.push(`${item.email}：${String(e)}`);
+          if (accounts.length === 1) { setFailedId(item.id); refreshWorkspace(); throw problem; }
+          notes.push(`${item.email}：${String(problem)}`);
         }
       }
       let message = text(`Saved ${saved} new emails.`, `已儲存 ${saved} 封新郵件。`);
@@ -272,6 +282,8 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
       setNotice(message);
     });
   }
+  // Free includes one Google mailbox: with one connected, another needs Pro.
+  const addNeedsPro = !isPro && (workspace?.accounts ?? []).some(item => item.connected);
   const statusText = busy ? text(`${busy} in progress…`, `${busy}中…`) : notice;
   const dead = error ? workspace?.accounts.find(item => item.id === failedId && !item.connected) : undefined;
   const selectionActive = selected.length > 0;
@@ -308,13 +320,14 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
         {nav(text("All mailboxes", "全部信箱"), !accountId, () => { setAccountId(""); setOffset(0); setMessageId(null); }, workspace?.accounts.reduce((sum, item) => sum + item.message_count, 0))}
         {workspace?.accounts.map(item => <div key={item.id} className="mail-account-row">
           <button className={`mail-nav${accountId === item.id ? " is-active" : ""}`} title={item.email} onClick={() => { setAccountId(item.id); setOffset(0); setMessageId(null); }}>
-            <span className="mail-nav-label"><span className="mail-ellipsis">{item.email}</span><small className={item.connected ? "" : "is-warning"}>{item.connected ? text(`Synced ${dateTime(item.last_synced)}`, `上次同步 ${dateTime(item.last_synced)}`) : text("Reconnect needed", "需要重新連接")}</small></span>
+            <span className="mail-nav-label"><span className="mail-ellipsis">{item.email}</span><small className={item.connected && !held(item) ? "" : "is-warning"}>{held(item) ? text("Pro · Not syncing, mail kept", "Pro · 暫停同步，郵件保留") : item.connected ? text(`Synced ${dateTime(item.last_synced)}`, `上次同步 ${dateTime(item.last_synced)}`) : text("Reconnect needed", "需要重新連接")}</small></span>
           </button>
           <button className="mail-quiet mail-icon-button" aria-label={text(`Manage ${item.email}`, `管理 ${item.email}`)} onClick={() => setEditor({ type: "account", account: item })}>{text("Manage", "管理")}</button>
-          {!item.connected && <button className="mail-account-reconnect" disabled={!!busy} aria-label={text(`Reconnect ${item.email}`, `重新連接 ${item.email}`)} onClick={() => { void connectAccount(item); }}>{text("Reconnect", "重新連接")}</button>}
+          {!item.connected && !held(item) && <button className="mail-account-reconnect" disabled={!!busy} aria-label={text(`Reconnect ${item.email}`, `重新連接 ${item.email}`)} onClick={() => { void connectAccount(item); }}>{text("Reconnect", "重新連接")}</button>}
         </div>)}
         {busy === connectLabel
           ? <button className="mail-wide" onClick={cancelConnect}>{text("Cancel Gmail sign-in", "取消 Gmail 登入")}</button>
+          : addNeedsPro ? <ProNotice feature="mailboxes" paused={workspace?.accounts.some(held)} />
           : <button className="mail-wide" disabled={!!busy} onClick={() => { void connectAccount(); }}>{text("Connect Gmail account", "連接 Gmail 帳戶")}</button>}
         <p className="mail-hint">{busy === connectLabel
           ? text("Finish signing in in your browser. If you closed the Google tab, choose Cancel.", "請在瀏覽器完成登入。如已關閉 Google 登入分頁，請按「取消 Gmail 登入」。")

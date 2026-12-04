@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { accountSignIn, accountSignOut, accountStatus, paymentsOpenPortal, paymentsReopenUrl } from "../lib/commands";
+import { accountSignIn, accountSignOut, accountStatus, paymentsOpenPortal, paymentsReopenUrl, paymentsStartCheckout } from "../lib/commands";
 import type { AccountStatus, PaymentPage } from "../lib/types";
 import { NOT_SIGNED_IN, SIGN_IN_CANCELLED, accountChanged, onAccountChanged, createAccountOperationGuard, isAccountSessionChanging, onAccountSessionChange, tierKey } from "../lib/account";
 import { createAccountMonitor, type PaymentState } from "../lib/account-monitor";
 import { formatPlanDate, planLine } from "../lib/paywall";
+import { proOfferState } from "../lib/plan";
 import { useUiLocale } from "../i18n";
 import { confirmSignOut } from "./ConfirmDialog";
+import { ProOfferCard } from "./ProUpgrade";
 import type { MessageKey } from "../i18n/catalog";
 
 type Busy = null | "signin" | "signout" | "checkout" | "portal" | "reopen" | "refresh";
 
-/** Plan details, billing management and sign-out. Subscribing happens in the paywall gate. */
+/**
+ * Settings > Account: plan details, the Pro upgrade, "Manage subscription"
+ * (where Pro is cancelled; the website sends people here) and sign-out.
+ * A billing build still asks for a plan in the paywall gate first.
+ */
 export default function AccountPanel() {
   const { t, locale } = useUiLocale();
   const [status, setStatus] = useState<AccountStatus | null>(null);
@@ -124,10 +130,20 @@ export default function AccountPanel() {
     setPage({ ...next, kind });
     setMessage(next.browser_opened ? (kind === "checkout" ? "upgradeOpened" : "billingOpened") : "billingBrowserFailed");
   };
-  const manageBilling = () => run("portal", async current => {
+  const manageSubscription = () => run("portal", async current => {
     monitor.current?.cancelPayment();
     const next = await paymentsOpenPortal(locale);
     if (current()) showPage(next, "portal");
+  });
+  // Pro checkout in the browser, then /me is read until the plan shows Pro
+  // (accountChanged then tells every Pro-gated screen).
+  const upgrade = () => run("checkout", async current => {
+    monitor.current?.cancelPayment();
+    const next = await paymentsStartCheckout("pro", locale);
+    if (!current()) return;
+    if (next.already_subscribed) { await load(true); return; }
+    showPage(next, "checkout");
+    if (next.browser_opened) monitor.current?.waitForPayment();
   });
   const reopen = () => run("reopen", async current => {
     if (!page) return;
@@ -153,34 +169,41 @@ export default function AccountPanel() {
     return <div className="settings-panel"><p style={styles.hint}>{t("accountUnavailable")}</p></div>;
   }
   const line = planLine(status);
+  const offer = proOfferState(status);
+  const disabled = sessionChanging || busy !== null;
 
   return (
     <div className="settings-panel">
-      <h2 className="settings-heading">{t("accountSection")}</h2>
-      {/* A build with accounts but no paywall sells no subscription. */}
-      {!status.accounts_only && <p style={styles.hint}>{t("billingByok")}</p>}
+      <p style={styles.hint}>{t("billingByok")}</p>
       {status.signed_in ? (
         <>
           <p style={styles.hint}>{t("signedInAs", { email: status.email ?? "-" })}</p>
-          {/* No plan is sold in such a build, so none is named and none is managed. */}
-          {!status.accounts_only && <p style={styles.hint}>{t("planLabel", { plan: t(tierKey(status.tier)) })}</p>}
-          {!status.accounts_only && line && <p style={styles.hint}>{t(line.key, { date: formatPlanDate(line.date, locale) })}</p>}
+          <p style={styles.hint}>{t("planLabel", { plan: t(tierKey(status.tier)) })}</p>
+          {line && <p style={styles.hint}>{t(line.key, { date: formatPlanDate(line.date, locale) })}</p>}
+          {offer === "manage" && <p style={styles.hint}>{t("proAllowanceHint")}</p>}
+          {offer === "upgrade" && (
+            <ProOfferCard>
+              <button style={styles.primary} disabled={disabled} onClick={() => void upgrade()}>{busy === "checkout" ? t("upgradeOpening") : t("upgradeToPro")}</button>
+            </ProOfferCard>
+          )}
           <div style={styles.row}>
-            {!status.accounts_only && (status.tier === "pro" || status.tier === "team") && (
-              <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void manageBilling()}>{t("manageBilling")}</button>
+            {offer === "manage" && (
+              <button style={styles.button} disabled={disabled} onClick={() => void manageSubscription()}>{t("manageSubscription")}</button>
             )}
-            <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void refresh()}>{busy === "refresh" ? t("refreshing") : t("refresh")}</button>
-            <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void signOut()}>{t("signOut")}</button>
+            <button style={styles.button} disabled={disabled} onClick={() => void refresh()}>{busy === "refresh" ? t("refreshing") : t("refresh")}</button>
+            <button style={styles.button} disabled={disabled} onClick={() => void signOut()}>{t("signOut")}</button>
           </div>
         </>
       ) : (
         <>
           <p style={styles.hint}>{t(status.accounts_only ? "accountSignedOutJarvisAi" : "accountSignedOut")}</p>
           <div style={styles.row}>
-            <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void signIn("google")}>{t("signInGoogle")}</button>
-            <button style={styles.button} disabled={sessionChanging || busy !== null} onClick={() => void signIn()}>{t("signInEmail")}</button>
+            <button style={styles.button} disabled={disabled} onClick={() => void signIn("google")}>{t("signInGoogle")}</button>
+            <button style={styles.button} disabled={disabled} onClick={() => void signIn()}>{t("signInEmail")}</button>
           </div>
           {busy === "signin" && <p role="status" style={styles.hint}>{t("signingIn")}</p>}
+          {/* Pro needs an account: sign in first, then upgrade here. */}
+          {offer === "sign-in" && <ProOfferCard><p style={styles.hint}>{t("proSignInFirst")}</p></ProOfferCard>}
         </>
       )}
       {message && payment !== "confirmed" && <p role="status" style={styles.hint}>{t(message)}</p>}
@@ -197,5 +220,6 @@ const styles: Record<string, React.CSSProperties> = {
   hint: { color: "var(--text-secondary)", fontSize: 13, marginBottom: 12, lineHeight: 1.6, maxWidth: "72ch" },
   row: { display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 },
   button: { background: "var(--surface-solid)", border: "1px solid var(--border-primary)", borderRadius: 6, padding: "8px 12px", color: "var(--text-primary)", cursor: "pointer", fontFamily: "inherit", fontSize: 13, whiteSpace: "nowrap" },
+  primary: { background: "var(--accent, rgb(0,180,255))", border: "1px solid var(--accent, rgb(0,180,255))", borderRadius: 6, padding: "8px 14px", color: "#04101c", cursor: "pointer", fontFamily: "inherit", fontSize: 13, fontWeight: 600, whiteSpace: "nowrap" },
   error: { color: "var(--danger, #ff6b6b)", fontSize: 13, marginTop: 12, lineHeight: 1.6 },
 };

@@ -136,9 +136,11 @@ fn resolve_key_with(env_var: &str, fallback: impl FnOnce() -> Option<String>) ->
     }
 }
 
-/// A chat turn's request, the same for every provider.
+/// A chat turn's request, the same for every provider. The tools are the
+/// ones this account's plan includes (`tools::offered_tools`), read without a
+/// network round trip.
 fn chat_request(db: &crate::db::Database, messages: Vec<(String, String)>, deeper: Option<capability::Deeper>) -> provider::ChatRequest {
-    provider::ChatRequest { system: provider::SystemPrompt::for_request(db), messages, tools: tools::get_tool_definitions(), deeper }
+    provider::ChatRequest { system: provider::SystemPrompt::for_request(db), messages, tools: tools::offered_tools(crate::plan::known()), deeper }
 }
 
 /// The address a provider's own API is reached at: `official`, except in a

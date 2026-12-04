@@ -12,6 +12,7 @@ pub mod mail;
 #[cfg(any(test, feature = "native-qa"))]
 mod native_qa;
 pub mod payments;
+pub mod plan;
 pub mod scheduler;
 pub mod security;
 pub mod system;
@@ -158,6 +159,19 @@ pub fn run() {
 
             let db_arc = std::sync::Arc::new(db);
             let auth_arc = std::sync::Arc::new(google_auth);
+
+            // Before the scheduler starts: its first run of an automation
+            // already asks which plan the account is on.
+            let account = std::sync::Arc::new(
+                auth::cognito::CognitoSession::new(auth::cognito::CognitoConfig::from_env())
+                    .accounts_only(auth::cognito::accounts_only_build())
+                    .with_plan_store(std::sync::Arc::clone(&db_arc)),
+            );
+            // JARVIS AI signs its requests with this account; a build without
+            // account settings or the service's address offers none.
+            ai::jarvis_proxy::init(std::sync::Arc::clone(&account));
+            // The Pro features read the account's plan through this.
+            plan::init(std::sync::Arc::clone(&account));
 
             // Warm the Google access token from the persisted refresh token so
             // background jobs and UI status work immediately after restart.
@@ -310,12 +324,6 @@ pub fn run() {
             let keep_awake = std::sync::Arc::new(system::keep_awake::KeepAwakeState::from_db(&db_arc));
             system::keep_awake::KeepAwakeState::watch(std::sync::Arc::clone(&keep_awake));
             app.manage(keep_awake);
-            let account = std::sync::Arc::new(
-                auth::cognito::CognitoSession::new(auth::cognito::CognitoConfig::from_env()).accounts_only(auth::cognito::accounts_only_build()),
-            );
-            // JARVIS AI signs its requests with this account; a build without
-            // account settings or the service's address offers none.
-            ai::jarvis_proxy::init(std::sync::Arc::clone(&account));
             app.manage(account);
             // A tray that fails to build is a missing menu bar icon, not a
             // reason to abort startup with an invisible panic.
@@ -505,6 +513,7 @@ pub fn run() {
             commands::account::account_sign_in,
             commands::account::account_cancel_sign_in,
             commands::account::account_sign_out,
+            commands::account::pro_paused,
             voice::commands::start_listening,
             voice::commands::stop_listening,
             voice::commands::stop_speaking,
@@ -719,6 +728,7 @@ mod tests {
             "commands::account::account_sign_in",
             "commands::account::account_cancel_sign_in",
             "commands::account::account_sign_out",
+            "commands::account::pro_paused",
             "commands::ai_choice::jarvis_ai_status",
             "commands::ai_choice::jarvis_ai_in_build",
             "commands::payments::payments_start_topup",

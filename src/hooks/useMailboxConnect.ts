@@ -4,6 +4,7 @@ import type { MailAccount } from '../lib/mail';
 import { syncCalendar } from '../lib/commands.ts';
 import { reconnectErrorText } from '../lib/google-reconnect.ts';
 import type { Text } from '../lib/mail-presentation';
+import { isProRequired, proNoticeLine } from '../lib/plan.ts';
 
 /**
  * The Google sign-in for a Mail mailbox, outside the Mail page: add one, or
@@ -48,6 +49,8 @@ export function useMailboxConnect(text: Text, onChanged: () => Promise<void>) {
     } catch (e) {
       // Cancelling a sign-in the user abandoned is not a failure.
       if (cancelled.current) setNotice(text('Google sign-in cancelled.', '已取消 Google 登入。'));
+      // A second mailbox without Pro: nothing was stored and the grant was revoked.
+      else if (isProRequired(e)) setError(proNoticeLine('mailboxes', text));
       else setError((target && reconnectErrorText(e, target.email, text)) || String(e));
     } finally {
       setConnecting(false);

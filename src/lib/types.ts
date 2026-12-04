@@ -110,6 +110,8 @@ export interface CronJobView {
   last_run: string | null;
   next_run: string | null;
   description: string | null;
+  /** The user's own automation, or a Notion or GitHub sync: kept but skipped without Pro. */
+  needs_pro?: boolean;
 }
 
 export interface CronRunView {
@@ -433,6 +435,8 @@ export interface AccountStatus {
   accounts_only?: boolean;
   /** The account's JARVIS AI credit as GET /me gave it; null or absent when the server reported none. */
   jarvis_ai?: import('./jarvis-ai-service.ts').JarvisAiCredit | null;
+  /** Which features this Mac may use (src-tauri/src/plan.rs): open (no accounts in this build), pro, or free. */
+  plan_access?: 'open' | 'pro' | 'free';
 }
 
 export interface PaymentPage {

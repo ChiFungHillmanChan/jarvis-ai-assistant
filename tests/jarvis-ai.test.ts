@@ -208,11 +208,14 @@ test('the disclosure says exactly what happens, in two plain sentences', () => {
   for (const said of [disclosure(en), disclosure(zh)]) assert.doesNotMatch(said, /only usage|只會保留|Tokyo|Singapore|東京|新加坡|Qwen|DeepSeek|Nova/i);
 });
 
-test('an accounts build names no plan and manages none', () => {
+// Since v1.0.1 the accounts build sells Pro: it names the plan, offers the
+// upgrade and opens "Manage subscription", like the billing build.
+test('an accounts build names the plan, sells Pro and manages the subscription', () => {
   const panel = read('../src/components/AccountPanel.tsx');
-  assert.match(panel, /\{!status\.accounts_only && <p style=\{styles\.hint\}>\{t\("planLabel"/);
-  assert.match(panel, /\{!status\.accounts_only && \(status\.tier === "pro" \|\| status\.tier === "team"\) && \(/);
-  assert.match(panel, /\{!status\.accounts_only && <p style=\{styles\.hint\}>\{t\("billingByok"\)\}/);
+  assert.doesNotMatch(panel, /!status\.accounts_only &&/);
+  assert.match(panel, /<p style=\{styles\.hint\}>\{t\("planLabel"/);
+  assert.match(panel, /\{offer === "manage" && \(\s*<button[^>]*onClick=\{\(\) => void manageSubscription\(\)\}>\{t\("manageSubscription"\)\}/);
+  assert.match(panel, /paymentsStartCheckout\("pro", locale\)/);
 });
 
 test('the Settings card: sign in when signed out, use it when signed in, the disclosure and the credit', () => {

@@ -10,6 +10,7 @@ import { ADVANCED_SECTIONS, NAV_GROUPS, advancedGroupLabel, sectionLabel, type S
 import { ROWS, rowText, type RowMeta } from './rows';
 import { searchRows } from './search';
 import General from './sections/General';
+import Account from './sections/Account';
 import YourAi from './sections/YourAi';
 import Usage from './sections/Usage';
 import Mail from './sections/Mail';
@@ -25,12 +26,15 @@ import LocalAi from './sections/advanced/LocalAi';
 import Integrations from './sections/advanced/Integrations';
 import Developer from './sections/advanced/Developer';
 import { isBackdropClick } from './settings-dialog-state';
+import { usePlan } from '../hooks/usePlan';
+import { accountSectionVisible } from '../lib/account';
 import './settings.css';
 
 // The one place a section maps to its component. The map is total: a section
 // without a view is a type error.
 const SECTION_VIEWS: Record<SettingsSectionId, ComponentType> = {
   general: General,
+  account: Account,
   ai: YourAi,
   usage: Usage,
   mail: Mail,
@@ -56,6 +60,7 @@ export default function SettingsDialog() {
   const scrollTarget = useRef<string | null>(null);
   const pointerDown = useRef<EventTarget | null>(null);
   const [query, setQuery] = useState('');
+  const plan = usePlan();
 
   // Runs on every close, however it happened. The ref is cleared before
   // focusing, so the state close and the native close event focus once.
@@ -125,6 +130,10 @@ export default function SettingsDialog() {
     go(row.section);
   }
 
+  // A build without accounts (the free build, a dev build without a .env)
+  // has no Account to show: its nav entry and search rows are left out.
+  const accountShown = accountSectionVisible(plan.status);
+  const navGroups = NAV_GROUPS.map(group => group.filter(id => id !== 'account' || accountShown));
   const inAdvanced = ADVANCED_SECTIONS.includes(section);
   const navButton = (id: SettingsSectionId) => (
     <button type="button" className="settings-dialog-nav-item" aria-current={id === section && !query ? 'page' : undefined} onClick={() => go(id)}>
@@ -132,11 +141,11 @@ export default function SettingsDialog() {
     </button>
   );
   const navOptions: SelectOption<SettingsSectionId>[] = [
-    ...NAV_GROUPS.flat().map(id => ({ value: id, label: sectionLabel(id, text) })),
+    ...navGroups.flat().map(id => ({ value: id, label: sectionLabel(id, text) })),
     ...ADVANCED_SECTIONS.map(id => ({ value: id, label: sectionLabel(id, text), group: advancedGroupLabel(text) })),
   ];
   const searching = query.trim() !== '';
-  const results = searching ? searchRows(query, ROWS, locale) : [];
+  const results = searching ? searchRows(query, ROWS, locale).filter(group => group.section !== 'account' || accountShown) : [];
   const View = SECTION_VIEWS[section];
 
   return (
@@ -164,7 +173,7 @@ export default function SettingsDialog() {
                 onChange={e => setQuery(e.target.value)}
               />
               <div className="settings-dialog-nav-list">
-                {NAV_GROUPS.map(group => (
+                {navGroups.map(group => (
                   <ul key={group[0]} className="settings-dialog-nav-group">
                     {group.map(id => <li key={id}>{navButton(id)}</li>)}
                   </ul>

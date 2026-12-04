@@ -308,7 +308,8 @@ async fn send_scoped(
         "career",
         "cover letter",
     ];
-    if obsidian_keywords.iter().any(|kw| msg_lower.contains(kw)) {
+    // The Obsidian integration is Pro (crate::plan): no vault search without it.
+    if crate::plan::known().has_pro() && obsidian_keywords.iter().any(|kw| msg_lower.contains(kw)) {
         let search_term = message
             .split_whitespace()
             .filter(|w| w.len() > 3)

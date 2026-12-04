@@ -21,6 +21,11 @@ struct AppJobs {
 #[async_trait::async_trait]
 impl JobRunner for AppJobs {
     async fn run(&self, run: &Run) -> Result<String, String> {
+        // Pro-only jobs (the user's automations, Notion and GitHub sync) are
+        // skipped for an account without Pro, and kept as they are.
+        if let Some(skip) = jobs::pro_skip(&self.db, run.job_id, &run.action_type).await? {
+            return Ok(skip.to_string());
+        }
         // The briefing is the one job that behaves differently by run: only
         // an on-time run may speak, and only while no sleep separates it from
         // the moment the engine started it; and a run for a day that is over

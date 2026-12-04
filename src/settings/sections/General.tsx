@@ -1,9 +1,6 @@
 import { useEffect, useState } from 'react';
-import AccountPanel from '../../components/AccountPanel';
 import BackgroundSettings from '../../components/BackgroundSettings';
-import { accountStatus } from '../../lib/commands';
-import type { AccountStatus } from '../../lib/types';
-import { accountSectionVisible, displayNameChanged } from '../../lib/account';
+import { displayNameChanged } from '../../lib/account';
 import { MAX_ADDRESS_CHARS, MAX_INSTRUCTIONS_CHARS, PERSONA_CHOICES, personaLabel, personaValue, type PersonaKey } from '../../lib/persona';
 import { nameToShow } from '../../lib/user-name';
 import { useUiLocale, type UiLocale } from '../../i18n';
@@ -23,17 +20,14 @@ type Write = [key: string, value: string];
 const REPLY_LANGUAGES: ReplyLanguage[] = ['en', 'yue', 'bilingual'];
 const LOCALES: { value: UiLocale; label: string }[] = [{ value: 'en', label: 'English' }, { value: 'zh-HK', label: '繁體中文（香港）' }];
 
-/** Settings > General: account, languages, appearance, how JARVIS replies, startup. Every control saves on change. */
+/** Settings > General: languages, appearance, how JARVIS replies, startup. Every control saves on change. The account has its own section (Settings > Account). */
 export default function General() {
   const { locale, setLocale, saveError: localeSaveError, retrySave, t, text } = useUiLocale();
   const { appearance, setAppearance } = useWorkspace();
   const { values, ready, error: loadError, set, reload } = useSettingsValues();
   const wallpaper = useWallpaper();
-  const [accountInfo, setAccountInfo] = useState<AccountStatus | null>(null);
   // The rows whose last save failed, by row id.
   const [failed, setFailed] = useState<Record<string, boolean>>({});
-
-  useEffect(() => { accountStatus().then(setAccountInfo).catch(() => {}); }, []);
 
   const row = (id: string) => ({ id, ...rowText(ROWS_BY_ID[id], locale) });
   const failure = (id: string) => failed[id] && <span className="ui-secret-error" role="alert">{text('Could not save. Try again.', '無法儲存，請再試一次。')}</span>;
@@ -92,12 +86,6 @@ export default function General() {
         <Button kind="quiet" onClick={() => save('language-match', ['language_follows_ui', 'false'])}>{text('Keep it', '保持不變')}</Button>
         {failure('language-match')}
       </div>
-    )}
-
-    {accountSectionVisible(accountInfo) && (
-      <SettingGroup title={row('account').title}>
-        <div id="account"><AccountPanel /></div>
-      </SettingGroup>
     )}
 
     <SettingGroup title={text('Language', '語言')}>

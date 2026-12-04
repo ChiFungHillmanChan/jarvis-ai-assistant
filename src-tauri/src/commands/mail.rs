@@ -18,8 +18,10 @@ use tauri::State;
 // thread, and the queries take long enough on a large mailbox to stall the window.
 #[tauri::command(async)]
 pub fn mail_workspace(db: State<Arc<Database>>, account_id: Option<String>) -> Result<MailWorkspace, String> {
+    let mut accounts = store::list_accounts(&db)?;
+    crate::mail::additional::mark_extra(&db, &mut accounts)?;
     Ok(MailWorkspace {
-        accounts: store::list_accounts(&db)?,
+        accounts,
         groups: store::list_groups(&db)?,
         settings: store::settings(&db)?,
         triage: store::triage_status(&db, account_id.as_deref().filter(|id| !id.is_empty()), openai_key().is_ok(), chosen_ai(&db).map(|ai| ai.label))?,

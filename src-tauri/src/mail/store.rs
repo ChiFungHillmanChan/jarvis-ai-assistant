@@ -29,6 +29,7 @@ fn account_row(r: &Row<'_>) -> rusqlite::Result<MailAccount> {
         next_page_token: r.get(4)?,
         message_count: r.get(5)?,
         calendar: r.get(6)?,
+        extra: false,
     })
 }
 pub fn get_account(db: &Database, id: &str) -> Result<MailAccount, String> {

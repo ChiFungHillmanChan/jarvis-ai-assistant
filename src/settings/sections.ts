@@ -3,11 +3,11 @@ import type { Text } from '../lib/bedrock-models.ts';
 // The settings dialog's sections: ids, nav groups and labels.
 
 export type SettingsSectionId =
-  | 'general' | 'ai' | 'usage' | 'mail' | 'briefing' | 'voice' | 'connections' | 'privacy' | 'setup' | 'about'
+  | 'general' | 'account' | 'ai' | 'usage' | 'mail' | 'briefing' | 'voice' | 'connections' | 'privacy' | 'setup' | 'about'
   | 'advanced-models' | 'advanced-cloud' | 'advanced-local' | 'advanced-integrations' | 'advanced-developer';
 
 export const NAV_GROUPS: SettingsSectionId[][] = [
-  ['general', 'ai', 'usage'],
+  ['general', 'account', 'ai', 'usage'],
   ['mail', 'briefing', 'voice'],
   ['connections', 'privacy', 'setup', 'about'],
 ];
@@ -19,6 +19,7 @@ export const ADVANCED_SECTIONS: SettingsSectionId[] = [
 export function sectionLabel(id: SettingsSectionId, text: Text): string {
   switch (id) {
     case 'general': return text('General', '一般');
+    case 'account': return text('Account', '帳戶');
     case 'ai': return text('Your AI', '你的 AI');
     case 'usage': return text('Usage', '用量');
     case 'mail': return text('Mail and follow-ups', '郵件與跟進');

@@ -525,10 +525,11 @@ pub async fn google_accounts(
             .ok()
             .filter(|name| !name.trim().is_empty())
     };
-    let others = store::list_accounts(&db)?
+    let mut others: Vec<MailAccount> = store::list_accounts(&db)?
         .into_iter()
         .filter(|a| email.as_deref().is_none_or(|main| !main.eq_ignore_ascii_case(&a.email)))
         .collect();
+    additional::mark_extra(&db, &mut others)?;
     Ok(GoogleAccounts {
         main: MainGoogleAccount {
             state,

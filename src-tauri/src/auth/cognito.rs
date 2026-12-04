@@ -516,6 +516,9 @@ pub struct AccountStatus {
     /// JARVIS AI credit as the server last reported it; None when it was not
     /// reported (signed out, offline, or a server without the service).
     pub jarvis_ai: Option<JarvisAiCredit>,
+    /// Whether this Mac may use the Pro features, worked out from the fields
+    /// above by `plan::Access::of_status` (the app's one rule).
+    pub plan_access: crate::plan::Access,
 }
 
 impl AccountStatus {
@@ -533,15 +536,26 @@ impl AccountStatus {
             plan_checked: PlanChecked::Live,
             accounts_only: false,
             jarvis_ai: me.jarvis_ai.clone(),
+            plan_access: crate::plan::Access::of(true, true, Some(&me.tier)),
         }
     }
 }
 
-/// How long a paid plan confirmed by the server keeps the app open while the
-/// server cannot be reached.
-pub const OFFLINE_GRACE_SECS: i64 = 7 * 24 * 60 * 60;
-/// Kept next to the refresh token so one sign-out removes both.
+/// How long a paid plan confirmed by the server keeps its features while the
+/// server cannot be reached: 72 hours after the last answer that said so.
+pub const OFFLINE_GRACE_SECS: i64 = 72 * 60 * 60;
+/// Where builds before v1.0.1 kept the confirmation, next to the refresh
+/// token. Nothing reads it now; it is removed once (`LEGACY_PLAN_CLEARED`).
 const PLAN_KEYCHAIN_ACCOUNT: &str = "plan_confirmation";
+/// The user_preferences row that holds the last paid plan the server
+/// confirmed, as JSON (`PlanConfirmation`).
+pub const PLAN_PREFERENCE: &str = "account_plan_confirmation";
+/// The user_preferences row that records that the Keychain copy older builds
+/// kept was removed, so the Keychain is not touched again.
+const LEGACY_PLAN_CLEARED: &str = "account_plan_keychain_cleared";
+/// How far in the future a confirmation may be dated and still count: the
+/// Mac's clock and the moment it was saved may disagree by a few minutes.
+const CLOCK_SKEW_SECS: i64 = 5 * 60;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanConfirmation {
@@ -550,33 +564,88 @@ pub struct PlanConfirmation {
 }
 
 /// The paid tier a saved confirmation still vouches for at `now`. A
-/// confirmation dated in the future (the clock moved back) vouches for nothing.
+/// confirmation dated more than five minutes in the future (the clock moved
+/// back) vouches for nothing.
 pub fn saved_plan(saved: Option<&PlanConfirmation>, now: i64) -> Option<String> {
     let saved = saved?;
     let age = now - saved.confirmed_at;
-    (matches!(saved.tier.as_str(), "pro" | "team") && (0..=OFFLINE_GRACE_SECS).contains(&age)).then(|| saved.tier.clone())
+    (matches!(saved.tier.as_str(), "pro" | "team") && (-CLOCK_SKEW_SECS..=OFFLINE_GRACE_SECS).contains(&age)).then(|| saved.tier.clone())
 }
 
-fn load_plan_confirmation() -> Option<PlanConfirmation> {
-    KeychainStore::get(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT).ok().and_then(|raw| serde_json::from_str(&raw).ok())
+/// Where the last paid plan the server confirmed is kept: the app's database
+/// when the session has one (`with_plan_store`), otherwise memory only (a
+/// session in a test). Never the Keychain.
+#[derive(Default)]
+struct PlanStore {
+    db: Option<std::sync::Arc<crate::db::Database>>,
+    memory: Mutex<Option<PlanConfirmation>>,
 }
 
-/// A paid answer from the server is saved for the offline rule; any other
-/// answer removes the saved one, so the server always wins.
-fn remember_plan(tier: &str) {
-    if !matches!(tier, "pro" | "team") {
-        forget_plan();
-        return;
+impl PlanStore {
+    fn load(&self) -> Option<PlanConfirmation> {
+        let Some(db) = &self.db else {
+            let saved = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+            return saved.as_ref().map(|p| PlanConfirmation { tier: p.tier.clone(), confirmed_at: p.confirmed_at });
+        };
+        let conn = db.conn.lock().ok()?;
+        let raw: String = conn.query_row("SELECT value FROM user_preferences WHERE key = ?1", [PLAN_PREFERENCE], |r| r.get(0)).ok()?;
+        serde_json::from_str(&raw).ok()
     }
-    if let Ok(raw) = serde_json::to_string(&PlanConfirmation { tier: tier.to_string(), confirmed_at: now() }) {
-        if let Err(e) = KeychainStore::put(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT, &raw) {
+
+    fn save(&self, confirmation: PlanConfirmation) {
+        let Some(db) = &self.db else {
+            *self.memory.lock().unwrap_or_else(|e| e.into_inner()) = Some(confirmation);
+            return;
+        };
+        let Ok(raw) = serde_json::to_string(&confirmation) else { return };
+        let saved = db.conn.lock().map_err(|e| e.to_string()).and_then(|conn| {
+            conn.execute(
+                "INSERT INTO user_preferences (key, value, updated_at) VALUES (?1, ?2, datetime('now'))
+                 ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = datetime('now')",
+                rusqlite::params![PLAN_PREFERENCE, raw],
+            )
+            .map_err(|e| e.to_string())
+        });
+        if let Err(e) = saved {
             log::warn!("plan confirmation not saved: {e}");
         }
     }
-}
 
-fn forget_plan() {
-    let _ = KeychainStore::delete(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT);
+    fn forget(&self) {
+        *self.memory.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(db) = &self.db {
+            if let Ok(conn) = db.conn.lock() {
+                let _ = conn.execute("DELETE FROM user_preferences WHERE key = ?1", [PLAN_PREFERENCE]);
+            }
+        }
+    }
+
+    /// Removes the Keychain copy builds before v1.0.1 kept, once per
+    /// database: after that a row says it is done and the Keychain is left alone.
+    fn clear_legacy_keychain_once(&self) {
+        let Some(db) = &self.db else { return };
+        let Ok(conn) = db.conn.lock() else { return };
+        let done = conn.query_row("SELECT 1 FROM user_preferences WHERE key = ?1", [LEGACY_PLAN_CLEARED], |_| Ok(())).is_ok();
+        if done {
+            return;
+        }
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT);
+        let _ = conn.execute(
+            "INSERT INTO user_preferences (key, value, updated_at) VALUES (?1, '1', datetime('now'))
+             ON CONFLICT(key) DO NOTHING",
+            [LEGACY_PLAN_CLEARED],
+        );
+    }
+
+    /// A paid answer from the server is saved for the offline rule; any other
+    /// answer removes the saved one, so the server always wins.
+    fn remember(&self, tier: &str) {
+        if matches!(tier, "pro" | "team") {
+            self.save(PlanConfirmation { tier: tier.to_string(), confirmed_at: now() });
+        } else {
+            self.forget();
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -642,6 +711,8 @@ pub struct CognitoSession {
     /// nothing, so without a cancel each one held its loopback port until
     /// CALLBACK_DEADLINE, and three of them left no port for the next.
     waiting: Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
+    /// The last paid plan the server confirmed, for the offline rule.
+    plans: PlanStore,
 }
 
 /// Opens the sign-in page in the browser.
@@ -719,7 +790,35 @@ impl CognitoSession {
             refresh_lock: tokio::sync::Mutex::new(()),
             status_lock: tokio::sync::Mutex::new(()),
             waiting: Mutex::new(Vec::new()),
+            plans: PlanStore::default(),
         }
+    }
+
+    /// Keep the plan confirmation in the app's database, so it survives a
+    /// restart. Without this it is kept in memory only.
+    pub fn with_plan_store(mut self, db: std::sync::Arc<crate::db::Database>) -> Self {
+        self.plans.db = Some(db);
+        self.plans.clear_legacy_keychain_once();
+        self
+    }
+
+    /// The access this Mac has by the last answer it holds, without asking
+    /// the server (`plan::known`): the account's last `/me`, however old, or
+    /// the saved confirmation of a paid plan within the grace.
+    pub fn known_access(&self) -> crate::plan::Access {
+        if !self.available() {
+            return crate::plan::Access::Open;
+        }
+        let last = {
+            let tokens = self.tokens();
+            if tokens.auth_transition {
+                return crate::plan::Access::Free;
+            }
+            tokens.me.as_ref().map(|me| me.tier.clone())
+        };
+        // The database is read with the token lock released.
+        let tier = last.or_else(|| saved_plan(self.plans.load().as_ref(), now()));
+        crate::plan::Access::of(true, true, tier.as_deref())
     }
 
     fn wait_for_cancel(&self) -> tokio::sync::oneshot::Receiver<()> {
@@ -834,7 +933,7 @@ impl CognitoSession {
         // browser flow cannot resurrect an account after sign-out.
         KeychainStore::put(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, refresh).map_err(AccountError::Failed)?;
         // A different account may be signing in; it must not inherit a saved plan.
-        forget_plan();
+        self.plans.forget();
         tokens.email = None;
         Self::apply_token_set(&mut tokens, set);
         tokens.me = None;
@@ -864,7 +963,7 @@ impl CognitoSession {
         *tokens = Tokens::default();
         tokens.generation = next_generation;
         let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
-        forget_plan();
+        self.plans.forget();
         Ok((refresh, next_generation))
     }
 
@@ -1019,6 +1118,7 @@ impl CognitoSession {
     pub async fn status(&self, force: bool) -> AccountStatus {
         let mut status = self.plan_status(force).await;
         status.accounts_only = self.is_accounts_only();
+        status.plan_access = crate::plan::Access::of_status(&status);
         status
     }
 
@@ -1042,7 +1142,7 @@ impl CognitoSession {
         }
         match result {
             Ok(me) => {
-                remember_plan(&me.tier);
+                self.plans.remember(&me.tier);
                 AccountStatus::from_me(&me, tokens.email.clone())
             }
             Err(AccountError::Failed(e)) => {
@@ -1053,7 +1153,7 @@ impl CognitoSession {
                 tokens.me_fetched_at = None;
                 // The server could not answer. Only a paid plan it confirmed in
                 // the last OFFLINE_GRACE_SECS keeps the app open.
-                let saved = saved_plan(load_plan_confirmation().as_ref(), now());
+                let saved = saved_plan(self.plans.load().as_ref(), now());
                 AccountStatus {
                     available: true,
                     signed_in: true,
@@ -1342,84 +1442,151 @@ mod tests {
     /// writes this module's (service, account) entry holds this guard.
     static KEYCHAIN_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Status tests read and write the saved plan in the process-global test
-    /// keychain: hold the guard and start with no saved plan.
+    /// Status tests that sign in write the refresh token to the
+    /// process-global test keychain: hold the guard.
     fn plan_guard() -> std::sync::MutexGuard<'static, ()> {
-        let guard = KEYCHAIN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        forget_plan();
-        guard
+        KEYCHAIN_GUARD.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[test]
-    fn a_saved_plan_vouches_only_for_a_paid_tier_confirmed_in_the_last_seven_days() {
-        let at = |tier: &str, confirmed_at: i64| PlanConfirmation { tier: tier.into(), confirmed_at };
-        let now = 1_800_000_000;
-        assert_eq!(saved_plan(Some(&at("pro", now)), now).as_deref(), Some("pro"));
-        assert_eq!(saved_plan(Some(&at("team", now - OFFLINE_GRACE_SECS)), now).as_deref(), Some("team"));
-        assert_eq!(saved_plan(Some(&at("pro", now - OFFLINE_GRACE_SECS - 1)), now), None, "older than seven days");
-        assert_eq!(saved_plan(Some(&at("pro", now + 60)), now), None, "dated in the future: the clock moved back");
-        assert_eq!(saved_plan(Some(&at("free", now)), now), None);
-        assert_eq!(saved_plan(None, now), None);
-    }
-
-    #[tokio::test]
-    async fn an_unreachable_server_opens_on_a_recent_saved_plan_only() {
-        let _guard = plan_guard();
+    /// A session whose account API is a closed port: `/me` cannot be reached.
+    async fn offline_session(db: &std::sync::Arc<crate::db::Database>) -> CognitoSession {
         let closed_port = {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             listener.local_addr().unwrap().port()
         };
-        let session = CognitoSession::new(Some(CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: format!("http://127.0.0.1:{closed_port}") }));
+        let session = CognitoSession::new(Some(CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: format!("http://127.0.0.1:{closed_port}") }))
+            .with_plan_store(std::sync::Arc::clone(db));
         session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+        session
+    }
+
+    fn saved_row(db: &crate::db::Database) -> Option<PlanConfirmation> {
+        let raw: String = db.conn.lock().unwrap().query_row("SELECT value FROM user_preferences WHERE key = ?1", [PLAN_PREFERENCE], |r| r.get(0)).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    fn write_row(db: &crate::db::Database, confirmation: &PlanConfirmation) {
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO user_preferences (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            rusqlite::params![PLAN_PREFERENCE, serde_json::to_string(confirmation).unwrap()],
+        ).unwrap();
+    }
+
+    #[test]
+    fn a_saved_plan_vouches_only_for_a_paid_tier_confirmed_in_the_last_72_hours() {
+        assert_eq!(OFFLINE_GRACE_SECS, 72 * 60 * 60);
+        let at = |tier: &str, confirmed_at: i64| PlanConfirmation { tier: tier.into(), confirmed_at };
+        let now = 1_800_000_000;
+        assert_eq!(saved_plan(Some(&at("pro", now)), now).as_deref(), Some("pro"));
+        assert_eq!(saved_plan(Some(&at("team", now - OFFLINE_GRACE_SECS)), now).as_deref(), Some("team"));
+        assert_eq!(saved_plan(Some(&at("pro", now - OFFLINE_GRACE_SECS - 1)), now), None, "older than 72 hours");
+        assert_eq!(saved_plan(Some(&at("pro", now + 60)), now).as_deref(), Some("pro"), "a minute of clock skew is allowed");
+        assert_eq!(saved_plan(Some(&at("pro", now + CLOCK_SKEW_SECS)), now).as_deref(), Some("pro"));
+        assert_eq!(saved_plan(Some(&at("pro", now + CLOCK_SKEW_SECS + 1)), now), None, "dated further in the future: the clock moved back");
+        assert_eq!(saved_plan(Some(&at("free", now)), now), None);
+        assert_eq!(saved_plan(None, now), None);
+    }
+
+    /// The offline grace: a paying user whose Mac cannot reach `/me` keeps
+    /// Pro for 72 hours after the server last said so, and not after.
+    #[tokio::test]
+    async fn an_unreachable_server_keeps_pro_on_a_recent_saved_plan_only() {
+        let db = std::sync::Arc::new(crate::db::test_database());
+        let session = offline_session(&db).await;
 
         let status = session.status(true).await;
-        assert_eq!((status.tier.clone(), status.plan_checked), (None, PlanChecked::NotChecked));
+        assert_eq!((status.tier.clone(), status.plan_checked, status.plan_access), (None, PlanChecked::NotChecked, crate::plan::Access::Free));
+        assert_eq!(session.known_access(), crate::plan::Access::Free);
 
-        remember_plan("pro");
+        // Confirmed 71 hours ago: still Pro, read from the database.
+        write_row(&db, &PlanConfirmation { tier: "pro".into(), confirmed_at: now() - 71 * 60 * 60 });
         let status = session.status(true).await;
         assert_eq!(status.tier.as_deref(), Some("pro"));
         assert_eq!(status.plan_checked, PlanChecked::Saved);
+        assert_eq!(status.plan_access, crate::plan::Access::Pro);
+        assert_eq!(session.known_access(), crate::plan::Access::Pro);
+        assert_eq!(crate::plan::checked_for(&session).await, crate::plan::Access::Pro);
 
-        let stale = PlanConfirmation { tier: "pro".into(), confirmed_at: now() - OFFLINE_GRACE_SECS - 1 };
-        KeychainStore::put(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT, &serde_json::to_string(&stale).unwrap()).unwrap();
-        assert_eq!(session.status(true).await.tier, None);
+        // A failed read never deletes the confirmation it relies on.
+        assert!(saved_row(&db).is_some());
+
+        // Past the grace: Free, with the saved row left as it was.
+        write_row(&db, &PlanConfirmation { tier: "pro".into(), confirmed_at: now() - OFFLINE_GRACE_SECS - 1 });
+        let status = session.status(true).await;
+        assert_eq!((status.tier, status.plan_access), (None, crate::plan::Access::Free));
+        assert_eq!(session.known_access(), crate::plan::Access::Free);
     }
 
+    /// The confirmation is in the database, so it survives a restart (a new
+    /// session over the same file), and never in the Keychain.
     #[tokio::test]
     async fn the_servers_answer_carries_plan_details_and_replaces_the_saved_plan() {
         let _guard = plan_guard();
+        let db = std::sync::Arc::new(crate::db::test_database());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(fake_server(listener, vec![
-            (200, "OK", r#"{"sub":"test","tier":"pro","subscriptionStatus":"trialing","trialEndsAt":"2026-10-25T00:00:00.000Z","periodEndsAt":"2026-10-25T00:00:00.000Z","cancelAtPeriodEnd":false,"trialDays":0}"#.into()),
+            (200, "OK", r#"{"sub":"test","tier":"pro","subscriptionStatus":"active","periodEndsAt":"2027-01-04T00:00:00.000Z","cancelAtPeriodEnd":false,"trialDays":0}"#.into()),
             (200, "OK", r#"{"sub":"test","tier":"free","trialDays":0}"#.into()),
         ]));
-        let session = CognitoSession::new(Some(CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: format!("http://127.0.0.1:{port}") }));
+        let config = CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: format!("http://127.0.0.1:{port}") };
+        let session = CognitoSession::new(Some(config)).with_plan_store(std::sync::Arc::clone(&db));
         session.store(&TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 });
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT);
 
         let paid = session.status(true).await;
         assert_eq!(paid.plan_checked, PlanChecked::Live);
-        assert_eq!(paid.subscription_status.as_deref(), Some("trialing"));
-        assert_eq!(paid.trial_ends_at.as_deref(), Some("2026-10-25T00:00:00.000Z"));
-        assert_eq!(paid.trial_days, 0);
-        assert_eq!(load_plan_confirmation().map(|p| p.tier).as_deref(), Some("pro"));
+        assert_eq!(paid.subscription_status.as_deref(), Some("active"));
+        assert_eq!(paid.period_ends_at.as_deref(), Some("2027-01-04T00:00:00.000Z"));
+        assert_eq!(paid.plan_access, crate::plan::Access::Pro);
+        let saved = saved_row(&db).unwrap();
+        assert_eq!(saved.tier, "pro");
+        assert!((now() - saved.confirmed_at).abs() < 5);
+        assert!(KeychainStore::get(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT).is_err(), "the Keychain holds no plan");
+
+        // A restart: a new session over the same database, before any /me.
+        let restarted = CognitoSession::new(Some(cfg())).with_plan_store(std::sync::Arc::clone(&db));
+        assert_eq!(restarted.known_access(), crate::plan::Access::Pro);
 
         assert_eq!(session.status(true).await.tier.as_deref(), Some("free"));
-        assert!(load_plan_confirmation().is_none(), "the server's free answer wins over the saved plan");
+        assert!(saved_row(&db).is_none(), "the server's free answer wins over the saved plan");
+        assert_eq!(session.known_access(), crate::plan::Access::Free);
+        assert_eq!(restarted.known_access(), crate::plan::Access::Free);
         server.await.unwrap();
     }
 
     #[test]
     fn signing_in_or_out_drops_the_saved_plan() {
         let _guard = plan_guard();
-        let session = CognitoSession::new(Some(cfg()));
-        remember_plan("pro");
+        let db = std::sync::Arc::new(crate::db::test_database());
+        let session = CognitoSession::new(Some(cfg())).with_plan_store(std::sync::Arc::clone(&db));
+        session.plans.remember("pro");
+        assert!(saved_row(&db).is_some());
         let generation = session.begin_auth_transition();
         session.complete_sign_in(generation, &TokenSet { access_token: "a".into(), id_token: None, refresh_token: Some("r".into()), expires_in: 3600 }).unwrap();
-        assert!(load_plan_confirmation().is_none(), "a new sign-in must not inherit another account's plan");
-        remember_plan("pro");
+        assert!(saved_row(&db).is_none(), "a new sign-in must not inherit another account's plan");
+        session.plans.remember("pro");
         session.forget_local();
-        assert!(load_plan_confirmation().is_none(), "sign-out removes the saved plan");
+        assert!(saved_row(&db).is_none(), "sign-out removes the saved plan");
+        assert_eq!(session.known_access(), crate::plan::Access::Free);
+    }
+
+    /// The Keychain copy older builds kept is removed once per database, at
+    /// launch; a free answer from `/me` never touches the Keychain.
+    #[test]
+    fn the_legacy_keychain_copy_is_removed_once() {
+        let _guard = plan_guard();
+        let db = std::sync::Arc::new(crate::db::test_database());
+        KeychainStore::put(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT, "old").unwrap();
+        let session = CognitoSession::new(Some(cfg())).with_plan_store(std::sync::Arc::clone(&db));
+        assert!(KeychainStore::get(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT).is_err(), "removed at launch");
+
+        KeychainStore::put(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT, "again").unwrap();
+        session.plans.remember("free");
+        session.forget_local();
+        let _relaunch = CognitoSession::new(Some(cfg())).with_plan_store(std::sync::Arc::clone(&db));
+        assert!(KeychainStore::get(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT).is_ok(), "not touched again");
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use crate::ai::{cost::Feature, AiRouter, Workload};
 use crate::db::Database;
 use crate::scheduler::engine::{format_baseline, write_status};
+use crate::scheduler::jobs::needs_pro;
 use crate::scheduler::slots::parse_schedule;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -40,8 +41,10 @@ fn insert_cron_job(
     Ok(conn.last_insert_rowid())
 }
 
+/// `needs_pro`: the user's own automation, or a Notion or GitHub sync
+/// (scheduler::jobs::needs_pro). Without Pro it is kept but skipped.
 #[derive(Serialize)]
-pub struct CronJobView { pub id: i64, pub name: String, pub schedule: String, pub action_type: String, pub status: String, pub last_run: Option<String>, pub next_run: Option<String>, pub description: Option<String> }
+pub struct CronJobView { pub id: i64, pub name: String, pub schedule: String, pub action_type: String, pub status: String, pub last_run: Option<String>, pub next_run: Option<String>, pub description: Option<String>, pub needs_pro: bool }
 
 #[derive(Serialize)]
 pub struct CronRunView { pub id: i64, pub job_id: i64, pub started_at: String, pub finished_at: Option<String>, pub status: String, pub result: Option<String>, pub error: Option<String>, pub trigger: Option<String>, pub slot: Option<String> }
@@ -50,9 +53,29 @@ pub struct CronRunView { pub id: i64, pub job_id: i64, pub started_at: String, p
 pub fn get_cron_jobs(db: State<Arc<Database>>) -> Result<Vec<CronJobView>, String> {
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let mut stmt = conn.prepare("SELECT id, name, schedule, action_type, status, last_run, next_run, description FROM cron_jobs ORDER BY id ASC").map_err(|e| e.to_string())?;
-    let jobs = stmt.query_map([], |row| Ok(CronJobView { id: row.get(0)?, name: row.get(1)?, schedule: row.get(2)?, action_type: row.get(3)?, status: row.get(4)?, last_run: row.get(5)?, next_run: row.get(6)?, description: row.get(7)? }))
+    let mut jobs = stmt.query_map([], |row| Ok(CronJobView { id: row.get(0)?, name: row.get(1)?, schedule: row.get(2)?, action_type: row.get(3)?, status: row.get(4)?, last_run: row.get(5)?, next_run: row.get(6)?, description: row.get(7)?, needs_pro: false }))
         .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    for job in &mut jobs {
+        job.needs_pro = needs_pro(&conn, job.id, &job.action_type)?;
+    }
     Ok(jobs)
+}
+
+/// Automations are Pro: refuse to create, resume or run one now for an
+/// account without it. Pausing, deleting and reading history stay open, and
+/// built-in jobs (mail and calendar sync, the briefing) are never asked.
+async fn require_pro_for(db: &Database, job_id: i64) -> Result<(), String> {
+    let needs = {
+        use rusqlite::OptionalExtension;
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let action = conn
+            .query_row("SELECT action_type FROM cron_jobs WHERE id = ?1", [job_id], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Automation not found".to_string())?;
+        needs_pro(&conn, job_id, &action)?
+    };
+    if needs { crate::plan::require_pro().await } else { Ok(()) }
 }
 
 #[tauri::command]
@@ -88,6 +111,7 @@ pub async fn preview_custom_cron(
     google_auth: State<'_, Arc<crate::auth::google::GoogleAuth>>,
     description: String,
 ) -> Result<CronInterpretation, String> {
+    crate::plan::require_pro().await?;
     if description.trim().is_empty() || description.len() > 4000 { return Err("Describe an automation in at most 4000 bytes".into()); }
     // Ask AI to parse natural language into cron schedule + action
     let prompt = format!(
@@ -120,6 +144,7 @@ pub async fn create_reviewed_cron(
     scheduler: State<'_, Arc<crate::scheduler::SchedulerHandle>>,
     interpretation: CronInterpretation,
 ) -> Result<CronJobView, String> {
+    crate::plan::require_pro().await?;
     validate_interpretation(&interpretation)?;
     save_interpretation(&db, &scheduler, interpretation).await
 }
@@ -173,6 +198,8 @@ async fn save_interpretation(
         last_run: None,
         next_run: None,
         description: Some(desc),
+        // Every automation the user creates is theirs, so Pro.
+        needs_pro: true,
     })
 }
 
@@ -226,6 +253,14 @@ pub async fn set_cron_job_status(
 }
 
 async fn change_cron_status(db: &Database, scheduler: &crate::scheduler::SchedulerHandle, job_id: i64, desired: Option<String>) -> Result<String, String> {
+    // Resuming a Pro-only job needs Pro; pausing never does.
+    let resuming = match desired.as_deref() {
+        Some(status) => status == "active",
+        None => db.conn.lock().map_err(|e| e.to_string())?
+            .query_row("SELECT status FROM cron_jobs WHERE id = ?1", [job_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())? != "active",
+    };
+    if resuming { require_pro_for(db, job_id).await?; }
     let _guard = CRON_MUTATION.lock().await;
     let (new_status, name, schedule, action_type) = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
@@ -274,9 +309,11 @@ async fn change_cron_status(db: &Database, scheduler: &crate::scheduler::Schedul
 /// due next still runs at its time.
 #[tauri::command]
 pub async fn run_cron_job_now(
+    db: State<'_, Arc<Database>>,
     scheduler: State<'_, Arc<crate::scheduler::SchedulerHandle>>,
     job_id: i64,
 ) -> Result<(), String> {
+    require_pro_for(&db, job_id).await?;
     let sched = scheduler.get().ok_or("The scheduler is still starting. Try again in a moment.")?;
     sched.run_now(job_id)
 }
@@ -357,6 +394,48 @@ mod tests {
         let baseline: String = db.conn.lock().unwrap().query_row("SELECT baseline_at FROM cron_jobs WHERE id = ?1", [job.id], |r| r.get(0)).unwrap();
         assert!(baseline.as_str() > "2026-11-01", "paused to active resets the baseline: {}", baseline);
     }
+    /// Without Pro an automation can be paused or deleted but not resumed or
+    /// run now; a built-in job is never asked. Nothing is deleted.
+    #[tokio::test]
+    async fn without_pro_automations_can_be_paused_but_not_resumed_or_run() {
+        use crate::plan::{tests::set as plan, Access, PRO_REQUIRED};
+        let db = crate::db::test_database();
+        let scheduler = crate::scheduler::SchedulerHandle::new();
+        let job = save_interpretation(&db, &scheduler, CronInterpretation { name: "Mine".into(), schedule: "0 0 9 * * 1".into(), action_type: "calendar_sync".into(), description: "Mondays".into() }).await.unwrap();
+        assert!(job.needs_pro);
+        let built_in: i64 = db.conn.lock().unwrap().query_row("SELECT MIN(id) FROM cron_jobs WHERE action_type = 'email_sync'", [], |r| r.get(0)).unwrap();
+
+        let _free = plan(Access::Free);
+        assert_eq!(change_cron_status(&db, &scheduler, job.id, Some("paused".into())).await, Ok("paused".into()));
+        assert_eq!(change_cron_status(&db, &scheduler, job.id, Some("active".into())).await, Err(PRO_REQUIRED.into()));
+        assert_eq!(change_cron_status(&db, &scheduler, job.id, None).await, Err(PRO_REQUIRED.into()), "a toggle that would resume");
+        assert_eq!(require_pro_for(&db, job.id).await, Err(PRO_REQUIRED.into()), "run now");
+        let status: String = db.conn.lock().unwrap().query_row("SELECT status FROM cron_jobs WHERE id = ?1", [job.id], |r| r.get(0)).unwrap();
+        assert_eq!(status, "paused", "kept as the user left it");
+        // The free mail sync is the user's to pause, resume and run.
+        assert_eq!(change_cron_status(&db, &scheduler, built_in, Some("paused".into())).await, Ok("paused".into()));
+        assert_eq!(change_cron_status(&db, &scheduler, built_in, Some("active".into())).await, Ok("active".into()));
+        assert_eq!(require_pro_for(&db, built_in).await, Ok(()));
+
+        let _pro = plan(Access::Pro);
+        assert_eq!(change_cron_status(&db, &scheduler, job.id, Some("active".into())).await, Ok("active".into()));
+        assert_eq!(require_pro_for(&db, job.id).await, Ok(()));
+        assert_eq!(require_pro_for(&db, 999_999).await, Err("Automation not found".into()), "not a raw SQL error");
+    }
+
+    /// Creating an automation asks for Pro before anything else, the AI
+    /// interpretation included.
+    #[test]
+    fn creating_an_automation_asks_for_pro_first() {
+        let code = include_str!("cron.rs");
+        for command in ["preview_custom_cron", "create_reviewed_cron"] {
+            let body = code.split_once(&format!("pub async fn {command}(")).unwrap().1.split_once(") -> Result<").unwrap().1;
+            assert_eq!(body.lines().nth(1).unwrap().trim(), "crate::plan::require_pro().await?;", "{command}");
+        }
+        let run_now = code.split_once("pub async fn run_cron_job_now(").unwrap().1.split_once(") -> Result<").unwrap().1;
+        assert_eq!(run_now.lines().nth(1).unwrap().trim(), "require_pro_for(&db, job_id).await?;");
+    }
+
     #[tokio::test]
     async fn preview_context_blocks_tools_before_database_side_effects() {
         let db = crate::db::test_database();

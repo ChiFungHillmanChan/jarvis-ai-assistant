@@ -203,6 +203,13 @@ pub async fn connect(
 ) -> Result<MailAccount, String> {
     let _operation = state.operation.lock().await;
     let expected = reconnect.map(|id| store::get_account(db, id)).transpose()?;
+    // Reconnecting a mailbox Free does not include needs Pro; asked before
+    // the browser opens. A new mailbox is checked once its address is known.
+    if let Some(account) = &expected {
+        if super::additional::connection_needs_pro(db, &account.email, Some(&account.id))? {
+            crate::plan::require_pro().await?;
+        }
+    }
     let auth = auth_instance()?;
     let scopes = MAILBOX_SCOPES.iter().map(|s| s.to_string()).collect();
     auth.start_mailbox_flow(scopes, expected.as_ref().map(|account| account.email.as_str()))
@@ -241,20 +248,19 @@ async fn store_connection(
     calendar: bool,
 ) -> Result<MailAccount, String> {
     if expected.is_some_and(|account| !same_account(&account.email, email)) {
-        // JARVIS keeps no token from this sign-in. Revoke what it just
-        // granted, unless JARVIS still uses that account.
-        let grant = auth.refresh_token.lock().ok().and_then(|t| t.clone()).or_else(|| auth.get_access_token());
-        if let Some(grant) = grant.filter(|_| !grant_in_use(db, main, email)) {
-            if let Err(e) = crate::auth::google::revoke_grant(&grant).await {
-                log::warn!("[mail] {}", e);
-            }
-        }
+        drop_grant(db, main, auth, email).await;
         return Err(WRONG_ACCOUNT.to_string());
     }
     let previous = match expected {
         Some(account) => Some(account.clone()),
         None => store::find_account_by_email(db, email)?,
     };
+    // A second Google mailbox is Pro. Nothing is stored for it, and the
+    // grant just given is revoked unless JARVIS still uses that account.
+    if super::additional::connection_needs_pro(db, email, previous.as_ref().map(|a| a.id.as_str()))? && !crate::plan::checked().await.has_pro() {
+        drop_grant(db, main, auth, email).await;
+        return Err(crate::plan::PRO_REQUIRED.to_string());
+    }
     // A reconnected mailbox keeps its address as stored.
     let email = previous.as_ref().map_or(email, |account| account.email.as_str());
     let id = previous
@@ -274,6 +280,17 @@ async fn store_connection(
                 let _ = KeychainStore::delete(KEYCHAIN_SERVICE, &id);
             }
             Err(error)
+        }
+    }
+}
+
+/// JARVIS keeps no token from a sign-in it refused. Revoke what it just
+/// granted, unless JARVIS still uses that account.
+async fn drop_grant(db: &Database, main: &GoogleAuth, auth: &GoogleAuth, email: &str) {
+    let grant = auth.refresh_token.lock().ok().and_then(|t| t.clone()).or_else(|| auth.get_access_token());
+    if let Some(grant) = grant.filter(|_| !grant_in_use(db, main, email)) {
+        if let Err(e) = crate::auth::google::revoke_grant(&grant).await {
+            log::warn!("[mail] {}", e);
         }
     }
 }
@@ -395,6 +412,10 @@ async fn sync_account_inner(
     older: bool,
     restart: bool,
 ) -> Result<MailSyncResult, String> {
+    // A mailbox Free does not include stays readable but does not sync.
+    if super::additional::needs_pro(db, account_id)? {
+        crate::plan::require_pro().await?;
+    }
     let _operation = state.operation.lock().await;
     sync_locked(db, account_id, older, restart).await
 }
@@ -409,7 +430,15 @@ pub async fn sync_connected(db: &Database) -> Result<Option<(usize, Vec<String>)
     };
     let mut saved = 0;
     let mut problems = Vec::new();
+    // Without Pro only the mailbox Free includes syncs; the others are
+    // skipped quietly (not a problem to report) and keep their mail. With one
+    // mailbox connected nothing is extra, so /me is not asked under the lock.
+    let several = super::additional::connected_count(db)? > 1;
+    let included = if !several || crate::plan::checked().await.has_pro() { None } else { Some(super::additional::included_mailbox(db)?) };
     for account in store::list_accounts(db)?.into_iter().filter(|a| a.connected) {
+        if included.as_ref().is_some_and(|id| id.as_deref() != Some(account.id.as_str())) {
+            continue;
+        }
         match sync_locked(db, &account.id, false, false).await {
             Ok(result) => {
                 saved += result.saved;
@@ -1034,6 +1063,41 @@ mod tests {
         assert!(!crate::auth::google::REVOKED_IN_TESTS.lock().unwrap().contains(&grant));
         for id in [a, b] {
             KeychainStore::delete(KEYCHAIN_SERVICE, &id).unwrap();
+        }
+    }
+
+    /// Free includes one Google mailbox. Without Pro a second one is refused
+    /// after sign-in: nothing stored, the grant revoked; the extra mailbox
+    /// already stored keeps its mail but is neither synced nor reconnected.
+    #[tokio::test]
+    async fn without_pro_a_second_mailbox_is_refused_and_an_extra_one_stops_syncing() {
+        use crate::plan::{tests::set as plan, Access, PRO_REQUIRED};
+        let (db, a, b) = two_accounts();
+        let (state, main) = (MailSyncState::new(), GoogleAuth::new_empty());
+        let _free = plan(Access::Free);
+
+        let grant = uuid::Uuid::new_v4().to_string();
+        let result = store_connection(&db, &main, &signed_in(&grant), None, "third@example.com", true).await;
+        assert_eq!(result.err().as_deref(), Some(PRO_REQUIRED));
+        assert_eq!(store::list_accounts(&db).unwrap().len(), 2, "nothing stored");
+        assert!(crate::auth::google::REVOKED_IN_TESTS.lock().unwrap().contains(&grant));
+
+        // `a` is the one Free includes (first connected); `b` is extra.
+        assert_eq!(sync_account_inner(&db, &state, &b, false, false).await.err().as_deref(), Some(PRO_REQUIRED));
+        let extra = store::get_account(&db, &b).unwrap();
+        assert!(extra.connected && extra.message_count == 1, "kept, readable");
+        let grant = uuid::Uuid::new_v4().to_string();
+        assert_eq!(store_connection(&db, &main, &signed_in(&grant), Some(&extra), "second@example.com", true).await.err().as_deref(), Some(PRO_REQUIRED));
+        // Reconnecting the included mailbox stays free.
+        let included = store::get_account(&db, &a).unwrap();
+        assert!(store_connection(&db, &main, &signed_in(&uuid::Uuid::new_v4().to_string()), Some(&included), "first@example.com", true).await.is_ok());
+
+        let _pro = plan(Access::Pro);
+        let grant = uuid::Uuid::new_v4().to_string();
+        assert!(store_connection(&db, &main, &signed_in(&grant), None, "third@example.com", true).await.is_ok());
+        assert_eq!(store::list_accounts(&db).unwrap().len(), 3);
+        for account in store::list_accounts(&db).unwrap() {
+            let _ = KeychainStore::delete(KEYCHAIN_SERVICE, &account.id);
         }
     }
 
