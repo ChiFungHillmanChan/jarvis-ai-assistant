@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Paperclip } from "lucide-react";
 import * as mail from "../lib/mail";
 import type { MailAccount, MailAnalysis, MailItem, MailMemory, MailMemoryInput, MailMessage, MailPage, MailView, MailWorkspace } from "../lib/mail";
-import { useWorkspaceValue } from "../workspace/WorkspaceContext";
+import { useWorkspace, useWorkspaceValue } from "../workspace/WorkspaceContext";
 import { useSettingsDialog } from "../settings/SettingsContext";
 import ReadableContent from "../components/content/ReadableContent";
 import { CategoryTag, MailAgenda, MailAiCard } from "../components/mail/MailItems";
@@ -33,6 +33,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
   const openMailSettings = () => openSettings('mail');
   const dateTime = (value: string | null) => value ? backendUtc(value).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : text("Not synced", "未同步");
   const [workspace, setWorkspace] = useState<MailWorkspace | null>(null);
+  const { open: openView } = useWorkspace();
   const [accountId, setAccountId] = useWorkspaceValue("mailAccountId", "");
   const [groupId, setGroupId] = useWorkspaceValue<number | undefined>("mailGroupId", undefined);
   const [view, setView] = useWorkspaceValue<MailView | undefined>("mailView", undefined);
@@ -318,7 +319,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
           : <button className="mail-wide" disabled={!!busy} onClick={() => { void connectAccount(); }}>{text("Connect Gmail account", "連接 Gmail 帳戶")}</button>}
         <p className="mail-hint">{busy === connectLabel
           ? text("Finish signing in in your browser. If you closed the Google tab, choose Cancel.", "請在瀏覽器完成登入。如已關閉 Google 登入分頁，請按「取消 Gmail 登入」。")
-          : text("Google shows a warning that the app is not verified yet. Choose Advanced, then Go to JARVIS, to continue.", "Google 會提示此應用程式尚未經驗證。請按「進階」，再按「前往 JARVIS」繼續。")}</p>
+          : <>{text("Google shows a warning that the app is not verified yet. Choose Advanced, then Go to JARVIS, to continue.", "Google 會提示此應用程式尚未經驗證。請按「進階」，再按「前往 JARVIS」繼續。")} <button className="mail-quiet" onClick={() => openView("howto")}>{text("See the screens", "查看畫面示範")}</button></>}</p>
       </nav>
 
       <section className="mail-list-panel" aria-label={heading}>

@@ -1,7 +1,7 @@
 import { translate, type UiLocale } from '../i18n/catalog.ts';
-export const views = ['home', 'chat', 'email', 'calendar', 'github', 'notion', 'cron', 'connections', 'result'] as const;
+export const views = ['home', 'chat', 'email', 'calendar', 'github', 'notion', 'cron', 'connections', 'result', 'howto'] as const;
 export type WorkspaceView = typeof views[number];
-export const viewNames: Record<WorkspaceView, string> = { home: 'Automation', chat: 'Assistant', email: 'Mail', calendar: 'Calendar', github: 'GitHub', notion: 'Notes', cron: 'Automations', connections: 'Connections', result: 'Result' };
+export const viewNames: Record<WorkspaceView, string> = { home: 'Automation', chat: 'Assistant', email: 'Mail', calendar: 'Calendar', github: 'GitHub', notion: 'Notes', cron: 'Automations', connections: 'Connections', result: 'Result', howto: 'How to use' };
 export interface WorkspaceTab { id: string; view: WorkspaceView; title: string; sessionId?: string; pinned?: boolean; notice?: boolean }
 export interface WorkspaceState { tabs: WorkspaceTab[]; activeId: string; history: WorkspaceTab[]; previousId?: string }
 export type WorkspacePages = Record<string, Record<string, unknown>>;
@@ -96,7 +96,7 @@ export function dropRemovedViews(state: WorkspaceState): WorkspaceState {
 }
 export function shouldFocusResult(activeId: string, originId: string, activeView: WorkspaceView): boolean { return activeId === originId && activeView === 'chat'; }
 
-const viewKeys = { home: 'navAutomation', chat: 'navAssistant', email: 'navMail', calendar: 'navCalendar', github: 'navGitHub', notion: 'navNotes', cron: 'navAutomations', connections: 'navConnections', result: 'navResult' } as const;
+const viewKeys = { home: 'navAutomation', chat: 'navAssistant', email: 'navMail', calendar: 'navCalendar', github: 'navGitHub', notion: 'navNotes', cron: 'navAutomations', connections: 'navConnections', result: 'navResult', howto: 'navHowTo' } as const;
 export function viewName(view: WorkspaceView, locale: UiLocale) { return translate(locale, viewKeys[view]); }
 export const LEGACY_TITLE = 'Voice and earlier conversations';
 const defaultChatTitles = ['New task', viewNames.chat];

@@ -68,6 +68,22 @@ test('the proxy role may invoke only the catalog models', () => {
   assert.equal(roles.length, 1);
 });
 
+test('the proxy may read only its own env\'s two provider-key secrets, by name, and is told the names only', () => {
+  const template = proxy();
+  const fn = ofType(template, 'AWS::Lambda::Function').find((f: any) => f.Properties.FunctionName === 'jarvis-sandbox-ai-proxy').Properties;
+  assert.equal(fn.Environment.Variables.ANTHROPIC_SECRET_NAME, 'jarvis/sandbox/anthropic-api-key');
+  assert.equal(fn.Environment.Variables.OPENAI_SECRET_NAME, 'jarvis/sandbox/openai-api-key');
+  const statements = allowStatements(template).filter((s: any) => asList(s.Action).some((a: string) => a.startsWith('secretsmanager:')));
+  assert.equal(statements.length, 1);
+  assert.deepEqual(asList(statements[0].Action), ['secretsmanager:GetSecretValue']);
+  assert.deepEqual(asList(statements[0].Resource), [
+    'arn:aws:secretsmanager:ap-southeast-1:111111111111:secret:jarvis/sandbox/anthropic-api-key-??????',
+    'arn:aws:secretsmanager:ap-southeast-1:111111111111:secret:jarvis/sandbox/openai-api-key-??????',
+  ]);
+  // The stack creates no secret: the key values never pass through CloudFormation.
+  assert.deepEqual(ofType(template, 'AWS::SecretsManager::Secret'), []);
+});
+
 test('limits table expires counters and proxy logs keep 30 days', () => {
   const template = proxy();
   const tables = ofType(template, 'AWS::DynamoDB::Table').filter((t: any) => t.Properties.TableName === 'jarvis-sandbox-ai-limits');
