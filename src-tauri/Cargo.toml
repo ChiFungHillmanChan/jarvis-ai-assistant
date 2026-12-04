@@ -1,6 +1,6 @@
 [package]
 name = "jarvis"
-version = "1.0.0"
+version = "1.0.1"
 description = "JARVIS - Personal AI Assistant"
 authors = ["you"]
 edition = "2021"
