@@ -109,6 +109,17 @@ test('from v1.0.1 a free build is refused unless the operator overrides it on pu
   assert.equal(releaseMode({ JARVIS_RELEASE_BILLING: '1' }, undefined, '1.0.1').status, 0);
 });
 
+test('a version that is not MAJOR.MINOR.PATCH is refused before any mode, override or not', () => {
+  for (const version of ['v1.0.1', '1.0', '1.0.1.2', '', 'latest', '1.0.x', '1.0.1 ']) {
+    for (const flags of [{}, { JARVIS_RELEASE_ALLOW_FREE: '1' }, { JARVIS_RELEASE_BILLING: '1' }]) {
+      const { status, build, said, out } = releaseMode(flags, undefined, version);
+      assert.equal(status, 1, `${JSON.stringify(version)} ${JSON.stringify(flags)}`);
+      assert.deepEqual([build, said], [{}, '']);
+      assert.match(out, /is not a version like 1\.0\.1\. Nothing was built\./);
+    }
+  }
+});
+
 test('a billing release is what it was: accounts, paywall and checkout, and no JARVIS AI', () => {
   const { status, build, said } = releaseMode({ JARVIS_RELEASE_BILLING: '1' });
   assert.equal(status, 0);

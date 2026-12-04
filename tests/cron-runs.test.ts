@@ -71,7 +71,7 @@ test('the fixed sentences of the scheduler are shown in the interface language',
 });
 
 test('every sentence the mapping knows is one the backend still writes', () => {
-  const backend = ['scheduler/engine.rs', 'scheduler/scheduled_briefing.rs', 'scheduler/jobs.rs', 'commands/cron.rs']
+  const backend = ['scheduler/engine.rs', 'scheduler/scheduled_briefing.rs', 'scheduler/jobs.rs', 'commands/cron.rs', 'plan.rs']
     .map(file => readFileSync(new URL(`../src-tauri/src/${file}`, import.meta.url), 'utf8'))
     .join('\n');
   for (const sentence of schedulerSentences) assert.ok(backend.includes(sentence), sentence);

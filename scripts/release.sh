@@ -73,6 +73,12 @@ fi
 # when the operator types the confirmation at a terminal. With no terminal
 # attached it stops: this mode cannot be run unattended.
 RELEASE_MODES=0
+# The version is MAJOR.MINOR.PATCH with an optional -prerelease, nothing else
+# ("v1.0.1" is refused): the free-build rule below compares it as numbers.
+if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "Refused: '${VERSION}' is not a version like 1.0.1. Nothing was built."
+  exit 1
+fi
 for mode in "${JARVIS_RELEASE_BILLING:-}" "${JARVIS_RELEASE_FREE:-}" "${JARVIS_RELEASE_ACCOUNTS:-}"; do
   if [ "${mode}" = "1" ]; then RELEASE_MODES=$((RELEASE_MODES + 1)); fi
 done
@@ -115,7 +121,7 @@ else
   # free for everyone who updates, and nobody could subscribe or manage a
   # subscription. So the free build is refused from v1.0.1 on, unless the
   # operator says so on purpose with JARVIS_RELEASE_ALLOW_FREE=1.
-  if [ "${JARVIS_RELEASE_ALLOW_FREE:-}" != "1" ] && node -e 'const [major, minor, patch] = process.argv[1].split(/[-+]/)[0].split(".").map(Number); process.exit(major > 1 || (major === 1 && (minor > 0 || patch >= 1)) ? 0 : 1)' "${VERSION}"; then
+  if [ "${JARVIS_RELEASE_ALLOW_FREE:-}" != "1" ] && node -e 'const [major, minor, patch] = process.argv[1].split("-")[0].split(".").map(Number); process.exit(major > 1 || (major === 1 && (minor > 0 || patch >= 1)) ? 0 : 1)' "${VERSION}"; then
     echo "Refused: v${VERSION} would be a free build (no account sign-in), but from v1.0.1 JARVIS sells Pro."
     echo "         A free build unlocks every Pro feature for everyone who updates, and nobody could subscribe."
     echo "         Release with JARVIS_RELEASE_ACCOUNTS=1 instead."

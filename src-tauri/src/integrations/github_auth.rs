@@ -235,11 +235,13 @@ async fn identity_at(token: &str, user_url: &str) -> Result<String, String> {
         .ok_or_else(|| "GitHub 未提供有效的帳戶身分。".into())
 }
 /// Whether a GitHub connection is stored on this Mac, read without reaching
-/// GitHub (for the notice that says what is paused without Pro).
+/// GitHub (for the notice that says what is paused without Pro, and for the
+/// scheduler's quiet skip). A Keychain item that cannot be read counts as
+/// stored, so the sync runs and reports its own error instead of hiding it.
 pub fn stored() -> bool {
     match read_connection(STORAGE) {
-        Ok(Some(StoredConnection::Disconnected)) | Err(_) => false,
-        Ok(Some(_)) => true,
+        Ok(Some(StoredConnection::Disconnected)) => false,
+        Ok(Some(_)) | Err(_) => true,
         Ok(None) => crate::integration_keys::resolve("github_token").is_some(),
     }
 }

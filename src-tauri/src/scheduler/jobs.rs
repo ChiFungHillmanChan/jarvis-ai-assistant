@@ -88,17 +88,58 @@ pub fn is_users_job(conn: &rusqlite::Connection, job_id: i64, action_type: &str)
     Ok(!built_in)
 }
 
+/// What a Notion or GitHub sync records when that integration is not
+/// connected: a completed skip, as the sync itself records it, never a failure.
+pub const NOTION_NOT_CONNECTED: &str = "Skipped: Notion not connected";
+pub const GITHUB_NOT_CONNECTED: &str = "Skipped: GitHub not connected";
+/// What a local-only Pro job records when the plan could not be read: a
+/// quiet completed skip. It needs no network, so "offline" would be wrong,
+/// and a failure would raise the "jobs failed" alert for a server outage.
+pub const PLAN_UNKNOWN_SKIP: &str = "Skipped: the JARVIS plan could not be confirmed; this runs again at its next time";
+
+/// The integration a Pro sync needs, when it is not stored on this Mac:
+/// the run is skipped quietly before the plan is asked, as the sync itself
+/// would skip it. For anyone who never connected Notion or GitHub, a JARVIS
+/// server outage then cannot turn these ten-minute jobs into failures.
+fn integration_missing(db: &Database, action_type: &str) -> Option<&'static str> {
+    match action_type {
+        "notion_sync" if !crate::integrations::notion_mcp::stored(db) => Some(NOTION_NOT_CONNECTED),
+        "github_digest" if !crate::integrations::github_auth::stored() => Some(GITHUB_NOT_CONNECTED),
+        _ => None,
+    }
+}
+
 /// `Some(PRO_SKIP)` when the job needs Pro and the server said the account
 /// does not have it. The plan is asked only for a Pro-only job, so the
-/// five-minute mail sync never waits on `/me`. A signed-in account whose plan
-/// could not be read (no answer, no recent confirmation) gets
-/// `Err(plan::PLAN_UNKNOWN)`: the slot stays owed instead of being skipped.
+/// five-minute mail sync never waits on `/me`. A Notion or GitHub sync whose
+/// integration is not connected is skipped quietly first. When a signed-in
+/// account's plan could not be read (no answer, no recent confirmation):
+/// - a job that needs the network gets `Err(plan::PLAN_UNKNOWN)`. Offline it
+///   stays owed; online it is recorded as failed, but the failure alert
+///   leaves `PLAN_UNKNOWN` out (`FAILED_RUNS_ALERT_QUERY`), so a JARVIS server
+///   outage alone never raises it.
+/// - a local-only job is a quiet skip (`PLAN_UNKNOWN_SKIP`), never a failure.
 pub async fn pro_skip(db: &Database, job_id: i64, action_type: &str) -> Result<Option<&'static str>, String> {
     let needs = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
         needs_pro(&conn, job_id, action_type)?
     };
-    if !needs || crate::plan::checked_for_job().await?.has_pro() {
+    if !needs {
+        return Ok(None);
+    }
+    if let Some(skip) = integration_missing(db, action_type) {
+        return Ok(Some(skip));
+    }
+    let access = match crate::plan::checked_for_job().await {
+        Ok(access) => access,
+        Err(unknown) => {
+            return match crate::scheduler::network::network_class(action_type) {
+                crate::scheduler::network::NetworkClass::Required => Err(unknown),
+                crate::scheduler::network::NetworkClass::Local => Ok(Some(PLAN_UNKNOWN_SKIP)),
+            };
+        }
+    };
+    if access.has_pro() {
         return Ok(None);
     }
     Ok(Some(PRO_SKIP))
@@ -274,7 +315,7 @@ async fn run_github_digest(db: &Arc<Database>) -> Result<String, String> {
         // Same as the Google syncs: an integration the user never connected is
         // skipped, not failed. As a failure it tripped the "jobs failed" alert
         // every hour for anyone who does not use GitHub.
-        Err(error) if error.starts_with("GitHub 尚未連接") => return Ok("Skipped: GitHub not connected".to_string()),
+        Err(error) if error.starts_with("GitHub 尚未連接") => return Ok(GITHUB_NOT_CONNECTED.to_string()),
         Err(error) => return Err(error),
     };
     let count = fetched.items.len();
@@ -419,8 +460,13 @@ fn missed_meetings_in_progress(db: &Database) -> Result<Vec<MeetingInProgress>, 
 /// the Mac's clock was ahead is dated in the future, and with no upper bound it
 /// was "in the last hour" at every check until that date came. The minute of
 /// slack is for a clock the time server has just nudged back.
+///
+/// `?1` is `plan::PLAN_UNKNOWN`: a Pro job that could not confirm the plan
+/// because the JARVIS server did not answer is left out, so a server outage
+/// alone never tells the user their jobs failed.
 const FAILED_RUNS_ALERT_QUERY: &str = "SELECT COUNT(*) FROM cron_runs WHERE status = 'failed' \
-     AND started_at > datetime('now', '-1 hour') AND started_at <= datetime('now', '+1 minute')";
+     AND started_at > datetime('now', '-1 hour') AND started_at <= datetime('now', '+1 minute') \
+     AND COALESCE(error, '') != ?1";
 
 /// NotificationBanner renders whatever user_preferences.last_alerts holds, and
 /// the check only ever wrote the key. A check that finds nothing has to remove
@@ -554,7 +600,7 @@ async fn run_proactive_check(db: &Arc<Database>) -> Result<String, String> {
 
     let failed: i64 = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(FAILED_RUNS_ALERT_QUERY, [], |r| r.get(0)).unwrap_or(0)
+        conn.query_row(FAILED_RUNS_ALERT_QUERY, [crate::plan::PLAN_UNKNOWN], |r| r.get(0)).unwrap_or(0)
     };
     if failed > 0 {
         // No count in the line: the digest re-notifies whenever a line
@@ -761,6 +807,7 @@ mod tests {
         let mine = user_job(&db, "Weekday calendar", "calendar_sync");
         let notion = job_id(&db, "notion_sync");
         let mail = job_id(&db, "email_sync");
+        notion_method(&db, "mcp");
 
         let _free = plan(Access::Free);
         assert_eq!(pro_skip(&db, mine, "calendar_sync").await, Ok(Some(PRO_SKIP)));
@@ -777,17 +824,72 @@ mod tests {
         }
     }
 
-    /// Signed in, `/me` not reached and no paid plan confirmed in the grace:
-    /// the plan is unknown, not free. The run fails so its slot stays owed,
-    /// and is not recorded as a Pro skip. Free jobs are not affected.
+    fn notion_method(db: &Database, method: &str) {
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO user_preferences (key, value) VALUES ('notion_connection_method', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1",
+            [method],
+        ).unwrap();
+    }
+
+    /// A failed run as the engine records it, for the alert query.
+    fn failed_run(db: &Database, job: i64, error: &str) {
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO cron_runs (job_id, status, started_at, finished_at, error) VALUES (?1, 'failed', datetime('now', '-1 minute'), datetime('now'), ?2)",
+            rusqlite::params![job, error],
+        ).unwrap();
+    }
+
+    fn alerted(db: &Database) -> i64 {
+        db.conn.lock().unwrap().query_row(FAILED_RUNS_ALERT_QUERY, [crate::plan::PLAN_UNKNOWN], |r| r.get(0)).unwrap()
+    }
+
+    /// A free user, signed in, Mac online, the JARVIS server down, Notion
+    /// never connected: the ten-minute Notion Sync is a quiet completed skip,
+    /// decided before the plan is asked, and nothing counts toward the alert.
     #[tokio::test]
-    async fn an_unknown_plan_leaves_the_slot_owed_instead_of_skipping_it() {
+    async fn an_unconnected_notion_sync_is_skipped_quietly_before_the_plan_is_asked() {
+        let db = crate::db::test_database();
+        let notion = job_id(&db, "notion_sync");
+        notion_method(&db, "disconnected");
+        let _offline = crate::plan::tests::unreachable();
+        assert_eq!(pro_skip(&db, notion, "notion_sync").await, Ok(Some(NOTION_NOT_CONNECTED)));
+        {
+            let _free = plan(Access::Free);
+            assert_eq!(pro_skip(&db, notion, "notion_sync").await, Ok(Some(NOTION_NOT_CONNECTED)));
+        }
+        assert_eq!(alerted(&db), 0);
+        // Connected, the plan is asked again: unknown on a network job is an error.
+        notion_method(&db, "mcp");
+        assert_eq!(pro_skip(&db, notion, "notion_sync").await, Err(crate::plan::PLAN_UNKNOWN.to_string()));
+    }
+
+    /// Signed in, `/me` not reached and no paid plan confirmed in the grace:
+    /// the plan is unknown, not free. A job that needs the network fails
+    /// (offline, its slot stays owed), but the failure alert leaves it out.
+    /// Free jobs are not affected.
+    #[tokio::test]
+    async fn an_unknown_plan_fails_a_network_automation_without_an_alert() {
         let db = crate::db::test_database();
         let mine = user_job(&db, "Weekday calendar", "calendar_sync");
         let mail = job_id(&db, "email_sync");
         let _offline = crate::plan::tests::unreachable();
         assert_eq!(pro_skip(&db, mine, "calendar_sync").await, Err(crate::plan::PLAN_UNKNOWN.to_string()));
         assert_eq!(pro_skip(&db, mail, "email_sync").await, Ok(None), "the plan is not asked for a free job");
+
+        failed_run(&db, mine, crate::plan::PLAN_UNKNOWN);
+        assert_eq!(alerted(&db), 0, "a JARVIS server outage alone raises no alert");
+        failed_run(&db, mine, "Calendar API error: 500");
+        assert_eq!(alerted(&db), 1, "a real failure still does");
+    }
+
+    /// A local-only automation (it reads what is on this Mac) with an unknown
+    /// plan is a quiet skip, never a failure.
+    #[tokio::test]
+    async fn an_unknown_plan_skips_a_local_automation_quietly() {
+        let db = crate::db::test_database();
+        let mine = user_job(&db, "Morning deadlines", "deadline_monitor");
+        let _offline = crate::plan::tests::unreachable();
+        assert_eq!(pro_skip(&db, mine, "deadline_monitor").await, Ok(Some(PLAN_UNKNOWN_SKIP)));
     }
 
     /// The app's runner asks before any job's work, the briefing's included.
@@ -1170,7 +1272,7 @@ mod tests {
             .unwrap();
         assert_eq!(status, "interrupted", "an unclean exit is not a failure");
 
-        let alerted: i64 = conn.query_row(FAILED_RUNS_ALERT_QUERY, [], |r| r.get(0)).unwrap();
+        let alerted: i64 = conn.query_row(FAILED_RUNS_ALERT_QUERY, [crate::plan::PLAN_UNKNOWN], |r| r.get(0)).unwrap();
         assert_eq!(alerted, 0, "an ordinary quit must not alert the user");
 
         // A run that genuinely failed inside the same window still does.
@@ -1180,7 +1282,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let alerted: i64 = conn.query_row(FAILED_RUNS_ALERT_QUERY, [], |r| r.get(0)).unwrap();
+        let alerted: i64 = conn.query_row(FAILED_RUNS_ALERT_QUERY, [crate::plan::PLAN_UNKNOWN], |r| r.get(0)).unwrap();
         assert_eq!(alerted, 1, "a real failure must still surface");
     }
 
@@ -1191,7 +1293,7 @@ mod tests {
     #[test]
     fn a_failure_dated_ahead_of_now_does_not_raise_a_failure_alert() {
         let conn = cron_runs_db();
-        let alerted = || -> i64 { conn.query_row(FAILED_RUNS_ALERT_QUERY, [], |r| r.get(0)).unwrap() };
+        let alerted = || -> i64 { conn.query_row(FAILED_RUNS_ALERT_QUERY, [crate::plan::PLAN_UNKNOWN], |r| r.get(0)).unwrap() };
         conn.execute(
             "INSERT INTO cron_runs (job_id, status, started_at, finished_at, error) VALUES \
              (1, 'failed', datetime('now', '+30 days'), datetime('now', '+30 days'), 'certificate is not valid yet')",
@@ -1217,7 +1319,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_that_sleep_keeps_cutting_short_does_not_raise_a_failure_alert() {
         use crate::scheduler::engine::tests::Sim;
-        let alerted = |sim: &Sim| -> i64 { sim.db.conn.lock().unwrap().query_row(FAILED_RUNS_ALERT_QUERY, [], |r| r.get(0)).unwrap() };
+        let alerted = |sim: &Sim| -> i64 { sim.db.conn.lock().unwrap().query_row(FAILED_RUNS_ALERT_QUERY, [crate::plan::PLAN_UNKNOWN], |r| r.get(0)).unwrap() };
 
         let sim = Sim::start("2026-11-12T08:54:00+08:00");
         let job = sim.add_job("notion_sync", "0 */10 * * * *");
