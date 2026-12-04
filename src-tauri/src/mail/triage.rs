@@ -32,6 +32,7 @@ use crate::{ai::{cost::Feature, Workload}, db::Database};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone};
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
@@ -559,7 +560,30 @@ struct Outcome {
     jev_input: i64,
     luna_input: i64,
     luna_output: i64,
+    /// Some model (Jev, OpenAI or the chosen AI) answered, so the attempt was
+    /// billed even if its reply was then rejected before usage reached here.
+    model_answered: bool,
     error: Option<String>,
+}
+
+/// Whether an attempt that did not sort its message cost something, so it
+/// counts towards store::MAX_PAID_ATTEMPTS: a model answered, or tokens or a
+/// cost were recorded. A failure before any model answered (no connection, a
+/// refusal, no credit, a disabled model, no AI chosen) cost nothing and is
+/// retried on every run, as before.
+fn paid_attempt(outcome: &Outcome) -> bool {
+    outcome.model_answered || outcome.cost_micro.is_some() || outcome.jev_input > 0 || outcome.luna_input > 0 || outcome.luna_output > 0
+}
+
+/// Counts a paid attempt that left the message unsorted, so a message that
+/// keeps failing stops being charged after store::MAX_PAID_ATTEMPTS.
+fn note_failed_attempt(db: &Database, message_id: i64, outcome: &Outcome) {
+    if outcome.triaged || !paid_attempt(outcome) {
+        return;
+    }
+    if let Err(error) = store::record_paid_failure(db, message_id, outcome.error.as_deref()) {
+        log::warn!("mail sort: could not count a failed attempt: {error}");
+    }
 }
 
 /// Store Jev's classification as mail sorting and return its cost.
@@ -639,9 +663,11 @@ fn json_object(text: &str) -> Option<Value> {
 /// A structured answer from the AI chosen in setup. There is no strict
 /// schema mode on every provider, so the schema goes in the instructions and
 /// `parse_luna` validates what comes back.
-async fn ask_chosen_ai(router: &crate::ai::AiRouter, db: &Database, instructions: &str, input: &str, schema: Value) -> Result<(Value, crate::ai::complete::Completion), String> {
+/// `answered` is set once the model replied, even if the reply is then
+/// rejected (complete::complete_noting_answer): that request was billed.
+async fn ask_chosen_ai(router: &crate::ai::AiRouter, db: &Database, instructions: &str, input: &str, schema: Value, answered: &AtomicBool) -> Result<(Value, crate::ai::complete::Completion), String> {
     let system = format!("{instructions}\n\nReply with only one JSON object that matches this JSON Schema, with every field present:\n{schema}");
-    let done = crate::ai::complete::complete(router, db, crate::ai::complete::Request { system: &system, user: input, json: true, max_tokens: crate::ai::models::feature_max_output_tokens(Feature::MailSort), feature: Feature::MailSort }).await?;
+    let done = crate::ai::complete::complete_noting_answer(router, db, crate::ai::complete::Request { system: &system, user: input, json: true, max_tokens: crate::ai::models::feature_max_output_tokens(Feature::MailSort), feature: Feature::MailSort }, answered).await?;
     let value = json_object(&done.text).ok_or_else(|| format!("{} 回覆的格式無效，請稍後重試。", done.provider))?;
     Ok((value, done))
 }
@@ -676,7 +702,7 @@ async fn triage_one(
     language: &str,
     message: TriageInput,
 ) -> Outcome {
-    let mut outcome = Outcome { cost_micro: None, price_unknown: false, triaged: false, summarized: false, items: 0, jev_input: 0, luna_input: 0, luna_output: 0, error: None };
+    let mut outcome = Outcome { cost_micro: None, price_unknown: false, triaged: false, summarized: false, items: 0, jev_input: 0, luna_input: 0, luna_output: 0, model_answered: false, error: None };
     let sent = sent_by_owner(&message.sender, owners);
     let replied_later = match message.thread_id.as_deref() {
         Some(thread) if !sent => store::later_senders_in_thread(db, thread, &message.received_at)
@@ -725,6 +751,7 @@ async fn triage_one(
             let started = Instant::now();
             match ask_jev(client, &endpoints.jev(), key, jev_state(&message, owners)).await {
                 Ok(answers) => {
+                    outcome.model_answered = true;
                     outcome.jev_input = answers.input_tokens;
                     add_cost(&mut outcome.cost_micro, record_jev(db, &answers, started.elapsed().as_millis() as i64));
                     outcome.price_unknown |= !crate::ai::models::price_known("typesafe", &answers.model);
@@ -742,7 +769,8 @@ async fn triage_one(
                 return outcome;
             }
             let instructions = format!("{}\n{}", luna_instructions(language, &today_text, &received_local), combined_rules());
-            let parsed = ask_chosen_ai(router, db, &instructions, &input, combined_schema()).await.and_then(|(value, done)| {
+            let answered = AtomicBool::new(false);
+            let parsed = ask_chosen_ai(router, db, &instructions, &input, combined_schema(), &answered).await.and_then(|(value, done)| {
                 outcome.luna_input = done.input_tokens;
                 outcome.luna_output = done.output_tokens;
                 add_cost(&mut outcome.cost_micro, done.cost_micro);
@@ -750,6 +778,7 @@ async fn triage_one(
                 let extraction = parse_luna(&value, &message.subject, &text, received_date, &Local, &known_ids)?;
                 Ok((parse_combined(&value, &extraction.category), extraction, format!("{} · {}", done.provider, done.model)))
             });
+            outcome.model_answered |= answered.load(Ordering::Relaxed);
             match parsed {
                 Ok((answers, extraction, model)) => {
                     combined = Some((extraction, model));
@@ -800,6 +829,7 @@ async fn triage_one(
         } else if let Some(openai_key) = keys.openai.as_deref() {
             let started = Instant::now();
             Some(openai::send_json(openai_key, &keys.openai_model, &instructions, &input, "mail_triage", luna_schema(), endpoints.openai()).await.map(|(value, usage)| {
+                outcome.model_answered = true;
                 outcome.luna_input = usage.input_tokens;
                 outcome.luna_output = usage.output_tokens;
                 add_cost(&mut outcome.cost_micro, record_openai_sort(db, &keys.openai_model, &usage, started.elapsed().as_millis() as i64));
@@ -807,10 +837,13 @@ async fn triage_one(
                 (value, keys.openai_model.clone())
             }))
         } else if let Some(router) = keys.assistant.as_ref() {
-            Some(match still_allowed_on(db, router).await {
+            let answered = AtomicBool::new(false);
+            let answer = match still_allowed_on(db, router).await {
                 Err(error) => Err(error),
-                Ok(()) => ask_chosen_ai(router, db, &instructions, &input, luna_schema()).await,
-            }.map(|(value, done)| {
+                Ok(()) => ask_chosen_ai(router, db, &instructions, &input, luna_schema(), &answered).await,
+            };
+            outcome.model_answered |= answered.load(Ordering::Relaxed);
+            Some(answer.map(|(value, done)| {
                 outcome.luna_input = done.input_tokens;
                 outcome.luna_output = done.output_tokens;
                 add_cost(&mut outcome.cost_micro, done.cost_micro);
@@ -899,7 +932,10 @@ async fn run_on(db: &Database, keys: TriageKeys, language: &str, endpoints: Endp
         stream::iter(sender_chains(messages).into_iter().map(|chain| async move {
             let mut outcomes = Vec::with_capacity(chain.len());
             for message in chain {
-                outcomes.push(triage_one(db, client, endpoints, keys, owners, language, message).await);
+                let id = message.id;
+                let outcome = triage_one(db, client, endpoints, keys, owners, language, message).await;
+                note_failed_attempt(db, id, &outcome);
+                outcomes.push(outcome);
             }
             outcomes
         }))
@@ -1225,6 +1261,85 @@ mod tests {
         assert_eq!(ids, [vec![1, 2, 3], vec![9]]);
     }
 
+    /// An attempt that did not sort its message, changed by `paid`.
+    fn failed_attempt(paid: impl FnOnce(&mut Outcome)) -> Outcome {
+        let mut outcome = Outcome { cost_micro: None, price_unknown: false, triaged: false, summarized: false, items: 0, jev_input: 0, luna_input: 0, luna_output: 0, model_answered: false, error: Some("JARVIS's own error text".into()) };
+        paid(&mut outcome);
+        outcome
+    }
+
+    #[test]
+    fn only_attempts_that_cost_something_count_towards_the_cap() {
+        // Refused, offline, no credit, disabled, no AI: nothing answered.
+        assert!(!paid_attempt(&failed_attempt(|_| {})));
+        assert!(!paid_attempt(&failed_attempt(|o| o.price_unknown = true)), "a price flag alone is not a request");
+        assert!(paid_attempt(&failed_attempt(|o| o.model_answered = true)), "a reply rejected after it was billed");
+        assert!(paid_attempt(&failed_attempt(|o| o.cost_micro = Some(0))));
+        assert!(paid_attempt(&failed_attempt(|o| o.jev_input = 400)), "Jev answered, then the summary failed");
+        assert!(paid_attempt(&failed_attempt(|o| o.luna_input = 900)));
+        assert!(paid_attempt(&failed_attempt(|o| o.luna_output = 50)));
+    }
+
+    #[test]
+    fn a_paid_failure_is_counted_and_an_unpaid_or_successful_one_is_not() {
+        let db = crate::db::test_database();
+        store::upsert_account(&db, "a", "me@example.com", true).unwrap();
+        db.conn.lock().unwrap().execute("INSERT INTO mail_messages(id,account_id,provider_id,sender,received_at) VALUES (1,'a','p1','ann@example.com','2026-09-20T10:00:00Z')", []).unwrap();
+        let attempts = || -> Option<(i64, Option<String>)> {
+            db.conn.lock().unwrap().query_row("SELECT paid_attempts,last_error FROM mail_triage_failures WHERE message_id=1", [], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+        };
+        note_failed_attempt(&db, 1, &failed_attempt(|_| {}));
+        assert_eq!(attempts(), None, "an unpaid failure is not counted");
+        note_failed_attempt(&db, 1, &failed_attempt(|o| o.jev_input = 400));
+        assert_eq!(attempts(), Some((1, Some("JARVIS's own error text".into()))));
+        note_failed_attempt(&db, 1, &failed_attempt(|o| o.model_answered = true));
+        assert_eq!(attempts().map(|a| a.0), Some(2));
+        note_failed_attempt(&db, 1, &failed_attempt(|o| (o.triaged, o.jev_input) = (true, 400)));
+        assert_eq!(attempts().map(|a| a.0), Some(2), "a sorted message is not a failure");
+    }
+
+    /// JARVIS AI bills a reply that is not the JSON asked for, and complete()
+    /// rejects it. Before, nothing was saved and every run paid for the same
+    /// email again, forever. Now each such run counts: after
+    /// MAX_PAID_ATTEMPTS the email is not sent again and shows as given up,
+    /// until "Try again" gives it as many more.
+    #[tokio::test]
+    async fn a_billed_reply_that_cannot_be_used_is_paid_for_at_most_three_times() {
+        use crate::ai::wire_tests::{serve, Reply};
+        let db = crate::db::test_database();
+        store::upsert_account(&db, "a", "me@example.com", true).unwrap();
+        db.conn.lock().unwrap().execute("INSERT INTO mail_messages(id,account_id,provider_id,sender,subject,body,received_at) VALUES (1,'a','p1','Ann <ann@example.com>','Quarterly figures','Please see the figures.','2026-09-20T10:00:00Z')", []).unwrap();
+        crate::ai::mail_policy::test_support::use_ai(&db, "jarvis_ai", None);
+        let not_json = || Reply::sse(&[
+            json!({"type": "delta", "text": "Sorry, I cannot sort this email."}),
+            json!({"type": "done", "stopReason": "end_turn", "modelId": "qwen.qwen3-32b-v1:0", "inputTokens": 900, "outputTokens": 9, "billedMicros": 45, "period": {"key": "gauto-trial", "usedMicros": 45, "capMicros": 1_000_000}}),
+        ]);
+        let server = serve((0..6).map(|_| not_json()).collect()).await;
+        let _offered = crate::ai::jarvis_proxy::tests::offer(&server.base);
+        let keys = || {
+            let mut router = crate::ai::AiRouter::new("").without_keys();
+            router.load_from_db(&db);
+            TriageKeys { typesafe: None, openai: None, openai_model: String::new(), assistant: Some(router) }
+        };
+        assert_eq!(store::MAX_PAID_ATTEMPTS, 3);
+        for attempt in 1..=3 {
+            let run = run_on(&db, keys(), "en", Endpoints::Loopback(0)).await.unwrap();
+            assert_eq!((run.triaged, run.failed), (0, 1), "attempt {attempt}: {:?}", run.warning);
+            assert_eq!(server.seen().len(), attempt, "one billed request per run");
+            assert_eq!(run.remaining, if attempt < 3 { 1 } else { 0 }, "attempt {attempt}");
+        }
+        let run = run_on(&db, keys(), "en", Endpoints::Loopback(0)).await.unwrap();
+        assert_eq!((run.triaged, run.failed, run.remaining), (0, 0, 0));
+        assert_eq!(server.seen().len(), 3, "not sent a fourth time");
+        let status = store::triage_status(&db, None, false, false, None).unwrap();
+        assert_eq!((status.untriaged, status.given_up), (0, 1));
+
+        assert_eq!(store::clear_triage_failures(&db).unwrap(), 1, "Try again");
+        let run = run_on(&db, keys(), "en", Endpoints::Loopback(0)).await.unwrap();
+        assert_eq!(server.seen().len(), 4, "picked again");
+        assert_eq!(run.remaining, 1, "with two paid tries left");
+    }
+
     /// End-to-end run of the production pipeline against a COPY of a real
     /// database (never the live file):
     /// JARVIS_TRIAGE_DB=/path/copy.db TYPESAFE_API_KEY=... OPENAI_API_KEY=... \
@@ -1320,7 +1435,7 @@ mod tests {
             .to_string();
             let instructions = format!("{}\n{}", luna_instructions("zh-HK", today_text, &received_local), combined_rules());
             let mut sorted = Sorted::default();
-            match ask_chosen_ai(router, db, &instructions, &input, combined_schema()).await {
+            match ask_chosen_ai(router, db, &instructions, &input, combined_schema(), &AtomicBool::new(false)).await {
                 Ok((value, done)) => {
                     sorted.cost_micro = done.cost_micro.unwrap_or(0);
                     sorted.input_tokens = done.input_tokens;

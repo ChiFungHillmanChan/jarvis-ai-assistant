@@ -12,6 +12,7 @@ use super::provider::Wire;
 use super::{compat, AiRouter, ProviderChainEntry, Workload};
 use crate::db::Database;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 // Each wire's own plain request format, which the tests below check.
 #[cfg(test)]
@@ -59,6 +60,15 @@ pub struct Completion {
 /// card. A request the user waits on (mail analysis) fails with the card;
 /// a background job (mail sorting) records why and raises one notice.
 pub async fn complete(router: &AiRouter, db: &Database, request: Request<'_>) -> Result<Completion, String> {
+    complete_noting_answer(router, db, request, &AtomicBool::new(false)).await
+}
+
+/// [`complete`], setting `answered` once a model replied. That reply is
+/// billed, and its usage row stored, even when it is then rejected as empty
+/// or not the JSON asked for, which `complete` returns as an error. Mail
+/// sorting retries failed messages on every run, so it must tell such a
+/// failure from one where nothing reached a model.
+pub async fn complete_noting_answer(router: &AiRouter, db: &Database, request: Request<'_>, answered: &AtomicBool) -> Result<Completion, String> {
     let configured = router.configured(db).await;
     let chosen = router.chosen(&configured);
     let picked = super::capability::picked();
@@ -89,6 +99,7 @@ pub async fn complete(router: &AiRouter, db: &Database, request: Request<'_>) ->
         move |row| async move {
             let started = Instant::now();
             let done = complete_one(router, db, &row, request).await?;
+            answered.store(true, Ordering::Relaxed);
             store_then_check(db, &row, request, done, started.elapsed().as_millis() as i64)
         },
     )

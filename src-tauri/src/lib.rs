@@ -423,6 +423,7 @@ pub fn run() {
             commands::mail::mail_analyze_group,
             commands::mail::mail_triage_run,
             commands::mail::mail_set_auto_triage,
+            commands::mail::mail_retry_failed_triage,
             commands::mail::mail_list_items,
             commands::mail::mail_set_attention,
             commands::mail::mail_update_item,

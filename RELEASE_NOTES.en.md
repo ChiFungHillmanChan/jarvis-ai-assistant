@@ -7,6 +7,9 @@ New
 - Google warning screenshots: while Google is still reviewing JARVIS, it shows "Google hasn't verified this app" before you connect your account. The Google steps in first-run setup and in Settings > Connections now have "Show me the Google screens": five screenshots that mark exactly what to press. The How to use page has the same screenshots.
 - The hint under "Connect Gmail account" in Mail now has "See the screens", which opens the screenshots.
 
+Fixes
+- Mail sorting: if an email still cannot be sorted after 3 charged tries, JARVIS stops retrying it, so you are not charged for it again. Mail shows how many emails could not be sorted, with a "Try again" button.
+
 Privacy
 - A how-to video streams from our content delivery server (Amazon CloudFront) only when you play it; no account, email or other data is sent. The screenshots, video posters and subtitles are built into the app.
 - What you send through JARVIS AI passes through our server in Singapore to Amazon Bedrock in Tokyo. We do not store, log or read it. See section 7 of the privacy policy.

@@ -97,6 +97,7 @@
 .mail-workspace .mail-toolbar-actions { display: flex; gap: 6px; }
 .mail-workspace .mail-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--mail-line); background: var(--accent-wash); font-size: 13px; }
 .mail-workspace .mail-selection > span { margin-right: 4px; font-weight: 600; }
+.mail-workspace .mail-sort-gave-up { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; padding: 6px 14px; border-bottom: 1px solid var(--mail-line); }
 .mail-workspace .mail-message-list { min-height: 0; flex: 1; overflow-y: auto; }
 .mail-workspace .mail-message-list[aria-busy="true"] { opacity: .7; transition: opacity .15s; }
 .mail-workspace .mail-row { display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px 10px 12px; border-bottom: 1px solid var(--mail-line); box-shadow: inset 2px 0 transparent; }

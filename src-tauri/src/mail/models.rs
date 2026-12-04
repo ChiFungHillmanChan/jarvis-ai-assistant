@@ -88,7 +88,11 @@ pub struct MailTriageStatus {
     pub openai_key: bool,
     /// Name of the AI chosen in setup, which sorts mail without TypeSafe.
     pub chosen_ai: Option<String>,
+    /// Waiting to be sorted; leaves out `given_up`.
     pub untriaged: i64,
+    /// Not sorted after store::MAX_PAID_ATTEMPTS paid attempts, so no
+    /// longer picked until the user chooses "Try again".
+    pub given_up: i64,
     pub attention: i64,
     pub open_items: i64,
     /// (category, message count), in MAIL_CATEGORIES order.

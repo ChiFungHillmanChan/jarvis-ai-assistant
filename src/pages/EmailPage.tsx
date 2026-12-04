@@ -6,7 +6,7 @@ import { useWorkspace, useWorkspaceValue } from "../workspace/WorkspaceContext";
 import { useSettingsDialog } from "../settings/SettingsContext";
 import ReadableContent from "../components/content/ReadableContent";
 import { CategoryTag, MailAgenda, MailAiCard } from "../components/mail/MailItems";
-import { analysisSource, backendUtc, categoryLabel, decodeEntities, fileSize, formatDue, MAIL_CATEGORIES, mailSourceUrl, parseSender, readableBody, revealMailSource, sortedByText } from "../lib/mail-presentation";
+import { analysisSource, backendUtc, categoryLabel, decodeEntities, fileSize, formatDue, gaveUpText, MAIL_CATEGORIES, mailSourceUrl, parseSender, readableBody, revealMailSource, sortedByText } from "../lib/mail-presentation";
 import { openUrl } from "../lib/commands";
 import { useUiLocale } from "../i18n";
 import { parseAiError, type AiProblem, type Pick } from "../lib/ai-error";
@@ -24,10 +24,10 @@ type Editor =
 
 const PAGE = 50;
 /** What the background sync can change: stored mail and how it is sorted. */
-const storedState = (data: MailWorkspace) => JSON.stringify([data.accounts.map(a => [a.id, a.connected, a.message_count]), data.triage.untriaged, data.triage.attention, data.triage.open_items]);
+const storedState = (data: MailWorkspace) => JSON.stringify([data.accounts.map(a => [a.id, a.connected, a.message_count]), data.triage.untriaged, data.triage.given_up, data.triage.attention, data.triage.open_items]);
 
 export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
-  const { text, locale } = useUiLocale();
+  const { text, locale, t } = useUiLocale();
   // The Mail page's settings live in Settings > Mail and follow-ups.
   const { openSettings } = useSettingsDialog();
   const openMailSettings = () => openSettings('mail');
@@ -73,6 +73,9 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
   const from = message ? parseSender(message.sender) : null;
   const files = message?.attachments ?? null;
   const count = (category: string) => triage?.categories.find(([name]) => name === category)?.[1] ?? 0;
+  // "Not sorted yet" lists both: mail waiting to be sorted and mail sorting gave up on.
+  const unsorted = (triage?.untriaged ?? 0) + (triage?.given_up ?? 0);
+  const gaveUp = gaveUpText(triage?.given_up ?? 0, t);
   // Sorting needs the user's opt-in and something to classify with: a
   // TypeSafe key, or the AI chosen in setup.
   const triageReady = !!triage?.enabled && (!!triage.typesafe_key || !!triage.chosen_ai);
@@ -299,7 +302,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
         {nav(text("All mail", "全部郵件"), !view && groupId === undefined, () => choose({}), undefined)}
         <h2>{text("Sorted by AI", "AI 分類")}</h2>
         {MAIL_CATEGORIES.map(category => <div key={category}>{nav(categoryLabel(category, text), view === category, () => choose({ view: category }), count(category), <CategoryTag category={category} text={text} compact />)}</div>)}
-        {!!triage?.untriaged && nav(text("Not sorted yet", "尚未整理"), view === "untriaged", () => choose({ view: "untriaged" }), triage.untriaged)}
+        {unsorted > 0 && nav(text("Not sorted yet", "尚未整理"), view === "untriaged", () => choose({ view: "untriaged" }), unsorted)}
         <div className="mail-section-title"><h2>{text("My groups", "我的群組")}</h2><button className="mail-quiet" onClick={() => setEditor({ type: "group", name: "", instructions: "" })}>{text("New", "新增")}</button></div>
         {workspace?.groups.length ? workspace.groups.map(item => <div key={item.id}>{nav(item.name, item.id === groupId, () => choose({ groupId: item.id }), item.message_count)}</div>) : <p className="mail-hint">{text("Groups hold hand-picked mail with your own instructions.", "群組用來收集你挑選的郵件，並附上你的指示。")}</p>}
         <div className="mail-section-title"><h2>{text("Mailboxes", "信箱")}</h2></div>
@@ -332,6 +335,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
               : <button className="mail-primary" disabled={!!busy || !workspace} onClick={openMailSettings}>{text("Turn on AI sorting", "開啟 AI 整理")}</button>}
           </div>
         </div>
+        {gaveUp && <p className="mail-hint mail-sort-gave-up"><span>{gaveUp}</span><button className="mail-quiet" disabled={!!busy} onClick={() => void run(t("mailSortRetrying"), async () => { await mail.mailRetryFailedTriage(); })}>{t("mailSortTryAgain")}</button></p>}
         {selectionActive && view !== "due" && <div className="mail-selection" role="region" aria-label={text("Selected messages", "已選郵件")}>
           <span>{text(`${selected.length} selected`, `已選 ${selected.length} 封`)}</span>
           <Select label={text("Group to add to", "加入的群組")} width={180} value={targetGroup} onChange={setTargetGroup} options={[{ value: "", label: text("Add to group…", "加入群組…") }, ...(workspace?.groups ?? []).map(item => ({ value: String(item.id), label: item.name }))]} />
@@ -403,7 +407,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
             <div className="mail-overview-stats">
               <button onClick={() => choose({ view: "attention" })}><strong>{triage?.attention ?? 0}</strong><span>{text("need attention", "封需要處理")}</span></button>
               <button onClick={() => choose({ view: "due" })}><strong>{triage?.open_items ?? 0}</strong><span>{text("open follow-ups", "項未完成待辦")}</span></button>
-              <button onClick={() => choose({ view: "untriaged" })}><strong>{triage?.untriaged ?? 0}</strong><span>{text("not sorted yet", "封尚未整理")}</span></button>
+              <button onClick={() => choose({ view: "untriaged" })}><strong>{unsorted}</strong><span>{text("not sorted yet", "封尚未整理")}</span></button>
             </div>
             {!triageReady && <p className="mail-hint">{text("AI sorting reads each new email once. ", "AI 整理會讀取每封新郵件一次。")}{sortedBy}</p>}
             <p className="mail-hint">{text("Select an email to read it here. Use j and k to move through the list.", "選取郵件即可在此閱讀；可按 j、k 上下移動。")}</p>
