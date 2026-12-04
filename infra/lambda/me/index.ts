@@ -3,7 +3,7 @@ import { AdminGetUserCommand, CognitoIdentityProviderClient } from '@aws-sdk/cli
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { clientInfo, meBody } from './body';
-import { readTrialDays } from '../stripe-checkout/trial';
+import { readTrialDays, trialDaysFor } from '../stripe-checkout/trial';
 import { effectiveConfig } from '../ai-proxy/config';
 import { autoTrialPut, autoTrialSlotUpdate, ensureTrial, jarvisAiStatus, resolvePlan } from '../ai-proxy/entitlement';
 import type { Grant, GrantItem } from '../ai-proxy/entitlement';
@@ -124,7 +124,8 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
     statusCode: 200,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      ...meBody(sub, email, row.Item, readTrialDays(process.env.TRIAL_DAYS) ?? 0),
+      // The app's paywall offers Pro only, so this is the Pro offer's trial (none).
+      ...meBody(sub, email, row.Item, trialDaysFor('pro', readTrialDays(process.env.TRIAL_DAYS) ?? 0)),
       jarvisAi,
     }),
   };

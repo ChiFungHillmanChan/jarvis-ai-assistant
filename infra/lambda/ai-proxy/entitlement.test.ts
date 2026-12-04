@@ -10,13 +10,33 @@ const now = new Date('2026-11-15T04:00:00Z');
 const grant = (over = {}) => ({ grantId: 'g1', type: 'trial', creditMicros: 20_000_000, validFrom: '2026-11-01T00:00:00Z', validUntil: '2026-12-31T00:00:00Z', createdAt: '2026-11-01T00:00:00Z', ...over });
 const NONE = { entitled: false, source: null, state: 'none', periodKey: null, periodEndsAt: null, includedMicros: 0, capMicros: 0, hardStop: true, meterToStripe: false };
 const pro = { tier: 'pro', subscriptionStatus: 'active', periodStartsAt: '2026-11-03T00:00:00.000Z', periodEndsAt: '2026-12-03T00:00:00.000Z' };
-// Subscriptions entitle only when the config turns them on; the shipped default is off.
+// Subscriptions entitle only when the config turns them on; the shipped default is on (2026-12-04).
 const SUBS = { ...DEFAULT_CONFIG, subscriptionAccess: true };
+const OFF = { ...DEFAULT_CONFIG, subscriptionAccess: false };
+/** HK$50 at HK$7.80 per US$, rounded down: the Pro allowance per Stripe period. */
+const PRO_ALLOWANCE = 6_410_256;
+
+test('the shipped config gives an active Pro subscription HK$50 a period, a hard stop and nothing metered to Stripe', () => {
+  assert.equal(DEFAULT_CONFIG.subscriptionAccess, true);
+  assert.equal(DEFAULT_CONFIG.includedMicros, PRO_ALLOWANCE);
+  const p = resolvePlan(pro, [], DEFAULT_CONFIG, now);
+  assert.deepEqual([p.entitled, p.source, p.state, p.includedMicros, p.capMicros, p.hardStop, p.meterToStripe], [true, 'subscription', 'pro', PRO_ALLOWANCE, PRO_ALLOWANCE, true, false]);
+  // Free, Team, cancelled and past-due accounts get nothing from a subscription, exactly as before.
+  for (const meta of [undefined, { tier: 'free' }, { tier: 'free', subscriptionStatus: 'canceled' }, { ...pro, tier: 'team' }, { ...pro, subscriptionStatus: 'past_due' }, { ...pro, subscriptionStatus: 'canceled' }])
+    assert.deepEqual(resolvePlan(meta, [], DEFAULT_CONFIG, now), NONE, JSON.stringify(meta));
+});
+
+test('the Pro allowance resets with each Stripe period, never carrying over', () => {
+  const first = resolvePlan(pro, [], DEFAULT_CONFIG, now);
+  const next = resolvePlan({ ...pro, periodStartsAt: '2026-12-03T00:00:00.000Z', periodEndsAt: '2027-01-03T00:00:00.000Z' }, [], DEFAULT_CONFIG, new Date('2026-12-04T00:00:00Z'));
+  assert.notEqual(next.periodKey, first.periodKey, 'usage is counted on a new period row');
+  assert.deepEqual([next.periodKey, next.capMicros], ['s2026-12-03T00:00:00.000Z', PRO_ALLOWANCE], 'and the cap is the same HK$50, not HK$50 plus what was left');
+});
 
 test('no row and no grant is not entitled', () => assert.deepEqual(resolvePlan(undefined, [], DEFAULT_CONFIG, now), NONE));
 
-test('active Pro uses the Stripe period with HK$100 included, and the allowance is a hard stop (nothing is billed past it)', () =>
-  assert.deepEqual(resolvePlan(pro, [], SUBS, now), { entitled: true, source: 'subscription', state: 'pro', periodKey: 's2026-11-03T00:00:00.000Z', periodEndsAt: '2026-12-03T00:00:00.000Z', includedMicros: 12_820_512, capMicros: 12_820_512, hardStop: true, meterToStripe: false }));
+test('active Pro uses the Stripe period with HK$50 included, and the allowance is a hard stop (nothing is billed past it)', () =>
+  assert.deepEqual(resolvePlan(pro, [], SUBS, now), { entitled: true, source: 'subscription', state: 'pro', periodKey: 's2026-11-03T00:00:00.000Z', periodEndsAt: '2026-12-03T00:00:00.000Z', includedMicros: PRO_ALLOWANCE, capMicros: PRO_ALLOWANCE, hardStop: true, meterToStripe: false }));
 
 test('a Stripe trial stops hard at the trial credit and is never metered', () => {
   const p = resolvePlan({ ...pro, subscriptionStatus: 'trialing' }, [], SUBS, now);
@@ -55,7 +75,7 @@ test('a subscription wins over a trial grant, so a paying user is never held to 
   // Latent while subscriptionAccess is off: with it on, a subscriber who still has an active trial gets the paid plan.
   const paid = resolvePlan(pro, [], SUBS, now);
   assert.deepEqual(resolvePlan(pro, [grant()], SUBS, now), paid);
-  assert.deepEqual([paid.source, paid.state, paid.capMicros, paid.hardStop], ['subscription', 'pro', 12_820_512, true]);
+  assert.deepEqual([paid.source, paid.state, paid.capMicros, paid.hardStop], ['subscription', 'pro', PRO_ALLOWANCE, true]);
   const automatic = autoTrialGrant('u1', { ...DEFAULT_CONFIG, autoTrialCreditMicros: 1_000_000 }, new Date(now.getTime() - 1000));
   assert.deepEqual(resolvePlan(pro, [automatic], SUBS, now), paid);
   // A Stripe trial counts as a subscription here too.
@@ -64,7 +84,7 @@ test('a subscription wins over a trial grant, so a paying user is never held to 
   assert.equal(resolvePlan(trialing, [grant()], SUBS, now).source, 'subscription');
   // A subscription that does not entitle changes nothing: the trial grant still applies.
   for (const meta of [{ ...pro, subscriptionStatus: 'past_due' }, { ...pro, tier: 'team' }]) assert.equal(resolvePlan(meta, [grant()], SUBS, now).state, 'grant_trial');
-  assert.equal(resolvePlan(pro, [grant()], DEFAULT_CONFIG, now).state, 'grant_trial', 'subscriptionAccess off');
+  assert.equal(resolvePlan(pro, [grant()], OFF, now).state, 'grant_trial', 'subscriptionAccess off');
   // An expired or revoked trial never blocks the subscription either.
   assert.deepEqual(resolvePlan(pro, [grant({ validUntil: '2026-11-02T00:00:00Z' })], SUBS, now), paid);
 });
@@ -73,23 +93,23 @@ test('aiCapMicros overrides the cap for Pro and grants; grants stay a hard stop'
   assert.equal(resolvePlan({ ...pro, aiCapMicros: 5_000_000 }, [], SUBS, now).capMicros, 5_000_000);
   const g = resolvePlan({ aiCapMicros: 90_000_000 }, [grant()], DEFAULT_CONFIG, now);
   assert.deepEqual([g.capMicros, g.hardStop], [90_000_000, true]);
-  for (const odd of [1.5, '5000000', -1, 0]) assert.equal(resolvePlan({ ...pro, aiCapMicros: odd }, [], SUBS, now).capMicros, 12_820_512);
+  for (const odd of [1.5, '5000000', -1, 0]) assert.equal(resolvePlan({ ...pro, aiCapMicros: odd }, [], SUBS, now).capMicros, PRO_ALLOWANCE);
 });
 
 test('while subscriptionAccess is off a subscription never entitles', () => {
   for (const meta of [pro, { ...pro, subscriptionStatus: 'trialing' }, { tier: 'pro', subscriptionStatus: 'active' }, { ...pro, aiCapMicros: 5_000_000 }])
-    assert.deepEqual(resolvePlan(meta, [], DEFAULT_CONFIG, now), NONE, JSON.stringify(meta));
-  assert.equal(denial(resolvePlan(pro, [], DEFAULT_CONFIG, now), 0, false), 'not_entitled');
+    assert.deepEqual(resolvePlan(meta, [], OFF, now), NONE, JSON.stringify(meta));
+  assert.equal(denial(resolvePlan(pro, [], OFF, now), 0, false), 'not_entitled');
   // /me reports the same state as a user with no subscription, so the access request stays available.
   const requested = { ...pro, aiAccessRequestedAt: '2026-11-14T00:00:00.000Z' };
-  const s = jarvisAiStatus(resolvePlan(requested, [], DEFAULT_CONFIG, now), 5_000_000, false, requested);
+  const s = jarvisAiStatus(resolvePlan(requested, [], OFF, now), 5_000_000, false, requested);
   assert.deepEqual(s, { entitled: false, source: null, state: 'none', periodKey: null, periodEndsAt: null, usedMicros: 0, includedMicros: 0, capMicros: 0, hardStop: true, paused: false, accessRequestedAt: '2026-11-14T00:00:00.000Z' });
 });
 
 test('while subscriptionAccess is off a grant still entitles and suspension still wins', () => {
-  assert.deepEqual(resolvePlan(pro, [grant()], DEFAULT_CONFIG, now), resolvePlan(undefined, [grant()], SUBS, now));
-  assert.equal(resolvePlan(pro, [grant()], DEFAULT_CONFIG, now).state, 'grant_trial');
-  assert.deepEqual(resolvePlan({ ...pro, aiSuspended: true }, [grant()], DEFAULT_CONFIG, now), { ...NONE, state: 'suspended' });
+  assert.deepEqual(resolvePlan(pro, [grant()], OFF, now), resolvePlan(undefined, [grant()], SUBS, now));
+  assert.equal(resolvePlan(pro, [grant()], OFF, now).state, 'grant_trial');
+  assert.deepEqual(resolvePlan({ ...pro, aiSuspended: true }, [grant()], OFF, now), { ...NONE, state: 'suspended' });
   assert.deepEqual(resolvePlan({ ...pro, aiSuspended: true }, [], SUBS, now), { ...NONE, state: 'suspended' });
 });
 
@@ -126,8 +146,8 @@ test('denial codes and their order', () => {
   assert.equal(denial(g, 20_000_000, false), 'trial_credit_used');
   assert.equal(denial(resolvePlan(undefined, [grant({ type: 'complimentary_pro' })], DEFAULT_CONFIG, now), 20_000_000, false), 'cap_reached');
   assert.equal(denial(resolvePlan({ ...pro, subscriptionStatus: 'trialing' }, [], SUBS, now), 20_000_000, false), 'trial_credit_used');
-  assert.equal(denial(resolvePlan(pro, [], SUBS, now), 12_820_511, false), null);
-  assert.equal(denial(resolvePlan(pro, [], SUBS, now), 12_820_512, false), 'cap_reached');
+  assert.equal(denial(resolvePlan(pro, [], SUBS, now), PRO_ALLOWANCE - 1, false), null);
+  assert.equal(denial(resolvePlan(pro, [], SUBS, now), PRO_ALLOWANCE, false), 'cap_reached');
 });
 
 test('jarvisAiStatus reports usage, pause and the pending access request', () => {

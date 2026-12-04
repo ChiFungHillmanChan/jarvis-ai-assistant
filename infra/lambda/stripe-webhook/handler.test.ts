@@ -89,6 +89,32 @@ test('past_due keeps the existing grace policy, while async failure does not gra
   assert.equal(h.rows.get('user_fixture').tier,'free');
 });
 
+test('Pro: the webhook stores the Stripe period the allowance is counted in, keeps Pro until a period-end cancellation takes effect, then Free', async () => {
+  const h=createHarness();const sub=h.seedSubscription('active');const handler=h.handler('stripe-webhook');
+  const start=1796000000;const end=start+30*24*60*60;
+  Object.assign(sub,{current_period_start:start,current_period_end:end,cancel_at_period_end:false});
+  const session={id:'cs_pro',mode:'subscription',client_reference_id:'user_fixture',customer:'cus_fixture',subscription:sub.id,payment_status:'paid',status:'complete'};
+  h.sessions.set(session.id,session);
+  assert.equal((await handler(h.webhookEvent('checkout.session.completed',session))).statusCode,200);
+  let row=h.rows.get('user_fixture');
+  assert.deepEqual([row.tier,row.subscriptionStatus,row.periodStartsAt,row.periodEndsAt,row.cancelAtPeriodEnd],['pro','active',new Date(start*1000).toISOString(),new Date(end*1000).toISOString(),false]);
+  // Renewal: invoice.paid moves the period on, so the allowance starts again.
+  Object.assign(sub,{current_period_start:end,current_period_end:end+30*24*60*60});
+  assert.equal((await handler(h.webhookEvent('invoice.paid',h.invoices.get('in_fixture'),'evt_renew'))).statusCode,200);
+  row=h.rows.get('user_fixture');
+  assert.equal(row.periodStartsAt,new Date(end*1000).toISOString());
+  // Cancelled in the portal at period end: still Pro (and still the same period) until Stripe ends it.
+  sub.cancel_at_period_end=true;
+  assert.equal((await handler(h.webhookEvent('customer.subscription.updated',sub,'evt_cancel'))).statusCode,200);
+  row=h.rows.get('user_fixture');
+  assert.deepEqual([row.tier,row.subscriptionStatus,row.cancelAtPeriodEnd],['pro','active',true]);
+  // The period ends: Stripe deletes the subscription and the account is Free.
+  sub.status='canceled';
+  assert.equal((await handler(h.webhookEvent('customer.subscription.deleted',sub,'evt_deleted'))).statusCode,200);
+  row=h.rows.get('user_fixture');
+  assert.deepEqual([row.tier,row.subscriptionStatus],['free','canceled']);
+});
+
 test('the webhook stores when a trial ends and when the plan renews, and clears the trial end afterwards', async () => {
   const h=createHarness();const sub=h.seedSubscription('trialing');const handler=h.handler('stripe-webhook');
   const trialEnd=1792800000;const renewal=trialEnd+30*24*60*60;

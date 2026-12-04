@@ -42,6 +42,9 @@ function billingState(subscription: Stripe.Subscription, tier: Tier, eventId: st
   const removes: string[] = [];
   const trialEnd = subscription.status === 'trialing' ? isoFromSeconds(subscription.trial_end) : null;
   if (trialEnd) { sets.push('trialEndsAt = :trialEnd'); values[':trialEnd'] = trialEnd; } else removes.push('trialEndsAt');
+  // The Pro allowance is counted per Stripe billing period: the proxy keys it on this start (entitlement.ts).
+  const periodStart = isoFromSeconds(subscription.current_period_start);
+  if (periodStart) { sets.push('periodStartsAt = :periodStart'); values[':periodStart'] = periodStart; } else removes.push('periodStartsAt');
   const periodEnd = isoFromSeconds(subscription.current_period_end);
   if (periodEnd) { sets.push('periodEndsAt = :periodEnd'); values[':periodEnd'] = periodEnd; } else removes.push('periodEndsAt');
   return [`SET ${sets.join(', ')}${removes.length ? ` REMOVE ${removes.join(', ')}` : ''}`, values];

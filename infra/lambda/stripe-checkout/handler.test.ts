@@ -167,10 +167,10 @@ test('a subscription completed between the initial list and session check preven
   assert.equal(h.sessions.size,0);
 });
 
-test('a first checkout offers the configured trial and still collects a card', async () => {
+test('a first Team checkout offers the configured trial and still collects a card', async () => {
   for (const [configured, expected] of [[undefined, 28], ['61', 61]] as const) {
     const h=createHarness(configured ? {TRIAL_DAYS:configured} : {});
-    assert.equal((await h.handler('stripe-checkout')(h.request())).statusCode,200);
+    assert.equal((await h.handler('stripe-checkout')(h.request('team'))).statusCode,200);
     const input=h.calls.find(c=>c.kind==='checkout.create').input;
     assert.equal(input.subscription_data.trial_period_days,expected);
     assert.equal(Object.hasOwn(input,'payment_method_collection'),false,'Stripe default: always collect a card');
@@ -178,15 +178,39 @@ test('a first checkout offers the configured trial and still collects a card', a
   }
 });
 
+test('Pro has no free trial: a first Pro checkout is billed at once, collects a card and still accepts codes', async () => {
+  for (const configured of [undefined, '61']) {
+    const h=createHarness(configured ? {TRIAL_DAYS:configured} : {});
+    assert.equal((await h.handler('stripe-checkout')(h.request('pro'))).statusCode,200);
+    const input=h.calls.find(c=>c.kind==='checkout.create').input;
+    assert.equal(Object.hasOwn(input.subscription_data,'trial_period_days'),false);
+    assert.equal(input.line_items[0].price,'price_1TUsAuJCG4qg3rNcZVpOopcD','the Pro price of this env');
+    assert.equal(Object.hasOwn(input,'payment_method_collection'),false,'Stripe default: always collect a card');
+    assert.equal(input.allow_promotion_codes,true);
+    assert.equal(h.rows.get('user_fixture').checkoutTrialDays,0);
+  }
+});
+
+test('an open Pro checkout made with a trial is replaced by one without', async () => {
+  const h=createHarness();const handler=h.handler('stripe-checkout');
+  const old=JSON.parse((await handler(h.request('pro'))).body);
+  // An attempt written before Pro lost its trial.
+  h.rows.get('user_fixture').checkoutTrialDays=28;
+  const fresh=JSON.parse((await handler(h.request('pro'))).body);
+  assert.notEqual(fresh.session_id,old.session_id);
+  assert.equal(h.sessions.get(old.session_id).status,'expired');
+  assert.equal(Object.hasOwn(h.calls.filter(c=>c.kind==='checkout.create').at(-1).input.subscription_data,'trial_period_days'),false);
+});
+
 test('an account that has subscribed before gets no second trial', async () => {
   const h=createHarness();h.seedSubscription('canceled');
-  assert.equal((await h.handler('stripe-checkout')(h.request())).statusCode,200);
+  assert.equal((await h.handler('stripe-checkout')(h.request('team'))).statusCode,200);
   assert.equal(Object.hasOwn(h.calls.find(c=>c.kind==='checkout.create').input.subscription_data,'trial_period_days'),false);
 });
 
 test('a subscription that never started does not use up the trial', async () => {
   const h=createHarness();h.seedSubscription('incomplete_expired');
-  assert.equal((await h.handler('stripe-checkout')(h.request())).statusCode,200);
+  assert.equal((await h.handler('stripe-checkout')(h.request('team'))).statusCode,200);
   assert.equal(h.calls.find(c=>c.kind==='checkout.create').input.subscription_data.trial_period_days,28);
 });
 
@@ -229,7 +253,7 @@ test('a valid code, in any case and with spaces, applies the discount with no tr
   assert.equal(Object.hasOwn(input.subscription_data,'trial_period_days'),false);
 });
 
-test('switching between the trial and a code replaces the open session; the same code reuses it', async () => {
+test('switching between no code and a code replaces the open session; the same code reuses it', async () => {
   const h=createHarness();pilotCode(h);const handler=h.handler('stripe-checkout');
   const trial=JSON.parse((await handler(h.request())).body);
   const coded=JSON.parse((await handler(withBody(h,{tier:'pro',code:'PILOT100'}))).body);
@@ -261,6 +285,6 @@ test('a code Stripe refuses at checkout clears the attempt so the next request s
   assert.equal(JSON.parse(refused.body).error,'invalid_code');
   assert.equal(h.rows.get('user_fixture').checkoutAttemptId,undefined);
   h.stripe.checkout.sessions.create=original;
-  assert.equal((await handler(h.request())).statusCode,200);
+  assert.equal((await handler(h.request('team'))).statusCode,200);
   assert.equal(h.calls.filter(c=>c.kind==='checkout.create').at(-1).input.subscription_data.trial_period_days,28);
 });

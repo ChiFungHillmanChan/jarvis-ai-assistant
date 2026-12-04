@@ -37,7 +37,10 @@ export interface AiConfig {
   /** Most automatic trials created per Hong Kong day, across all users. 0 turns automatic trials off. */
   autoTrialMaxPerDay: number;
   globalPause: boolean;
-  /** False: a Stripe subscription alone never gives JARVIS AI; only an admin grant does. */
+  /**
+   * True (shipped since 2026-12-04): an active Pro subscription gives `includedMicros` per Stripe period.
+   * False: a Stripe subscription alone never gives JARVIS AI; only an admin grant does.
+   */
   subscriptionAccess: boolean;
   /** Billed total across all users per Hong Kong day at which every request is paused, in real time. */
   globalDailyCapMicros: number;
