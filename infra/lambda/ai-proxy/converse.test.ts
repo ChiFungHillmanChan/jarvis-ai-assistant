@@ -87,6 +87,8 @@ const TRIAL = { userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros
 // Automatic trials ship off (the founder grants free credit by hand); a new user here has them switched on, as a config row would.
 const TRIALS_ON = { ...DEFAULT_CONFIG, autoTrialCreditMicros: 1_000_000 };
 const NEW_USER = { loadUser: async () => ({ meta: undefined, grants: [] }), periodUsed: async () => 0, loadConfig: async () => TRIALS_ON };
+/** An active Pro subscription as the webhook writes it: the Stripe period of 3 November to 3 December. */
+const PRO = { tier: 'pro', subscriptionStatus: 'active', periodStartsAt: '2026-11-03T00:00:00.000Z', periodEndsAt: '2026-12-03T00:00:00.000Z' };
 
 test('constants match the spec', () => {
   assert.deepEqual(ERROR_STATUS, { unauthenticated: 401, bad_request: 400, not_entitled: 402, cap_reached: 402, trial_credit_used: 402, suspended: 403, duplicate_request: 409, rate_limited: 429, paused: 503, model_unavailable: 502, upstream_error: 502, settle_balance: 402, insufficient_credit: 402 });
@@ -119,8 +121,13 @@ test('denials return their status and never call Bedrock', async () => {
     [{ periodUsed: async () => 20_000_000 }, 402, { error: 'cap_reached', capMicros: 20_000_000, periodEndsAt: '2026-11-30T16:00:00.000Z' }],
     [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'trialing' }, grants: [] }), loadConfig: async () => ({ ...DEFAULT_CONFIG, subscriptionAccess: true }), periodUsed: async () => 20_000_000 }, 402, { error: 'trial_credit_used' }],
     // A paid or trialing subscription alone is not access while subscriptionAccess is off.
-    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'active' }, grants: [] }), loadConfig: async () => NO_TRIALS }, 402, { error: 'not_entitled' }],
-    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'trialing' }, grants: [] }), loadConfig: async () => NO_TRIALS }, 402, { error: 'not_entitled' }],
+    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'active' }, grants: [] }), loadConfig: async () => ({ ...NO_TRIALS, subscriptionAccess: false }) }, 402, { error: 'not_entitled' }],
+    [{ loadUser: async () => ({ meta: { tier: 'pro', subscriptionStatus: 'trialing' }, grants: [] }), loadConfig: async () => ({ ...NO_TRIALS, subscriptionAccess: false }) }, 402, { error: 'not_entitled' }],
+    // With subscriptions on (shipped): free, Team, past-due and cancelled accounts with no grant and no credit are refused as before.
+    ...[{ tier: 'free' }, { tier: 'team', subscriptionStatus: 'active' }, { tier: 'pro', subscriptionStatus: 'past_due' }, { tier: 'free', subscriptionStatus: 'canceled' }].map(meta =>
+      [{ loadUser: async () => ({ meta, grants: [] }), loadConfig: async () => NO_TRIALS }, 402, { error: 'not_entitled' }] as [Record<string, any>, number, Record<string, unknown>]),
+    // A Pro subscriber whose HK$50 is used up, with no top-up credit, is stopped: nothing is billed past the allowance.
+    [{ loadUser: async () => ({ meta: PRO, grants: [] }), periodUsed: async () => 6_410_256 }, 402, { error: 'cap_reached', capMicros: 6_410_256, periodEndsAt: PRO.periodEndsAt }],
     // A trial that is used up or has expired is refused, and no second trial is written.
     [{ loadUser: async () => ({ meta: undefined, grants: [TRIAL] }), periodUsed: async () => 1_000_000 }, 402, { error: 'trial_credit_used' }],
     [{ loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, validUntil: '2026-11-15T04:00:00.000Z' }] }) }, 402, { error: 'not_entitled' }],
@@ -1132,6 +1139,37 @@ test('a used-up trial with top-up credit keeps working, and the trial figure doe
   assert.equal(out.status, 200);
   assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256 - BILLED);
   assert.deepEqual(out.events.at(-1).period, { key: 'gauto-trial', usedMicros: 1_000_000, capMicros: 1_000_000 });
+});
+
+test('a Pro subscriber with no grant and no top-up chats on the HK$50 allowance of the Stripe period', async () => {
+  const fixture = creditFixture();
+  const { deps, calls } = fakeDeps({ loadUser: async () => ({ meta: PRO, grants: [] }), loadConfig: async () => DEFAULT_CONFIG, periodUsed: async () => 0, credits: fixture.credits });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  assert.deepEqual(out.events.at(-1).period, { key: 's2026-11-03T00:00:00.000Z', usedMicros: BILLED, capMicros: 6_410_256 });
+  assert.deepEqual([calls.meter.length, calls.meter[0].periodKey, calls.meter[0].billedMicros], [1, 's2026-11-03T00:00:00.000Z', BILLED], 'counted on the allowance');
+  assert.deepEqual(fixture.holds(), [], 'no top-up credit is involved');
+});
+
+test('a Pro subscriber past the allowance is paid by top-up credit, then refused when it cannot cover the request', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  const used = { loadUser: async () => ({ meta: PRO, grants: [] }), loadConfig: async () => DEFAULT_CONFIG, periodUsed: async () => 6_410_256 };
+  const { deps, calls } = fakeDeps({ ...used, credits: fixture.credits });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256 - BILLED);
+  const row = fixture.db.all('usage')[0];
+  assert.deepEqual([row.allowanceMicros, row.topupMicros, row.periodKey], [0, BILLED, 's2026-11-03T00:00:00.000Z']);
+  assert.deepEqual(calls.meter, [], 'nothing more is counted on the allowance');
+  // Credit below the request's maximum: refused with the existing code, and Bedrock is not called.
+  const short = creditFixture([['cs_b', 100, '2026-11-01T00:00:00.000Z']]);
+  const refused = fakeDeps({ ...used, credits: short.credits });
+  const { out: shortOut, sink: shortSink } = fakeSink();
+  await converse(refused.deps, caller, body(), shortSink);
+  assert.deepEqual([shortOut.status, shortOut.body], [402, { error: 'insufficient_credit', balanceMicros: 100, requiredMicros: MAX_COST }]);
+  assert.equal(refused.calls.opened.length, 0);
 });
 
 test('credit taken by something else between admission and the hold refuses the request before Bedrock is called', async () => {

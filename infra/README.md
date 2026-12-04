@@ -164,7 +164,7 @@ Checkout、Webhook、Portal 及 `/me` Lambda 均為 `Active`／`Successful`，�
 
 - Checkout 與 webhook 共用 `STRIPE_PRO_PRICE_ID`、`STRIPE_TEAM_PRICE_ID`。CDK 接受 `stripeProPriceId`、`stripeTeamPriceId` context，亦接受同名環境變數；缺少時合成會停止（見下文「Stripe id 與合成」）。只有明確 `ENV=sandbox` 可回退至既有測試 ID；`dev`／`prod` 缺少有效設定會拒絕建立 Checkout。切換 Stripe 帳戶必須更新兩個價格 ID、Secrets Manager 的 API key／webhook secret，以及帳戶對應的 customer 資料；不能把舊帳戶 customer ID 原樣用於新帳戶。
 - `STRIPE_PORTAL_CONFIGURATION_ID`（CDK context：`stripePortalConfigurationId`）指定 JARVIS 專用 Portal 設定，避免共用帳戶的其他產品出現在方案管理中。只有 sandbox 可省略並使用帳戶預設；其他環境缺少此值會拒絕開啟 Portal。Portal 中可升降級的產品、取消方式及按比例收費規則須由擁有人在 Stripe 設定，本輪沒有替使用者決定。
-- `TRIAL_DAYS`（CDK context：`trialDays`，預設 28，只接受 1 至 730 的整數）是首次訂閱者的免費試用日數；更改只需重新部署 Payment stack，毋須發佈 App。`/me` 以同一設定顯示試用日數。
+- `TRIAL_DAYS`（CDK context：`trialDays`，預設 28，只接受 1 至 730 的整數）是首次訂閱 **Team** 的免費試用日數；更改只需重新部署 Payment stack，毋須發佈 App。**Pro 沒有免費試用**（2026-12-04 創辦人決定，`trial.ts` 的 `PRO_TRIAL_DAYS = 0`），不論 `TRIAL_DAYS` 為何；`/me` 的 `trialDays` 是 App 付費牆的 Pro 方案，所以一律是 0。
 - Stripe restricted key 另需 **Promotion Codes: Read**，App 內「我有優惠碼」才可查核優惠碼。
 - JWT 驗證後的 `POST /checkout` 接受 `{tier, locale?, code?}`，`POST /portal` 接受 `{locale?}`，身份只取已驗證的 `sub`。`locale` 只使用 `en` 或 `zh-HK`，其餘預設 `en`。成功回傳 `{url, session_id}`；已有訂閱的 Checkout 會回 Portal 並包含 `already_subscribed: true`；未能識別或被拒絕的 `code` 回 `400 invalid_code`；`TRIAL_DAYS` 設定無效時回 `503 billing_trial_not_configured`。
 - Webhook 必須訂閱 `checkout.session.completed`、`checkout.session.async_payment_succeeded`、`checkout.session.async_payment_failed`、`customer.subscription.created`、`customer.subscription.updated`、`customer.subscription.deleted`、`customer.subscription.paused`、`customer.subscription.resumed`、`invoice.paid`、`invoice.payment_failed`。增值額度另需 `refund.created`、`refund.updated`、`refund.failed`、`charge.dispute.created`、`charge.dispute.closed` 五個事件（見下文「增值額度」；未加入前，退款及爭議不會反映在額度上）。請使用上述 API 版本的 endpoint，簽章 secret 必須與 endpoint 配對；事件的原始 body 不能先重新編碼。
@@ -344,10 +344,10 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 | 欄位 | 類型 | 說明 |
 | --- | --- | --- |
 | `entitled` | boolean | 現時是否有使用權 |
-| `source` | `"grant"`、`"subscription"`、`"topup"` 或 `null` | 使用權的來源。訂閱來源現時關閉。`"topup"` 只在沒有授權、只靠增值餘額時出現 |
-| `state` | 字串 | `"grant_trial"`（試用授權，包括自動試用）、`"complimentary"`（按月的贈送授權）、`"suspended"`、`"none"`；訂閱開啟後另有 `"trial"`、`"pro"`。增值額度加入 `"topup"`（沒有授權但有增值餘額）及 `"debt"`（有欠款） |
+| `source` | `"grant"`、`"subscription"`、`"topup"` 或 `null` | 使用權的來源。`"subscription"` 是 `active` 的 Pro 訂閱（2026-12-04 起開啟）。`"topup"` 只在沒有授權、只靠增值餘額時出現 |
+| `state` | 字串 | `"grant_trial"`（試用授權，包括自動試用）、`"complimentary"`（按月的贈送授權）、`"pro"`（Pro 訂閱）、`"trial"`（`trialing` 的訂閱；Pro 已沒有試用，正常不會出現）、`"suspended"`、`"none"`。增值額度加入 `"topup"`（沒有授權但有增值餘額）及 `"debt"`（有欠款） |
 | `periodKey` | 字串或 `null` | 計算期的識別碼，不透明。沒有使用權時是 `null` |
-| `periodEndsAt` | ISO 時間或 `null` | 試用授權：試用到期時間。按月授權：本月結束時間（香港時間） |
+| `periodEndsAt` | ISO 時間或 `null` | 試用授權：試用到期時間。按月授權：本月結束時間（香港時間）。Pro：Stripe 本期結束時間 |
 | `usedMicros` | 整數 | 本期已收費用量；沒有使用權時是 0 |
 | `includedMicros` | 整數 | 本期額度 |
 | `capMicros` | 整數 | 本期上限。`usedMicros >= capMicros` 時請求會被拒絕 |
@@ -676,9 +676,9 @@ node scripts/model-override.ts list  --env dev
 
 設定列（見下文「JARVIS AI 營運」）的三個欄位：`hkdPerUsdE4`（70000 至 90000）、`topUpPacksHkd`（1 至 10 個互不相同的正整數，每個不多於 10000）、`creditExpiryMonths`（1 至 60）。預設值在 `config/jarvis-ai.json`，並有測試確保與 `registry/registry.json` 的 `managed.hkd_per_usd`、`managed.top_up_packs_hkd`、`managed.credit_expiry_months` 相同。設定列存在但缺少這三個欄位時使用預設值；任何一個超出範圍時整個設定列無效，等同全域暫停。更改匯率只影響其後入帳的額度。更改面額時，須同時部署對應的 `stripeTopUpPriceIds`。
 
-Pro 訂閱的月度額度是 `includedMicros`，預設 12820512 微美元，即 HK$100 按 7.8 的匯率換算並向下取整（與 HK$100 面額入帳的微美元相同），`allowance.included_hkd` 顯示 `"100.00"`；測試確保它與 `registry/registry.json` 的 `managed.allowances_usd_micros.pro` 相同。這個額度只在設定列的 `subscriptionAccess` 為 `true` 時適用（預設 `false`，即訂閱本身不給予 JARVIS AI）。**`includedMicros` 是硬性上限**：該期用完後，請求只可由增值額度支付（先用月度額度，再按到期日最早的增值額度），沒有增值額度時回 402 `cap_reached`。伺服器不會向 Stripe 按用量收費，所以不存在超額收費。`/me` 的 `includedMicros` 及 `capMicros` 就是代理執行的數字（用戶列的 `aiCapMicros` 仍可個別改變上限）。`defaultCapMicros` 已不再使用，只為令舊的設定列仍然有效而保留。Team 訂閱沒有 JARVIS AI 額度。
+Pro 訂閱（HK$148／月，按月以港元收費，沒有免費試用）每個 Stripe 收費期包含 `includedMicros` 的 JARVIS AI 用量，預設 6410256 微美元，即 HK$50 按 7.8 的匯率換算並向下取整（與 HK$50 面額入帳的微美元相同），`allowance.included_hkd` 顯示 `"50.00"`；測試確保它與 `registry/registry.json` 的 `managed.allowances_usd_micros.pro` 相同（2026-12-04 創辦人決定，由 HK$100 改為 HK$50）。額度按 Stripe 收費期計算：webhook 把 `current_period_start` 寫入用戶列的 `periodStartsAt`，代理以它作計算期（`s<periodStartsAt>`），所以每期重新開始，未用的額度不會累積。2026-12-04 之前寫入的訂閱列沒有 `periodStartsAt`，在下一個 Stripe 事件（最遲是下次續期）到達前按香港曆月計算；當時 prod 沒有 Pro 訂閱者，所以沒有寫回填程式。續期時 Stripe 先把收費期推前、`latest_invoice` 指向新的草稿發票，約一小時後才收款：webhook 只要求**第一張**發票（`billing_reason` 為 `subscription_create` 或不明）已付款，續期、改方案的未付發票不會令 Pro 變回 Free；收款失敗時訂閱轉為 `past_due`。這個額度只在設定列的 `subscriptionAccess` 為 `true` 時適用；**`config/jarvis-ai.json` 的預設自 2026-12-04 起是 `true`**，而 sandbox、dev 及 prod 都沒有 `current` 設定列，所以部署 AiProxy 及 Payment 後即生效。設定列存在而沒有這個欄位時仍視為 `false`。**`includedMicros` 是硬性上限**：先用本期額度，用完後請求只可由增值額度支付（按到期日最早的增值額度），沒有增值額度時回 402 `cap_reached`，增值餘額不足以支付該請求的最高可能收費時回 402 `insufficient_credit`。伺服器不會向 Stripe 按用量收費（`meterToStripe` 一律 `false`），所以不存在超額收費。`/me` 的 `includedMicros` 及 `capMicros` 就是代理執行的數字（用戶列的 `aiCapMicros` 仍可個別改變上限）。`defaultCapMicros` 已不再使用，只為令舊的設定列仍然有效而保留。Team 訂閱、`past_due`（Stripe 重試扣款期間）及已取消的訂閱沒有 JARVIS AI 額度；`past_due` 的 `/me` `tier` 仍是 `pro`（App 的 Pro 功能照常），但新一期的額度要待付款成功才有。免費用戶的增值額度及創辦人批准的授權不受影響。
 
-**警告：除非確定要讓訂閱本身給予 JARVIS AI，否則不要把 `subscriptionAccess` 設為 `true`。** 設為 `true` 後（最遲約 30 秒生效），每個 `active` 的 Pro 訂閱即時每期得到 HK$100 的用量，`trialing` 的訂閱得到 `trialCreditMicros`（US$20 已收費），都不經創辦人批准，並且計入全域每日上限及 Bedrock 預算（見「全域每日上限的設定」）。這一項只能經設定列更改；建立設定列時須檢查它仍是 `false`。更改匯率不會改變 `includedMicros`，HK$ 顯示會隨之改變。
+**注意：`subscriptionAccess` 為 `true` 時**（最遲約 30 秒生效），每個 `active` 的 Pro 訂閱即時每期得到 HK$50 的用量，`trialing` 的 Pro 訂閱得到 `trialCreditMicros` 與 `includedMicros` 中較少者（即最多 HK$50；Pro 結帳已不會建立試用，只有在 Stripe 後台人手加試用才會出現），都不經創辦人批准，並且計入全域每日上限及 Bedrock 預算（見「全域每日上限的設定」）。100% 折扣的優惠碼令訂閱 `active` 而發票金額為 0，同樣得到 HK$50 的用量。要暫停訂閱給予的用量，建立設定列並把它設為 `false`。更改匯率不會改變 `includedMicros`，HK$ 顯示會隨之改變。
 
 ### Stripe 設定
 
@@ -801,6 +801,7 @@ sandbox 沒有設定列，所以使用 `config/jarvis-ai.json` 的新預設值�
 - **自動試用停止**：`autoTrialCreditMicros` 由 US$1 改為 0。新的 sandbox 用戶沒有任何免費額度，對話得到 402 `not_entitled`；已送出的自動試用維持至到期。
 - 全域每日上限維持 US$10 已收費；Bedrock 預算維持 US$100，kill switch 在 US$150，名稱不變。
 - Pro 的月度額度改為 HK$100（12820512 微美元）並成為硬性上限；sandbox 的 `subscriptionAccess` 是 `false`，所以實際上沒有影響。
+- 2026-12-04 其後：Pro 額度改為 HK$50（6410256 微美元），`subscriptionAccess` 預設改為 `true`。sandbox 部署後，`active` 的 Pro 訂閱（sandbox 的舊 Stripe 帳戶）每期得到 HK$50 的用量。
 - 使用權申請（`POST /me/ai-access-request`）新記下時，經 `jarvis-sandbox-credit-alerts` 發電郵（含申請人電郵地址）；申請人已有有效授權時不發。該函式新增環境變數 `ENV_NAME`、`USER_POOL_ID`、`ACCESS_ALERT_TOPIC_ARN`、`AI_GRANTS_TABLE`，新增權限：該 topic 的 `sns:Publish`、user pool 的 `cognito-idp:AdminGetUser`、grants 表的 `dynamodb:Query`（及資料金鑰的 `kms:Decrypt`）。
 - 新增警報 `jarvis-sandbox-access-request-alert-failed`。
 

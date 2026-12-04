@@ -1,6 +1,6 @@
 {
-  "version": 10,
-  "issued_at": "2026-12-02T23:47:43Z",
+  "version": 11,
+  "issued_at": "2026-12-04T20:21:15Z",
   "min_app_version": "0.5.11",
   "providers": [
     {
@@ -2459,7 +2459,7 @@
     "paused": false,
     "markup": 2,
     "allowances_usd_micros": {
-      "pro": 12820512,
+      "pro": 6410256,
       "team": 40000000,
       "grant": 20000000
     },

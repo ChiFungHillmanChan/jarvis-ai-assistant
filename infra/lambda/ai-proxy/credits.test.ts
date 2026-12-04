@@ -1347,13 +1347,14 @@ test('every kind in those lists is really written by a planner, so none is liste
   assert.deepEqual([...seen.flags, ...elsewhere].sort(), [...FLAG_KINDS].sort());
 });
 
-test('Pro (subscriptions on): the HK$100 allowance is a hard stop, then only top-up credit pays, in spend order', () => {
+test('Pro (subscriptions on, as shipped): the HK$50 allowance is a hard stop, then only top-up credit pays, in spend order', () => {
   const { resolvePlan, jarvisAiStatus } = loadTs('lambda/ai-proxy/entitlement.ts');
   const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
   const meta = { tier: 'pro', subscriptionStatus: 'active', periodStartsAt: '2026-12-01T00:00:00.000Z', periodEndsAt: '2027-01-01T00:00:00.000Z' };
-  const plan = resolvePlan(meta, [], { ...DEFAULT_CONFIG, subscriptionAccess: true }, now);
+  const plan = resolvePlan(meta, [], DEFAULT_CONFIG, now);
   const allowance = DEFAULT_CONFIG.includedMicros;
-  assert.equal(allowance, 12_820_512);
+  assert.equal(allowance, 6_410_256);
+  assert.equal(plan.meterToStripe, false, 'nothing past the allowance is billed to Stripe');
   // /me reports the number the proxy stops at.
   const shown = jarvisAiStatus(plan, allowance - 1, false, undefined);
   assert.deepEqual([shown.includedMicros, shown.capMicros, shown.hardStop], [allowance, allowance, true]);
@@ -1366,6 +1367,10 @@ test('Pro (subscriptions on): the HK$100 allowance is a hard stop, then only top
   // With credit, the request continues on the lots, the one expiring first paying first.
   let state = buy(EMPTY_STATE, 'cs_late', 50, now);
   state = buy(state, 'cs_early', 50, later(-200 * 86_400_000));
+  // While allowance is left, a request the allowance covers holds no top-up credit: the allowance pays first.
+  assert.deepEqual(admit(plan, 0, state, 100_000, false, now), { ok: true, periodKey: plan.periodKey, allowanceMicros: allowance, lotMicros: 0, exact: false });
+  // Credit that cannot cover the request's maximum is refused with insufficient_credit.
+  assert.deepEqual(admit(plan, allowance, state, 20_000_000, false, now), { ok: false, code: 'insufficient_credit', balanceMicros: 12_820_512, requiredMicros: 20_000_000 });
   const admission = admit(plan, allowance, state, 100_000, false, now);
   assert.deepEqual(admission, { ok: true, periodKey: plan.periodKey, allowanceMicros: 0, lotMicros: 100_000, exact: true });
   const held = apply(state, planReserve(state, request(admission), now).mutation);

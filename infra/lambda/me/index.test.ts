@@ -36,12 +36,14 @@ let creditRows: any[] = [];
 let creditReads: any[] = [];
 let periodReads: any[] = [];
 let periodRow: any = { billedMicros: 1234 };
+// The user-meta row: free unless a test writes the billing fields as the webhook does.
+let metaRow: any = { userId: 'u1', tier: 'free' };
 const conditionFailed = () => Object.assign(new Error('exists'), { name: 'ConditionalCheckFailedException' });
 const fakeDdb = {
   async send(command: any) {
     const table: string = command.input.TableName;
     if (failing.has(table)) throw new Error('ddb unavailable');
-    if (table === 'user-meta' && command.constructor.name === 'GetCommand') return { Item: { userId: 'u1', tier: 'free' } };
+    if (table === 'user-meta' && command.constructor.name === 'GetCommand') return { Item: metaRow };
     if (table === 'grants' && command.constructor.name === 'PutCommand') {
       grantPuts.push(command.input);
       await null;
@@ -82,6 +84,7 @@ function reset(rows: any[] = [G1], autoTrial = false) {
   grantRows = rows; grantReads = []; grantPuts = []; failGrantPut = false;
   dayUsers = {}; dayUpdates = []; racingRow = null; configRow = autoTrial ? TRIALS_ON_ROW : undefined;
   creditRows = []; creditReads = []; periodReads = []; periodRow = { billedMicros: 1234 };
+  metaRow = { userId: 'u1', tier: 'free' };
   if (autoTrial) process.env.AI_AUTO_TRIAL = 'on'; else delete process.env.AI_AUTO_TRIAL;
 }
 DynamoDBDocumentClient.from = () => fakeDdb;
@@ -102,6 +105,42 @@ test('with every read working, /me reports the AI status', async () => {
   assert.equal(body.jarvisAi.entitled, true);
   assert.equal(body.jarvisAi.usedMicros, 1234);
   assert.equal(grantPuts.length, 0, 'a user with a grant is never given a trial');
+});
+
+test('an active Pro subscription: /me says pro and shows the HK$50 allowance of the Stripe period, in the shape v1.0.0 reads', async () => {
+  reset([]);
+  metaRow = {
+    userId: 'u1', tier: 'pro', subscriptionStatus: 'active', stripeSubscriptionId: 'sub_1', cancelAtPeriodEnd: false,
+    periodStartsAt: '2026-12-04T00:00:00.000Z', periodEndsAt: '2027-01-04T00:00:00.000Z',
+  };
+  periodRow = { billedMicros: 1_000_000, hkdRateE4: 78_000 };
+  const body = await me();
+  assert.deepEqual([body.tier, body.subscriptionStatus, body.periodEndsAt, body.cancelAtPeriodEnd, body.trialEndsAt, body.trialDays], ['pro', 'active', '2027-01-04T00:00:00.000Z', false, null, 0]);
+  const ai = body.jarvisAi;
+  assert.deepEqual(
+    [ai.entitled, ai.source, ai.state, ai.periodKey, ai.periodEndsAt, ai.usedMicros, ai.includedMicros, ai.capMicros, ai.hardStop],
+    [true, 'subscription', 'pro', 's2026-12-04T00:00:00.000Z', '2027-01-04T00:00:00.000Z', 1_000_000, 6_410_256, 6_410_256, true],
+  );
+  assert.deepEqual(ai.allowance, {
+    included_usd_micros: 6_410_256, used_usd_micros: 1_000_000, resets_at: '2027-01-04T00:00:00.000Z', hkd_rate: '7.8000',
+    included_hkd: '50.00', used_hkd: '7.80', remaining_hkd: '42.20',
+  });
+  assert.deepEqual(periodReads.map(read => read.Key.periodKey), ['s2026-12-04T00:00:00.000Z'], 'usage is read from the Stripe period row');
+  // Cancelled at period end: still Pro until Stripe ends it; then the webhook writes free and the allowance is gone.
+  metaRow = { ...metaRow, cancelAtPeriodEnd: true };
+  assert.deepEqual([(await me()).tier, (await me()).cancelAtPeriodEnd], ['pro', true]);
+  metaRow = { ...metaRow, tier: 'free', subscriptionStatus: 'canceled' };
+  const after = await me();
+  assert.deepEqual([after.tier, after.trialDays, after.jarvisAi.entitled, after.jarvisAi.state], ['free', 0, false, 'none']);
+});
+
+test('the paywall is told the Pro offer has no trial, whatever TRIAL_DAYS says', async () => {
+  reset([]);
+  for (const days of [undefined, '28', '61']) {
+    if (days === undefined) delete process.env.TRIAL_DAYS; else process.env.TRIAL_DAYS = days;
+    assert.equal((await me()).trialDays, 0, String(days));
+  }
+  delete process.env.TRIAL_DAYS;
 });
 
 test('with the shipped config (no config row) /me gives no automatic trial, even where /me may write one', async () => {

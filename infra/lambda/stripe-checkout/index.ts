@@ -4,7 +4,7 @@ import { AdminGetUserCommand, CognitoIdentityProviderClient } from '@aws-sdk/cli
 import type Stripe from 'stripe';
 import { readCode, readLocale, readTier } from './body';
 import { appDomain, BillingError, failure, isLiveSubscriptionStatus, json, loadBilling, objectId, portalSession, prices, subscriptionsFor, updateUser, userRow, verifyCustomer, withBillingLock } from './billing';
-import { readTrialDays } from './trial';
+import { readTrialDays, trialDaysFor } from './trial';
 export { isLiveSubscriptionStatus } from './billing';
 
 const cognito = new CognitoIdentityProviderClient({});
@@ -139,7 +139,7 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
       // session is reused only for exactly the same terms.
       const promotionCode = code ? await activePromotionCode(stripe, code) : null;
       if (code && !promotionCode) throw new BillingError('invalid_code', 400);
-      const trialDays = promotionCode || history.some(s => s.status !== 'incomplete_expired') ? 0 : configuredTrialDays;
+      const trialDays = promotionCode || history.some(s => s.status !== 'incomplete_expired') ? 0 : trialDaysFor(tier, configuredTrialDays);
       let row = await userRow(userId);
       if (row.checkoutAttemptId) {
         // Recover an ambiguous create before permitting a different tier. The

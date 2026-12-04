@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readTrialDays } from './trial.ts';
+import { PRO_TRIAL_DAYS, readTrialDays, trialDaysFor } from './trial.ts';
+
+test('Pro offers no trial whatever TRIAL_DAYS says; Team offers TRIAL_DAYS', () => {
+  assert.equal(PRO_TRIAL_DAYS, 0);
+  for (const configured of [1, 28, 730]) {
+    assert.equal(trialDaysFor('pro', configured), 0);
+    assert.equal(trialDaysFor('team', configured), configured);
+  }
+});
 
 test('an unset trial length is the 28-day default', () => {
   assert.equal(readTrialDays(undefined), 28);
