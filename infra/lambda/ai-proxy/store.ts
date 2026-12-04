@@ -1,5 +1,8 @@
+import Anthropic from '@anthropic-ai/sdk';
 import { BedrockRuntimeClient, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
+import OpenAI from 'openai';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { effectiveConfig } from './config';
 import type { AiConfig, CatalogEntry, Workload } from './config';
@@ -12,6 +15,8 @@ import type { KnownCost, Split } from './credits';
 import { autoTrialPut, autoTrialSlotUpdate } from './entitlement';
 import type { Grant, GrantItem } from './entitlement';
 import { writeDailyAlarmMetric, writeGlobalCeilingMetric, writeLog } from './log';
+import { cachedOverrides, OVERRIDES_KEY } from './overrides';
+import { anthropicRequest, fromAnthropic, fromOpenAi, openAiRequest } from './providers';
 
 /** A leased in-flight slot outlives the 300 s Lambda timeout, so an expired lease can never still be running. */
 export const LEASE_SECONDS = 360;
@@ -208,6 +213,29 @@ export async function reserveTrialSlot(send: Send, table: string, userId: string
   }
 }
 
+/**
+ * A provider API key, read from Secrets Manager once per container and kept in memory only. A secret that does not
+ * exist (or is empty) is remembered as missing: that provider's models are then unavailable and the request falls back
+ * to Bedrock. Any other failure is tried again on the next request. The value is never logged.
+ */
+export function cachedSecret(read: () => Promise<string | undefined>): () => Promise<string | null> {
+  let value: string | null | undefined;
+  return async () => {
+    if (value !== undefined) return value;
+    try {
+      const text = (await read())?.trim();
+      value = text ? text : null;
+      return value;
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'ResourceNotFoundException') value = null;
+      return null;
+    }
+  };
+}
+
+/** Thrown, by name only, when a direct provider has no key: converse falls back to Bedrock. */
+const keyMissing = () => Object.assign(new Error('provider key unavailable'), { name: 'ResourceNotFoundException' });
+
 export function createDeps(env: Record<string, string | undefined>): Deps {
   const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
   const send: Send = cmd => ddb.send(cmd);
@@ -231,6 +259,18 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
     }
     return out.Item;
   }, Date.now, undefined, env.ENV);
+  const overrides = cachedOverrides(async () => (await ddb.send(new GetCommand({ TableName: configTable, Key: { config: OVERRIDES_KEY } }))).Item, Date.now);
+
+  // Direct providers: a key per provider, read once; the client is built on first use and reused.
+  const secrets = new SecretsManagerClient({});
+  const secret = (name: string | undefined) => cachedSecret(async () =>
+    name ? (await secrets.send(new GetSecretValueCommand({ SecretId: name }))).SecretString : undefined);
+  const anthropicKey = secret(env.ANTHROPIC_SECRET_NAME);
+  const openAiKey = secret(env.OPENAI_SECRET_NAME);
+  let anthropic: Anthropic | null = null;
+  let openai: OpenAI | null = null;
+  // One retry, and the SDKs' own logging off: their debug output could include request content.
+  const clientOptions = { maxRetries: 1, timeout: 240_000, logLevel: 'off' as const };
 
   return {
     now: () => new Date(),
@@ -307,7 +347,22 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
       globalDaily: now => readGlobalDaily(send, limitsTable, now),
       addGlobalDaily: (billedMicros, now) => addGlobalDailyTotal(send, limitsTable, billedMicros, now),
     },
+    loadOverride: overrides,
     async openStream(entry: CatalogEntry, input: BedrockInput) {
+      // Each provider's call returns once the response has started, so a refused request throws here, before any
+      // output, and converse moves on to the workload's Bedrock primary.
+      if (entry.provider === 'anthropic') {
+        const key = await anthropicKey();
+        if (!key) throw keyMissing();
+        anthropic ??= new Anthropic({ apiKey: key, ...clientOptions });
+        return fromAnthropic(await anthropic.messages.create(anthropicRequest(input)));
+      }
+      if (entry.provider === 'openai') {
+        const key = await openAiKey();
+        if (!key) throw keyMissing();
+        openai ??= new OpenAI({ apiKey: key, ...clientOptions });
+        return fromOpenAi(await openai.chat.completions.create(openAiRequest(input)));
+      }
       let client = bedrock.get(entry.region);
       if (!client) {
         client = new BedrockRuntimeClient({ region: entry.region });

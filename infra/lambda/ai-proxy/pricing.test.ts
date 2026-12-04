@@ -19,6 +19,21 @@ test('cost and billed are integer micros rounded up', () => {
   assert.equal(big, 166187); assert.ok(Number.isSafeInteger(big));
 });
 
+test('a long-context tier prices the whole request at its rates once the input is above the threshold', () => {
+  const haiku = { inputMicrosPerMTok: 100_000, outputMicrosPerMTok: 500_000, longContext: { aboveInputTokens: 100_000, inputMicrosPerMTok: 500_000, outputMicrosPerMTok: 2_500_000 } };
+  // At the threshold: the normal rates. 100,000 x 0.10 + 1,000 x 0.50 = 10,500 micros.
+  assert.equal(costMicros({ inputTokens: 100_000, outputTokens: 1000 }, haiku), 10_500);
+  // One token above: input and output both at the long rates. 100,001 x 0.50 + 1,000 x 2.50 = 52,501 micros (rounded up).
+  assert.equal(costMicros({ inputTokens: 100_001, outputTokens: 1000 }, haiku), 52_501);
+  const luna = { inputMicrosPerMTok: 100_000, outputMicrosPerMTok: 500_000, longContext: { aboveInputTokens: 272_000, inputMicrosPerMTok: 200_000, outputMicrosPerMTok: 750_000 } };
+  assert.equal(costMicros({ inputTokens: 272_000, outputTokens: 1000 }, luna), 27_700);
+  assert.equal(costMicros({ inputTokens: 272_001, outputTokens: 1000 }, luna), 55_151);
+  // The hold of a big request is priced at the long rates too: its input bound is bytes + overhead.
+  assert.equal(maxBilledMicros(200_000, 8192, [haiku], 15_000), billedMicros(costMicros({ inputTokens: 200_000 + INPUT_OVERHEAD_TOKENS, outputTokens: 8192 }, haiku.longContext), 15_000));
+  // A price without a tier is unchanged at any size.
+  assert.equal(costMicros({ inputTokens: 500_000, outputTokens: 0 }, qwen), 90_000);
+});
+
 test('estimates round up from UTF-8 bytes, three bytes per token', () => {
   assert.deepEqual(estimateUsage(1001, 7), { inputTokens: 334, outputTokens: 3 });
   const english = 'Hello, how are you?';

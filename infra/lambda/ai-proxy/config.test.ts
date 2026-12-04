@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
-const { CATALOG, DEFAULT_CONFIG, parseConfig, effectiveConfig } = loadTs('lambda/ai-proxy/config.ts');
+const { CATALOG, DEFAULT_CONFIG, parseConfig, effectiveConfig, isDirect, providerOf, priceOf, multiplierOf } = loadTs('lambda/ai-proxy/config.ts');
 
 test('the shipped defaults pass validation unchanged', () => assert.deepEqual(parseConfig(DEFAULT_CONFIG), DEFAULT_CONFIG));
 
@@ -66,8 +66,50 @@ test('globalDailyCapMicros ships at US$10, takes the default when a stored row o
   }
 });
 
-test('every catalog model has a region and a default price', () => {
-  for (const id of Object.keys(CATALOG)) { assert.ok(CATALOG[id].region); assert.ok(DEFAULT_CONFIG.prices[id], id); }
+test('every catalog model has a region and a price: Bedrock models in the defaults, direct models in their own entry', () => {
+  for (const id of Object.keys(CATALOG)) {
+    assert.ok(CATALOG[id].region);
+    assert.ok(priceOf(DEFAULT_CONFIG, id), id);
+    if (isDirect(id)) assert.equal(DEFAULT_CONFIG.prices[id], undefined, `${id} is priced by its catalog entry only`);
+    else assert.ok(DEFAULT_CONFIG.prices[id], id);
+  }
+});
+
+test('the catalog: Bedrock entries are unchanged, the two direct models are the only others, priced and checked as their vendors list them', () => {
+  assert.deepEqual(Object.keys(CATALOG).filter(id => !isDirect(id)), ['qwen.qwen3-32b-v1:0', 'deepseek.v3.2']);
+  for (const id of ['qwen.qwen3-32b-v1:0', 'deepseek.v3.2']) {
+    assert.equal(providerOf(id), 'bedrock');
+    assert.equal(CATALOG[id].provider, undefined);
+    assert.equal(multiplierOf(DEFAULT_CONFIG, id), 20_000);
+  }
+  assert.equal(providerOf('claude-haiku-5-5'), 'anthropic');
+  assert.equal(providerOf('gpt-6-luna'), 'openai');
+  assert.equal(isDirect('__proto__'), false);
+  assert.equal(isDirect('constructor'), false);
+  assert.equal(isDirect('unknown-model'), false);
+  // US$0.10 / US$0.50 per 1M, US$0.50 / US$2.50 for prompts over 100,000 tokens (platform.claude.com pricing, 2026-12-03).
+  assert.deepEqual(CATALOG['claude-haiku-5-5'].price, { inputMicrosPerMTok: 100_000, outputMicrosPerMTok: 500_000, longContext: { aboveInputTokens: 100_000, inputMicrosPerMTok: 500_000, outputMicrosPerMTok: 2_500_000 } });
+  // US$0.10 / US$0.50 per 1M, US$0.20 / US$0.75 above 272K input (developers.openai.com pricing, 2026-12-03).
+  assert.deepEqual(CATALOG['gpt-6-luna'].price, { inputMicrosPerMTok: 100_000, outputMicrosPerMTok: 500_000, longContext: { aboveInputTokens: 272_000, inputMicrosPerMTok: 200_000, outputMicrosPerMTok: 750_000 } });
+  for (const id of ['claude-haiku-5-5', 'gpt-6-luna']) {
+    assert.equal(multiplierOf(DEFAULT_CONFIG, id), 15_000, id);
+    assert.equal(multiplierOf({ ...DEFAULT_CONFIG, multiplierBps: 30_000 }, id), 15_000, 'the entry wins over the row');
+    assert.match(CATALOG[id].priceCheckedOn, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(CATALOG[id].tools, true);
+    assert.equal(CATALOG[id].dsml, false);
+  }
+  assert.equal(priceOf(DEFAULT_CONFIG, 'unknown-model'), null, 'an unknown model has no price, never $0');
+});
+
+test('a config row can never route a workload to a direct model, and cannot reprice one', () => {
+  for (const id of ['claude-haiku-5-5', 'gpt-6-luna']) {
+    const prices = { ...DEFAULT_CONFIG.prices, [id]: { inputMicrosPerMTok: 1, outputMicrosPerMTok: 1 } };
+    assert.equal(parseConfig({ ...DEFAULT_CONFIG, prices, models: { ...DEFAULT_CONFIG.models, chat: { primary: id, fallback: null } } }), null, `${id} as primary`);
+    assert.equal(parseConfig({ ...DEFAULT_CONFIG, prices, models: { ...DEFAULT_CONFIG.models, voice: { primary: 'qwen.qwen3-32b-v1:0', fallback: id } } }), null, `${id} as fallback`);
+    const parsed = parseConfig({ ...DEFAULT_CONFIG, prices });
+    assert.equal(parsed.prices[id], undefined, 'a row price for a direct model is dropped');
+    assert.deepEqual(priceOf(parsed, id), CATALOG[id].price);
+  }
 });
 
 test('a row built from the shipped defaults with the two runbook overrides is valid', () => {

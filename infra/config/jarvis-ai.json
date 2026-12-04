@@ -1,7 +1,23 @@
 {
   "catalog": {
     "qwen.qwen3-32b-v1:0": { "region": "ap-northeast-1", "tools": true, "dsml": false },
-    "deepseek.v3.2": { "region": "ap-northeast-1", "tools": true, "dsml": true }
+    "deepseek.v3.2": { "region": "ap-northeast-1", "tools": true, "dsml": true },
+    "claude-haiku-5-5": {
+      "provider": "anthropic", "region": "anthropic-api", "tools": true, "dsml": false, "multiplierBps": 15000,
+      "price": {
+        "inputMicrosPerMTok": 100000, "outputMicrosPerMTok": 500000,
+        "longContext": { "aboveInputTokens": 100000, "inputMicrosPerMTok": 500000, "outputMicrosPerMTok": 2500000 }
+      },
+      "priceCheckedOn": "2026-12-03"
+    },
+    "gpt-6-luna": {
+      "provider": "openai", "region": "openai-api", "tools": true, "dsml": false, "multiplierBps": 15000,
+      "price": {
+        "inputMicrosPerMTok": 100000, "outputMicrosPerMTok": 500000,
+        "longContext": { "aboveInputTokens": 272000, "inputMicrosPerMTok": 200000, "outputMicrosPerMTok": 750000 }
+      },
+      "priceCheckedOn": "2026-12-03"
+    }
   },
   "globalDailyCapMicrosByEnv": { "sandbox": 10000000, "dev": 5000000, "prod": 20000000 },
   "defaults": {
