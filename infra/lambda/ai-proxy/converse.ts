@@ -1,4 +1,4 @@
-import { CATALOG } from './config';
+import { CATALOG, isDirect, multiplierOf, priceOf } from './config';
 import type { AiConfig, CatalogEntry, Workload } from './config';
 import type { Reserved } from './credit-store';
 import { admit } from './credits';
@@ -111,6 +111,11 @@ export interface Deps {
   /** Takes one of the Hong Kong day's automatic trials for the user; false when the day's limit is reached. */
   reserveTrial(userId: string, day: string, max: number): Promise<boolean>;
   periodUsed(userId: string, periodKey: string): Promise<number>;
+  /**
+   * The user's model override (a direct-provider model id, founder-only test), or null for everyone not listed.
+   * Never throws: a failed read is null, so the user is served exactly as without overrides.
+   */
+  loadOverride(userId: string): Promise<string | null>;
   limits: Limits;
   openStream(entry: CatalogEntry, input: BedrockInput): Promise<AsyncIterable<Record<string, any>>>;
   meter(record: UsageRecord): Promise<void>;
@@ -176,7 +181,9 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
     if (!request) return refuse('bad_request', {}, 'error');
     entry.workload = request.workload;
 
-    const [{ meta, grants: stored }, config, credit] = await Promise.all([deps.loadUser(caller.userId), deps.loadConfig(), deps.credits.load(caller.userId)]);
+    const [{ meta, grants: stored }, config, credit, override] = await Promise.all([
+      deps.loadUser(caller.userId), deps.loadConfig(), deps.credits.load(caller.userId), deps.loadOverride(caller.userId).catch(() => null),
+    ]);
     const now = deps.now();
     const grants = await ensureTrial(caller.userId, meta, stored, config, now, {
       reload: () => deps.loadGrants(caller.userId),
@@ -187,8 +194,12 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
     const used = plan.periodKey ? await deps.periodUsed(caller.userId, plan.periodKey) : 0;
     // The monthly allowance pays first, then top-up credit. Credit is held for the most the request can cost.
     const route = config.models[request.workload];
-    const servable = [route.primary, ...(route.fallback === null ? [] : [route.fallback])];
-    const maxCost = maxBilledMicros(request.requestChars, request.maxTokens, servable.map(id => config.prices[id]), config.multiplierBps);
+    // A user with an override (founder-only test) tries that model first; if it cannot be opened, the workload's
+    // own primary and fallback follow as usual. Only a direct model with a known price can be an override, so
+    // nothing is ever billed at $0. Everyone without an override has exactly the primary and fallback, as before.
+    const direct = override !== null && isDirect(override) && priceOf(config, override) !== null ? override : null;
+    const servable = [...(direct === null ? [] : [direct]), route.primary, ...(route.fallback === null ? [] : [route.fallback])];
+    const maxCost = Math.max(...servable.map(id => maxBilledMicros(request.requestChars, request.maxTokens, [priceOf(config, id)!], multiplierOf(config, id))));
     const admission = admit(plan, used, credit, maxCost, config.globalPause, now);
     if (!admission.ok) {
       const { code } = admission;
@@ -216,7 +227,7 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
       if (admission.lotMicros > 0) {
         const reserved = await deps.credits.reserve(caller.userId, {
           requestId: request.requestId, periodKey: admission.periodKey, allowanceMicros: admission.allowanceMicros,
-          lotMicros: admission.lotMicros, exact: admission.exact, workload: request.workload, modelId: route.primary,
+          lotMicros: admission.lotMicros, exact: admission.exact, workload: request.workload, modelId: servable[0],
           requestBytes: request.requestChars, maxTokens: request.maxTokens, appVersion: caller.appVersion,
         }, now);
         // The credit was there when the request was admitted and is not now: another request, a refund or a dispute took it.
@@ -235,19 +246,20 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
         inferenceConfig: { maxTokens: request.maxTokens },
       });
 
-      let modelId = route.primary;
-      let events: AsyncIterable<Record<string, any>>;
-      try {
-        events = await deps.openStream(CATALOG[modelId], input(modelId));
-      } catch (primaryError) {
-        if (route.fallback === null) return refuse(codeForOpenError(primaryError), {}, 'error');
-        modelId = route.fallback;
+      // Each model in turn until one opens; the error of the last one decides the refusal.
+      let modelId = servable[0];
+      let events: AsyncIterable<Record<string, any>> | null = null;
+      let lastError: unknown;
+      for (const candidate of servable) {
+        modelId = candidate;
         try {
           events = await deps.openStream(CATALOG[modelId], input(modelId));
-        } catch (fallbackError) {
-          return refuse(codeForOpenError(fallbackError), {}, 'error');
+          break;
+        } catch (error) {
+          lastError = error;
         }
       }
+      if (events === null) return refuse(codeForOpenError(lastError), {}, 'error');
       entry.modelId = modelId;
       const catalog = CATALOG[modelId];
 
@@ -261,8 +273,8 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
       // What the allowance paid; equal to `billed` unless top-up credit paid a part.
       let fromAllowance = 0;
       if (tokens) {
-        const cost = costMicros(tokens, config.prices[modelId]);
-        billed = billedMicros(cost, config.multiplierBps);
+        const cost = costMicros(tokens, priceOf(config, modelId)!);
+        billed = billedMicros(cost, multiplierOf(config, modelId));
         const record: UsageRecord = {
           userId: caller.userId, requestId: request.requestId, ts: now.toISOString(), periodKey: admission.periodKey,
           workload: request.workload, modelId, region: catalog.region,

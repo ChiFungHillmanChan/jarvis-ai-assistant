@@ -8,7 +8,8 @@ cd "$(dirname "$0")/.."
 
 regions=$(node -e "
 const c = require('./config/jarvis-ai.json').catalog;
-const regions = Object.values(c).map(m => m && m.region);
+// Direct-provider entries (Anthropic, OpenAI) are not on Bedrock and have no AWS region.
+const regions = Object.values(c).filter(m => !(m && m.provider && m.provider !== 'bedrock')).map(m => m && m.region);
 if (!regions.every(r => typeof r === 'string' && r !== '')) {
   console.error('A catalog model has no region; refusing to deploy');
   process.exit(1);

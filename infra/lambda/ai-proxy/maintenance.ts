@@ -1,6 +1,6 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb';
-import { CATALOG, effectiveConfig } from './config';
+import { CATALOG, effectiveConfig, multiplierOf, priceOf } from './config';
 import type { AiConfig, Workload } from './config';
 import type { UsageRecord } from './converse';
 import { creditStore } from './credit-db';
@@ -36,13 +36,14 @@ export interface Tables { usage: string; period: string }
  * the model it was sent to, and no output. The reply, if there was one, is unknown, so it is not charged.
  */
 export function staleCharge(userId: string, reservation: Reservation, config: AiConfig): UsageRecord {
-  const price = config.prices[reservation.modelId] ?? Object.values(config.prices).reduce((a, b) => (b.inputMicrosPerMTok > a.inputMicrosPerMTok ? b : a));
+  // A direct-provider model (a per-user override) is priced by its catalog entry and bills at its own multiplier.
+  const price = priceOf(config, reservation.modelId) ?? Object.values(config.prices).reduce((a, b) => (b.inputMicrosPerMTok > a.inputMicrosPerMTok ? b : a));
   const tokens = staleHoldUsage(reservation.requestBytes);
   const cost = costMicros(tokens, price);
   return {
     userId, requestId: reservation.requestId, ts: reservation.createdAt, periodKey: reservation.periodKey,
     workload: reservation.workload as Workload, modelId: reservation.modelId, region: CATALOG[reservation.modelId]?.region ?? 'unknown',
-    inputTokens: tokens.inputTokens, outputTokens: 0, costMicros: cost, billedMicros: billedMicros(cost, config.multiplierBps),
+    inputTokens: tokens.inputTokens, outputTokens: 0, costMicros: cost, billedMicros: billedMicros(cost, multiplierOf(config, reservation.modelId)),
     status: 'error', latencyMs: 0, appVersion: reservation.appVersion,
   };
 }

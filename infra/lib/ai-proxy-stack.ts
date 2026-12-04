@@ -46,6 +46,9 @@ export function bedrockBudgetUsd(raw: unknown, envName: string): number {
   return value as number;
 }
 
+/** The Secrets Manager name of a direct provider's API key in one env, e.g. jarvis/dev/anthropic-api-key. */
+export const directSecretName = (envName: string, provider: 'anthropic' | 'openai'): string => `jarvis/${envName}/${provider}-api-key`;
+
 export class AiProxyStack extends cdk.Stack {
   public readonly proxyRole: iam.Role;
   public readonly proxyUrl: string;
@@ -99,6 +102,9 @@ export class AiProxyStack extends cdk.Stack {
         AI_CREDITS_TABLE: props.aiTables.credits.tableName,
         AI_LIMITS_TABLE: limitsTable.tableName,
         ENV: props.envName,
+        // Names only, never values: the proxy reads each key from Secrets Manager once per cold start.
+        ANTHROPIC_SECRET_NAME: directSecretName(props.envName, 'anthropic'),
+        OPENAI_SECRET_NAME: directSecretName(props.envName, 'openai'),
       },
       bundling: { minify: true, sourceMap: true },
     });
@@ -128,12 +134,22 @@ export class AiProxyStack extends cdk.Stack {
     // Plain table grants carry no key permissions, so the data key keeps the same actions the table read/write grants gave it.
     props.kmsKey.grant(proxyFn, 'kms:Decrypt', 'kms:DescribeKey', 'kms:Encrypt', 'kms:GenerateDataKey*', 'kms:ReEncrypt*');
 
-    // Bedrock is called only in the regions and models of the catalog, never '*'.
+    // Bedrock is called only in the regions and models of the catalog, never '*'. Direct-provider entries
+    // (Anthropic, OpenAI) are not Bedrock models and get no Bedrock permission.
     this.proxyRole.addToPolicy(new iam.PolicyStatement({
       actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
-      resources: Object.entries(aiConfig.catalog).map(
-        ([modelId, model]) => `arn:aws:bedrock:${model.region}::foundation-model/${modelId}`,
-      ),
+      resources: Object.entries(aiConfig.catalog)
+        .filter(([, model]) => ((model as { provider?: string }).provider ?? 'bedrock') === 'bedrock')
+        .map(([modelId, model]) => `arn:aws:bedrock:${model.region}::foundation-model/${modelId}`),
+    }));
+
+    // The founder-only direct-provider test: the proxy may read exactly its env's two API-key secrets (Secrets Manager
+    // adds six random characters to a secret's ARN). Neither secret is created here: a missing one leaves those models
+    // unavailable and every request on Bedrock. Secrets under the AWS managed key need no KMS grant.
+    const secretArn = (name: string) => `arn:aws:secretsmanager:${this.region}:${this.account}:secret:${name}-??????`;
+    this.proxyRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['secretsmanager:GetSecretValue'],
+      resources: (['anthropic', 'openai'] as const).map(provider => secretArn(directSecretName(props.envName, provider))),
     }));
 
     // The handler verifies the Cognito access token itself, so the URL is not IAM-gated.

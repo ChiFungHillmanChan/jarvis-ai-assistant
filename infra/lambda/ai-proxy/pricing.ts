@@ -2,9 +2,13 @@ import type { ModelPrice } from './config';
 
 export interface Usage { inputTokens: number; outputTokens: number }
 
-/** Provider cost in integer micro-dollars, rounded up. Prices are micro-dollars per million tokens. */
+/**
+ * Provider cost in integer micro-dollars, rounded up. Prices are micro-dollars per million tokens. A request whose
+ * input is above the price's long-context threshold pays the long-context rates for all of its input and output.
+ */
 export function costMicros(usage: Usage, price: ModelPrice): number {
-  return Math.ceil((usage.inputTokens * price.inputMicrosPerMTok + usage.outputTokens * price.outputMicrosPerMTok) / 1e6);
+  const rates = price.longContext && usage.inputTokens > price.longContext.aboveInputTokens ? price.longContext : price;
+  return Math.ceil((usage.inputTokens * rates.inputMicrosPerMTok + usage.outputTokens * rates.outputMicrosPerMTok) / 1e6);
 }
 
 /** What the user is charged: cost times the multiplier in basis points (20000 = 2x), rounded up. */

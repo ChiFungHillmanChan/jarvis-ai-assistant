@@ -3,8 +3,26 @@ import aiConfig from '../../config/jarvis-ai.json';
 export type Workload = 'chat' | 'mail_analysis' | 'mail_sort' | 'voice';
 export const WORKLOADS: readonly Workload[] = ['chat', 'mail_analysis', 'mail_sort', 'voice'];
 
-export interface CatalogEntry { region: string; tools: boolean; dsml: boolean }
-export interface ModelPrice { inputMicrosPerMTok: number; outputMicrosPerMTok: number }
+/** Who serves a model. Bedrock is the default; the others are called directly with JARVIS's own API keys. */
+export type Provider = 'bedrock' | 'anthropic' | 'openai';
+
+/**
+ * A Bedrock entry has no `provider` and takes its price from the config row. A direct-provider entry (a founder-only
+ * test, reached only through a per-user override) carries its own price, checked on `priceCheckedOn`, and may bill at
+ * its own multiplier. It is never a workload's primary or fallback (parseConfig refuses that).
+ */
+export interface CatalogEntry {
+  region: string;
+  tools: boolean;
+  dsml: boolean;
+  provider?: Provider;
+  price?: ModelPrice;
+  multiplierBps?: number;
+  priceCheckedOn?: string;
+}
+/** A higher price for the whole request once its input is above `aboveInputTokens` (the provider's long-context tier). */
+export interface LongContextPrice { aboveInputTokens: number; inputMicrosPerMTok: number; outputMicrosPerMTok: number }
+export interface ModelPrice { inputMicrosPerMTok: number; outputMicrosPerMTok: number; longContext?: LongContextPrice }
 
 /** Money is integer micro-dollars (1_000_000 = US$1). */
 export interface AiConfig {
@@ -37,8 +55,22 @@ export interface AiConfig {
   pricesCheckedOn: string;
 }
 
-export const CATALOG: Record<string, CatalogEntry> = aiConfig.catalog;
+export const CATALOG: Record<string, CatalogEntry> = aiConfig.catalog as Record<string, CatalogEntry>;
 export const DEFAULT_CONFIG: AiConfig = aiConfig.defaults;
+
+export const providerOf = (modelId: string): Provider => CATALOG[modelId]?.provider ?? 'bedrock';
+/** A catalog model served by Anthropic or OpenAI directly rather than by Bedrock. */
+export const isDirect = (modelId: string): boolean => Object.hasOwn(CATALOG, modelId) && providerOf(modelId) !== 'bedrock';
+
+/** The price a model is billed at: a direct model's own, a Bedrock model's from the config row. Null when unknown: never bill $0. */
+export function priceOf(config: AiConfig, modelId: string): ModelPrice | null {
+  if (isDirect(modelId)) return CATALOG[modelId].price ?? null;
+  return Object.hasOwn(config.prices, modelId) ? config.prices[modelId] : null;
+}
+
+/** The model's own multiplier when its catalog entry sets one, else the config row's. */
+export const multiplierOf = (config: AiConfig, modelId: string): number =>
+  (Object.hasOwn(CATALOG, modelId) ? CATALOG[modelId].multiplierBps : undefined) ?? config.multiplierBps;
 /**
  * The daily ceiling of each env when its config row does not state one, chosen so that the ceiling acts before
  * the env's Bedrock kill switch (infra/README.md). An env not listed takes DEFAULT_CONFIG.globalDailyCapMicros.
@@ -104,16 +136,19 @@ export function parseConfig(value: unknown, dailyCap = DEFAULT_CONFIG.globalDail
   for (const [id, raw] of Object.entries(value.prices)) {
     const price = parsePrice(raw);
     if (!price) return null;
-    if (Object.hasOwn(CATALOG, id)) prices[id] = price; // own keys only: '__proto__' and 'constructor' are dropped
+    // Own keys only: '__proto__' and 'constructor' are dropped. A direct model is priced by its catalog entry only.
+    if (Object.hasOwn(CATALOG, id) && !isDirect(id)) prices[id] = price;
   }
+  // Direct providers are a per-user test: a config row can never route a workload, for everyone, to one of them.
+  const bedrock = (id: unknown): id is string => typeof id === 'string' && Object.hasOwn(CATALOG, id) && !isDirect(id);
 
   const models = {} as AiConfig['models'];
   for (const workload of WORKLOADS) {
     const entry = value.models[workload];
     if (!isObject(entry)) return null;
     const { primary, fallback } = entry;
-    if (typeof primary !== 'string' || !Object.hasOwn(CATALOG, primary)) return null;
-    if (fallback !== null && (typeof fallback !== 'string' || !Object.hasOwn(CATALOG, fallback) || fallback === primary)) return null;
+    if (!bedrock(primary)) return null;
+    if (fallback !== null && (!bedrock(fallback) || fallback === primary)) return null;
     if (!Object.hasOwn(prices, primary) || (fallback !== null && !Object.hasOwn(prices, fallback))) return null;
     models[workload] = { primary, fallback };
   }

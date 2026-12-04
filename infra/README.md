@@ -395,6 +395,27 @@ node scripts/grant.ts revoke <電郵或用戶 id> <grantId>
 
 指令先在該環境的 user pool 找出用戶，顯示該 Cognito 帳戶的狀態（`UserStatus`、是否啟用、是否外部供應商身份）及將要寫入的內容，輸入 `yes` 後才寫入；`--env prod` 須輸入 `prod`。輸入其他內容，或 stdin 已關閉（例如以管道執行），不會寫入，指令顯示「Nothing was written.」並以非零狀態結束。已停用的帳戶不能建立授權（仍可列出及撤銷）。`--usd` 是已收費金額（大於 0、最多 100）；`--days` 是 1 至 366。`trial` 是整個有效期內的一筆額度；`complimentary_pro` 是每個香港曆月的額度。用戶同時有多於一筆有效授權時，以最新建立的一筆為準。撤銷只標記 `revokedAt`，不會刪除該列。
 
+### 創辦人專用測試：直接供應商模型（逐個用戶覆寫）
+
+這是創辦人在英國以自己的測試帳戶進行的測試，**不是公開功能**。公司在香港註冊，而 Anthropic 及 OpenAI 都不支援香港，所以只有管理員逐個指定的用戶才會用到這兩個模型；沒有覆寫的用戶完全不受影響（同樣只用 Bedrock，收費倍數仍是 2）。桌面程式沒有任何改動，亦沒有模型選擇。
+
+- **模型**（`config/jarvis-ai.json` 的 `catalog`，`provider` 為 `anthropic` 或 `openai`）：`claude-haiku-5-5`（Anthropic Messages API，`output_config.effort: "low"`，不送 thinking 預算、temperature 或 prefill）及 `gpt-6-luna`（OpenAI Chat Completions；有工具時 `reasoning_effort: "none"`，因為 2026-12-03 實測 `"low"` 連同工具會被拒絕；沒有工具時 `"low"`）。兩者的回應會轉換為與 Bedrock 完全相同的 SSE 事件（`delta`、`tool_use`、`done`、`error`）。思考內容不會送出，但所有輸出 token（包括思考）都會收費。
+- **價格及倍數**：價格寫在目錄項目內（設定列不能更改，亦不能把任何 workload 的主模型或備用模型設為這兩個模型），2026-12-03 按官方價格頁核對。Haiku 5.5：每百萬 token 輸入 US$0.10、輸出 US$0.50；輸入超過 100,000 token 時整個請求改按 US$0.50 / US$2.50。gpt-6-luna：US$0.10 / US$0.50；輸入超過 272,000 token 時改按 US$0.20 / US$0.75（OpenAI 的快取輸入價 US$0.01 未有分開計算，一律按完整輸入價收費，只會多收、不會少收）。收費倍數是目錄項目的 `multiplierBps: 15000`（1.5 倍），其他模型仍用設定列的 `multiplierBps`。
+- **覆寫列**：`jarvis-<env>-ai-config` 表內 `config` 為 `model-overrides` 的一列，`users` 以 Cognito user id 為鍵，值是 `{model, setAt, setBy}`；不存電郵。代理每 30 秒最多讀一次；讀取失敗時當作沒有覆寫。
+- **次序及備用**：有覆寫的用戶，所有 workload（`chat`、`mail_analysis`、`mail_sort`、`voice`）先試覆寫的模型；在輸出任何內容之前失敗（金鑰缺失、供應商拒絕、節流等）便改用該 workload 原本的 Bedrock 主模型，再失敗才用備用模型。增值額度的預留按三者之中最貴的一個計算。
+- **金鑰**：Secrets Manager 的 `jarvis/<env>/anthropic-api-key` 及 `jarvis/<env>/openai-api-key`，由創辦人建立（stack 不會建立，亦不經 CloudFormation）。代理只可讀取所屬環境的這兩個 secret，每次冷啟動讀一次，只存於記憶體。secret 不存在時，這兩個模型不可用，請求一律用 Bedrock，不會出錯。**prod 的 secret 未建立。**
+- **限制**：Bedrock 月度預算及 kill switch 不涵蓋這兩個供應商的花費；全域每日上限（已收費）仍然適用。
+
+```bash
+cd infra && (cd lambda/me && npm ci)     # 指令從這裡載入 AWS SDK
+node scripts/model-override.ts set   <電郵或用戶 id> --model claude-haiku-5-5|gpt-6-luna --env dev
+node scripts/model-override.ts clear <電郵或用戶 id> --env dev
+node scripts/model-override.ts list  --env dev
+# --env 必須提供（sandbox|dev|prod），沒有預設值；--profile <aws profile>（預設 jarvis-deploy）
+```
+
+寫入前會顯示 Cognito 帳戶狀態、現有覆寫及將要寫入的整列，輸入 `yes` 後才寫入；`--env prod` 須輸入 `prod`。已停用的帳戶不能設定覆寫。寫入以讀取時的 `version` 作條件，期間有其他人寫入時會失敗，重新執行即可。
+
 ## 增值額度（預付 HK$ 額度）
 
 用戶可以一次性付款購買 JARVIS AI 額度。本節是桌面程式所依據的合約，內容與 `lambda/ai-proxy/credits.ts`（金額規則）、`credit-store.ts`（帳本）、`lambda/stripe-checkout/topup.ts`、`lambda/stripe-webhook/topup-events.ts`、`lambda/me/` 的程式碼一致。**桌面程式尚未使用這些端點**（付費牆及「購買額度」按鈕在另一個 PR）。

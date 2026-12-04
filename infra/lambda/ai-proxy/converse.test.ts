@@ -34,6 +34,8 @@ function fakeDeps(over: Record<string, any> = {}, limitsOver: Record<string, any
     reserveTrial: async (...args: any[]) => { calls.reserved.push(args); return true; },
     createTrial: async (item: any) => { calls.trials.push(item); return true; },
     periodUsed: async () => 1_000_000,
+    // No override: every test below that does not set one is the behaviour of a user who is not on the test allowlist.
+    loadOverride: async () => null,
     limits: {
       hit: async (...args: any[]) => { calls.hit.push(args); return true; },
       acquire: async () => { calls.acquire++; return true; },
@@ -233,6 +235,89 @@ test('both models failing map to the right code', async () => {
     assert.equal(calls.logs.length, 1);
     assert.equal(calls.logs[0].code, code);
     assert.equal(calls.logs[0].status, 'error');
+  }
+});
+
+// ---- per-user model override (founder-only direct-provider test) ----
+
+test('a user with no override is served only by the Bedrock primary and fallback, at the row multiplier', async () => {
+  for (const loadOverride of [async () => null, async () => { throw new Error('read failed'); }]) {
+    const { deps, calls } = fakeDeps({ loadOverride }); const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.deepEqual(calls.opened.map((o: any) => o.input.modelId), ['qwen.qwen3-32b-v1:0']);
+    assert.equal(out.events.at(-1).modelId, 'qwen.qwen3-32b-v1:0');
+    assert.equal(out.events.at(-1).billedMicros, BILLED);
+  }
+});
+
+test('an override is looked up for the caller only', async () => {
+  const asked: string[] = [];
+  const { deps } = fakeDeps({ loadOverride: async (userId: string) => { asked.push(userId); return null; } });
+  await converse(deps, caller, body(), fakeSink().sink);
+  assert.deepEqual(asked, ['u1']);
+});
+
+test('an override serves every workload from the direct model first, billed at its own price and 1.5x', async () => {
+  // 1000 input and 500 output tokens: Haiku 5.5 and gpt-6-luna cost 100 + 250 = 350 micros; 1.5x = 525 billed.
+  for (const model of ['claude-haiku-5-5', 'gpt-6-luna']) {
+    for (const workload of ['chat', 'mail_analysis', 'mail_sort', 'voice']) {
+      const { deps, calls } = fakeDeps({ loadOverride: async () => model }); const { out, sink } = fakeSink();
+      await converse(deps, caller, body({ workload }), sink);
+      assert.equal(calls.opened.length, 1, `${model} ${workload}`);
+      assert.equal(calls.opened[0].input.modelId, model);
+      assert.deepEqual(calls.opened[0].entry, CATALOG[model]);
+      assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: model, inputTokens: 1000, outputTokens: 500, billedMicros: 525, period: { key: 'm2026-11', usedMicros: 1_000_525, capMicros: 20_000_000 } });
+      const { ts, latencyMs, ...rec } = calls.meter[0];
+      assert.deepEqual(rec, { userId: 'u1', requestId: ID, periodKey: 'm2026-11', workload, modelId: model, region: CATALOG[model].region, inputTokens: 1000, outputTokens: 500, costMicros: 350, billedMicros: 525, status: 'ok', appVersion: '0.6.0' });
+      assert.equal(calls.logs[0].modelId, model);
+    }
+  }
+});
+
+test('an override bills a long prompt at the long-context rates', async () => {
+  const { deps, calls } = fakeDeps({
+    loadOverride: async () => 'claude-haiku-5-5',
+    openStream: async (entry: any, input: any) => { calls.opened.push({ entry, input }); return from([text('ok'), stop('end_turn'), usage(150_000, 1000)]); },
+  });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  // 150,000 x US$0.50 + 1,000 x US$2.50 per 1M = 77,500 micros; 1.5x = 116,250.
+  assert.equal(calls.meter[0].costMicros, 77_500);
+  assert.equal(out.events.at(-1).billedMicros, 116_250);
+});
+
+test('an override that fails to open falls back to the workload\'s Bedrock primary, then its fallback', async () => {
+  const run = async (failures: number) => {
+    let n = 0;
+    const { deps, calls } = fakeDeps({
+      loadOverride: async () => 'gpt-6-luna',
+      openStream: async (entry: any, input: any) => {
+        calls.opened.push({ entry, input });
+        if (++n <= failures) throw named(n === 1 ? 'RateLimitError' : 'ThrottlingException');
+        return from([text('ok'), stop('end_turn'), usage(1000, 500)]);
+      },
+    });
+    const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    return { out, calls };
+  };
+  const one = await run(1);
+  assert.deepEqual(one.calls.opened.map((o: any) => o.input.modelId), ['gpt-6-luna', 'qwen.qwen3-32b-v1:0']);
+  assert.equal(one.out.events.at(-1).modelId, 'qwen.qwen3-32b-v1:0');
+  assert.equal(one.out.events.at(-1).billedMicros, BILLED, 'Bedrock is billed at the row multiplier, as for everyone');
+  const two = await run(2);
+  assert.deepEqual(two.calls.opened.map((o: any) => o.input.modelId), ['gpt-6-luna', 'qwen.qwen3-32b-v1:0', 'deepseek.v3.2']);
+  assert.equal(two.out.events.at(-1).modelId, 'deepseek.v3.2');
+  const all = await run(3);
+  assert.equal(all.out.status, 429, 'the last model\'s error decides the refusal');
+  assert.deepEqual(all.out.body, { error: 'rate_limited' });
+});
+
+test('an override that is not a priced direct model is ignored', async () => {
+  for (const model of ['qwen.qwen3-32b-v1:0', 'deepseek.v3.2', 'claude-opus-5-5', '__proto__', '']) {
+    const { deps, calls } = fakeDeps({ loadOverride: async () => model });
+    await converse(deps, caller, body(), fakeSink().sink);
+    assert.deepEqual(calls.opened.map((o: any) => o.input.modelId), ['qwen.qwen3-32b-v1:0'], JSON.stringify(model));
   }
 });
 
@@ -966,6 +1051,24 @@ test('a user with only top-up credit is served: the most the request can cost is
   assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'm2026-11', usedMicros: 0, capMicros: 0 } });
   assert.deepEqual([calls.daily, calls.global], [[BILLED], [BILLED]], 'the daily ceilings count top-up spend too');
   assert.equal(calls.logs[0].meterFailed, false);
+});
+
+test('an override holds top-up credit for the dearest model that may serve the request, names the direct model, and takes its real cost', async () => {
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  let heldWhileOpen: any[] = [];
+  const { deps } = fakeDeps({
+    ...TOPUP_ONLY, credits: fixture.credits, loadOverride: async () => 'claude-haiku-5-5',
+    openStream: async () => { heldWhileOpen = fixture.holds(); return from([text('ok'), stop('end_turn'), usage(1000, 500)]); },
+  });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  // The Bedrock fallbacks may still serve it, and DeepSeek at 2x is the dearest of the three, so the hold is unchanged.
+  assert.equal(heldWhileOpen.length, 1);
+  assert.deepEqual([heldWhileOpen[0].totalMicros, heldWhileOpen[0].modelId], [MAX_COST, 'claude-haiku-5-5']);
+  assert.equal(out.events.at(-1).billedMicros, 525);
+  assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256 - 525);
+  const row = fixture.db.all('usage')[0];
+  assert.deepEqual([row.modelId, row.region, row.costMicros, row.billedMicros, row.topupMicros], ['claude-haiku-5-5', 'anthropic-api', 350, 525, 525]);
 });
 
 test('a spend spanning the allowance and two lots is paid allowance first, then the lots by earliest expiry', async () => {
