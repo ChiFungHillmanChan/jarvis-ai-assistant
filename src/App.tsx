@@ -40,6 +40,7 @@ const GitHubPage = lazy(() => import('./pages/GitHubPage'));
 const NotionPage = lazy(() => import('./pages/NotionPage'));
 const ConnectionsPage = lazy(() => import('./workspace/ConnectionsPage'));
 const ResultWorkspace = lazy(() => import('./workspace/ResultWorkspace'));
+const HowToPage = lazy(() => import('./pages/HowToPage'));
 
 // Tool pages stay mounted while hidden. AppShell re-renders on every streamed
 // chat frame and voice update, so these pages take only stable props.
@@ -52,6 +53,7 @@ const ToolPage = memo(function ToolPage({ view, onSetup }: { view: Exclude<Works
     case 'cron': return <CronDashboard />;
     case 'connections': return <ConnectionsPage />;
     case 'result': return <ResultWorkspace />;
+    case 'howto': return <HowToPage />;
   }
 });
 
@@ -68,7 +70,7 @@ function CommandPicker({ onClose }: { onClose: () => void }) {
   const restoreFocus = useRef(document.activeElement as HTMLElement | null);
   const choices = [
     { id: 'new', title: text('New task', '新增工作'), hint: '⌘N', action: () => newTask() },
-    ...(['home', 'email', 'calendar', 'notion', 'github', 'cron', 'connections'] as WorkspaceView[]).map(view => ({ id: view, title: viewName(view, locale), hint: text('Workspace', '工作區'), action: () => open(view) })),
+    ...(['home', 'email', 'calendar', 'notion', 'github', 'cron', 'connections', 'howto'] as WorkspaceView[]).map(view => ({ id: view, title: viewName(view, locale), hint: text('Workspace', '工作區'), action: () => open(view) })),
     { id: 'settings', title: text('Settings', '設定'), hint: text('Workspace', '工作區'), action: () => openSettings() },
     { id: 'legacy', title: text('Voice and earlier conversations', '語音及較早對話'), hint: text('History', '紀錄'), action: () => dispatch({ type: 'open' as const, view: 'chat', id: 'task:legacy', sessionId: 'legacy', title: 'Voice and earlier conversations' }) },
     ...savedTasks.filter(t => t.id !== 'legacy' && ![...state.tabs, ...state.history].some(tab => tab.sessionId === t.id && tab.view === 'chat')).map(t => ({ id: `saved:${t.id}`, title: t.title, hint: text('Saved task', '已儲存工作'), action: () => dispatch({ type: 'open' as const, view: 'chat', id: `task:${t.id}`, sessionId: t.id, title: t.title }) })),
@@ -85,7 +87,7 @@ function CommandPicker({ onClose }: { onClose: () => void }) {
 function AppShell() {
   const { text } = useUiLocale();
   const { open: settingsOpen, setupOpen, openSetupGuide, closeSetupGuide } = useSettingsDialog();
-  const { state, ready, saveError, dispatch, writeValue, readValue } = useWorkspace();
+  const { state, ready, saveError, dispatch, writeValue, readValue, open } = useWorkspace();
   const chat = useChatContext();
   const activity = useAssistantActivity();
   const [sidebar, setSidebar] = useState(true);
@@ -170,7 +172,7 @@ function AppShell() {
       // The sphere and task composer exist only in their active view. Tool work stays mounted.
       if ((tab.view === 'home' || tab.view === 'chat') && !active) return null;
       return <section className={`workspace-page view-${tab.view}`} key={tab.id} id={`page-${tab.id}`} role="tabpanel" aria-labelledby={`tab-${tab.id}`} hidden={!active}><WorkspaceTabScope id={tab.id}><ErrorBoundary><Suspense fallback={<div className="workspace-loading">{text("Opening workspace…", "正在開啟工作區…")}</div>}>{render(tab)}</Suspense></ErrorBoundary></WorkspaceTabScope></section>;
-    })}</div>{assistant && activeTab.view !== 'chat' && <div className="workspace-assistant-dock"><WorkspaceTabScope key={chat.sessionId} id={`task:${chat.sessionId}`}><AssistantPanel onClose={() => setAssistant(false)} onVoice={toggleVoice} /></WorkspaceTabScope></div>}</div><footer className="workspace-statusbar"><span className={`status-dot ${chat.busy || listening ? 'is-working' : ''}`} /><span>{listening ? text('Listening · Press ⌘⇧J to finish', '聆聽中 · 按 ⌘⇧J 完成') : chat.busy ? (activity.state === 'speaking' ? text('Reading the reply aloud · Press Esc to stop', '正在朗讀回覆 · 按 Esc 停止') : text('Assistant working · You can keep using your tools', 'AI 助理處理中 · 可繼續使用其他工具')) : awaitingWakeWord ? text('Listening for "Hey Jarvis"', '正在等候「Hey Jarvis」') : text('Ready', '就緒')}</span>{chat.busy && <button className="text-button" onClick={() => dispatch({ type: 'open', view: 'chat', id: `task:${chat.runningSessionId}`, sessionId: chat.runningSessionId!, title: 'Assistant' })}>{text("View task", "查看工作")}</button>}<span className="grow" /><button className="text-button" onClick={() => { void reportProblem(text).catch(() => showToast(text(`Could not open your email app. Please write to ${SUPPORT_EMAIL}.`, `未能開啟電郵程式，請電郵至 ${SUPPORT_EMAIL}。`), 'error')); }}>{text('Report a problem', '回報問題')}</button><button className="text-button" onClick={() => setSearch(true)}><Command size={12} />{text("K Search", "K 搜尋")}</button></footer></main></div>
+    })}</div>{assistant && activeTab.view !== 'chat' && <div className="workspace-assistant-dock"><WorkspaceTabScope key={chat.sessionId} id={`task:${chat.sessionId}`}><AssistantPanel onClose={() => setAssistant(false)} onVoice={toggleVoice} /></WorkspaceTabScope></div>}</div><footer className="workspace-statusbar"><span className={`status-dot ${chat.busy || listening ? 'is-working' : ''}`} /><span>{listening ? text('Listening · Press ⌘⇧J to finish', '聆聽中 · 按 ⌘⇧J 完成') : chat.busy ? (activity.state === 'speaking' ? text('Reading the reply aloud · Press Esc to stop', '正在朗讀回覆 · 按 Esc 停止') : text('Assistant working · You can keep using your tools', 'AI 助理處理中 · 可繼續使用其他工具')) : awaitingWakeWord ? text('Listening for "Hey Jarvis"', '正在等候「Hey Jarvis」') : text('Ready', '就緒')}</span>{chat.busy && <button className="text-button" onClick={() => dispatch({ type: 'open', view: 'chat', id: `task:${chat.runningSessionId}`, sessionId: chat.runningSessionId!, title: 'Assistant' })}>{text("View task", "查看工作")}</button>}<span className="grow" /><button className="text-button" onClick={() => { void reportProblem(text).catch(() => showToast(text(`Could not open your email app. Please write to ${SUPPORT_EMAIL}.`, `未能開啟電郵程式，請電郵至 ${SUPPORT_EMAIL}。`), 'error')); }}>{text('Report a problem', '回報問題')}</button><button className="text-button" onClick={() => open('howto')}>{text('How to use', '使用教學')}</button><button className="text-button" onClick={() => setSearch(true)}><Command size={12} />{text("K Search", "K 搜尋")}</button></footer></main></div>
     {search && <CommandPicker onClose={() => setSearch(false)} />}<ToastContainer /><ModelPullToast /><UpdateToast /><UnencryptedNotice /><ToolApproval /><ModelDisabledNotice /><AiNotices />
     {/* Only one ConfirmDialog may be mounted at a time (it owns a single module-level slot); the settings dialog mounts its own copy while open. */}
     {!settingsOpen && <ConfirmDialog />}<SettingsDialog />

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { Orbit, Mail, CalendarDays, NotebookPen, GitPullRequest, Clock3, Plus, PanelLeftClose, Search, MessageSquare, Trash2 } from 'lucide-react';
+import { Orbit, Mail, CalendarDays, NotebookPen, GitPullRequest, Clock3, CircleHelp, Plus, PanelLeftClose, Search, MessageSquare, Trash2 } from 'lucide-react';
 import { useWorkspace } from '../workspace/WorkspaceContext';
 import { displayTabTitle, recentChats, viewName, type SavedChat, type WorkspaceView } from '../workspace/model';
 import { useChatContext } from '../hooks/ChatContext';
@@ -15,6 +15,7 @@ const destinations = [
   { view: 'notion', label: 'Notes', Icon: NotebookPen },
   { view: 'github', label: 'GitHub', Icon: GitPullRequest },
   { view: 'cron', label: 'Automations', Icon: Clock3 },
+  { view: 'howto', label: 'How to use', Icon: CircleHelp },
 ] as const;
 export default function Sidebar({ onSearch, onCollapse }: { onSearch: () => void; onCollapse: () => void }) {
   const { state, open, newTask, dispatch, forgetSession } = useWorkspace();

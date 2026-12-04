@@ -290,3 +290,22 @@
 .workspace-error .error-text { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
 .workspace-error details { flex-basis: 100%; font-size: 12px; opacity: .85; }
 .workspace-error details summary { cursor: pointer; }
+
+/* How to use (pages/HowToPage.tsx) and the Google screens under GoogleConnectSteps. */
+.howto-page { max-width:880px; margin:0 auto; padding:28px 32px 48px; color:var(--text-primary); }
+.howto-page header h1 { font-size:24px; font-weight:600; margin:0 0 8px; }
+.howto-page header p, .howto-page section > p { color:var(--text-secondary); line-height:1.7; font-size:13px; margin:0 0 16px; }
+.howto-page section { border-top:1px solid var(--border-primary); margin-top:28px; padding-top:22px; }
+.howto-page h2 { font-size:17px; font-weight:600; margin:0 0 12px; }
+.howto-note { color:var(--text-muted); font-size:12px; line-height:1.6; margin-top:18px; }
+.howto-video { margin:0; }
+.howto-video video { display:block; width:100%; height:auto; aspect-ratio:16 / 9; border-radius:10px; border:1px solid var(--border-primary); background:#000; }
+.howto-video figcaption { margin-top:8px; font-size:13px; font-weight:550; }
+.howto-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr)); gap:22px; }
+.howto-google-steps { list-style:none; padding:0; margin:0; }
+.howto-google-steps li { margin:0 0 20px; }
+.howto-google-steps p { margin:0 0 8px; font-size:13px; line-height:1.6; color:var(--text-primary); }
+.howto-google-steps img { display:block; width:100%; max-width:640px; height:auto; border-radius:8px; border:1px solid var(--border-primary); }
+.howto-screens-toggle { margin:6px 0 4px; font-size:13px; }
+.howto-screens-toggle summary { cursor:pointer; color:var(--cyan); }
+.howto-screens-toggle[open] summary { margin-bottom:12px; }
