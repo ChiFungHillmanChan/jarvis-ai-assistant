@@ -123,9 +123,98 @@ pub async fn checked_for(session: &CognitoSession) -> Access {
     session.status(false).await.plan_access
 }
 
+/// What a background job is told when a signed-in account's plan cannot be
+/// known: `/me` was not reached and no paid plan was confirmed within the
+/// grace. The run is an error, so its slot stays owed and is tried again,
+/// rather than a skip that a free answer would justify.
+pub const PLAN_UNKNOWN: &str = "Could not confirm the JARVIS plan: the JARVIS server could not be reached";
+
+/// The access for a background job: like [`checked`], but `Err(PLAN_UNKNOWN)`
+/// when the account is signed in and its plan could not be read.
+pub async fn checked_for_job() -> Result<Access, String> {
+    #[cfg(test)]
+    {
+        tests::current_for_job()
+    }
+    #[cfg(not(test))]
+    {
+        match SESSION.get() {
+            Some(session) => job_access(session).await,
+            None => Ok(Access::Open),
+        }
+    }
+}
+
+pub async fn job_access(session: &CognitoSession) -> Result<Access, String> {
+    if !session.available() {
+        return Ok(Access::Open);
+    }
+    let status = session.status(false).await;
+    if status.signed_in && status.plan_checked == crate::auth::cognito::PlanChecked::NotChecked {
+        return Err(PLAN_UNKNOWN.to_string());
+    }
+    Ok(status.plan_access)
+}
+
 /// The first line of every Pro-only command.
 pub async fn require_pro() -> Result<(), String> {
     require(checked().await)
+}
+
+/// What an account without Pro has stored that is now paused, for the notice
+/// shown once after the update that introduced Pro: the integrations still
+/// connected, the user's own active automations, and the extra mailboxes.
+/// Nothing here is deleted; it all resumes on upgrade.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Paused {
+    pub integrations: Vec<&'static str>,
+    pub automations: usize,
+    pub mailboxes: usize,
+}
+
+impl Paused {
+    pub fn any(&self) -> bool {
+        !self.integrations.is_empty() || self.automations > 0 || self.mailboxes > 0
+    }
+}
+
+/// Read from this Mac only: the database, and the Keychain for the stored
+/// Notion and GitHub connections. Nothing is asked of Notion, GitHub,
+/// Obsidian or Google. Empty for an account that has Pro or a build without
+/// accounts.
+pub fn paused(db: &crate::db::Database) -> Result<Paused, String> {
+    if known().has_pro() {
+        return Ok(Paused::default());
+    }
+    let integrations = [
+        ("Notion", crate::integrations::notion_mcp::stored(db)),
+        ("GitHub", crate::integrations::github_auth::stored()),
+        ("Obsidian", !matches!(crate::integrations::obsidian::connection(db), Ok(crate::integrations::obsidian::Connection::Disconnected))),
+    ];
+    paused_with(db, integrations.iter().filter(|(_, stored)| *stored).map(|(name, _)| *name).collect())
+}
+
+fn paused_with(db: &crate::db::Database, integrations: Vec<&'static str>) -> Result<Paused, String> {
+    let automations = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT id, action_type FROM cron_jobs WHERE status = 'active'").map_err(|e| e.to_string())?;
+        let jobs = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut mine = 0;
+        for (id, action) in jobs {
+            if crate::scheduler::jobs::is_users_job(&conn, id, &action)? {
+                mine += 1;
+            }
+        }
+        mine
+    };
+    let mut accounts = crate::mail::store::list_accounts(db)?;
+    crate::mail::additional::mark_extra(db, &mut accounts)?;
+    let mailboxes = accounts.iter().filter(|a| a.connected && a.extra).count();
+    Ok(Paused { integrations, automations, mailboxes })
 }
 
 #[cfg(test)]
@@ -142,6 +231,29 @@ pub(crate) mod tests {
 
     pub(crate) fn current() -> Access {
         ACCESS.with(Cell::get)
+    }
+
+    thread_local! {
+        /// Set by [`unreachable`]: a signed-in account whose plan could not be read.
+        static UNREACHABLE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn current_for_job() -> Result<Access, String> {
+        if UNREACHABLE.with(Cell::get) { Err(PLAN_UNKNOWN.to_string()) } else { Ok(current()) }
+    }
+
+    /// `/me` unreachable with no grace, on this thread, until the guard is dropped.
+    pub(crate) struct Unreachable(bool);
+
+    impl Drop for Unreachable {
+        fn drop(&mut self) {
+            UNREACHABLE.with(|flag| flag.set(self.0));
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn unreachable() -> Unreachable {
+        Unreachable(UNREACHABLE.with(|flag| flag.replace(true)))
     }
 
     /// The access on this thread until the guard is dropped.
@@ -224,6 +336,34 @@ pub(crate) mod tests {
         // A blank token or key removes a saved one, which is always allowed.
         assert!(body(files[0].1, "save_notion_token").contains("if !token.trim().is_empty() { crate::plan::require_pro().await?; }"));
         assert!(body(files[2].1, "save_obsidian_key").contains("if !key.trim().is_empty() { crate::plan::require_pro().await?; }"));
+    }
+
+    /// The post-update notice counts only what is the user's and paused:
+    /// built-in jobs and a single mailbox are free and never counted, and
+    /// an account with Pro has nothing paused.
+    #[test]
+    fn paused_counts_the_users_automations_and_extra_mailboxes_only() {
+        let db = crate::db::test_database();
+        let _free = set(Access::Free);
+        assert_eq!(paused_with(&db, vec![]).unwrap(), Paused::default(), "the seeded built-in jobs are not the user's");
+        assert!(!paused_with(&db, vec![]).unwrap().any());
+
+        crate::mail::store::upsert_account(&db, "a", "one@example.com", true).unwrap();
+        assert_eq!(paused_with(&db, vec![]).unwrap().mailboxes, 0, "one mailbox is free");
+        crate::mail::store::upsert_account(&db, "b", "two@example.com", true).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("INSERT INTO cron_jobs (name, schedule, action_type, status) VALUES ('Mine', '0 0 9 * * *', 'calendar_sync', 'active')", []).unwrap();
+            conn.execute("INSERT INTO cron_jobs (name, schedule, action_type, status) VALUES ('Mine paused', '0 0 9 * * *', 'calendar_sync', 'paused')", []).unwrap();
+        }
+        let paused = paused_with(&db, vec!["Notion"]).unwrap();
+        assert_eq!(paused, Paused { integrations: vec!["Notion"], automations: 1, mailboxes: 1 });
+        assert!(paused.any());
+        let names = serde_json::to_value(&paused).unwrap();
+        assert_eq!(names, serde_json::json!({ "integrations": ["Notion"], "automations": 1, "mailboxes": 1 }));
+
+        let _pro = set(Access::Pro);
+        assert_eq!(super::paused(&db).unwrap(), Paused::default());
     }
 
     #[tokio::test]

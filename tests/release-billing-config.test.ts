@@ -65,25 +65,48 @@ test('an accounts build needs the three account settings and the JARVIS AI addre
  * leaves in the environment for the build, and which mode it announced. The
  * dev .env can hold every value, so each run starts with all of them set.
  */
-function releaseMode(flags: Record<string, string>, held: Record<string, string> = { ...accounts, JARVIS_ACCOUNTS_ONLY: '1' }) {
+function releaseMode(flags: Record<string, string>, held: Record<string, string> = { ...accounts, JARVIS_ACCOUNTS_ONLY: '1' }, version = '1.0.0') {
   const script = readFileSync(new URL('../scripts/release.sh', import.meta.url), 'utf8');
   const block = script.slice(script.indexOf('RELEASE_MODES=0'), script.indexOf('echo "==> 0/10'));
   assert.ok(block.includes('JARVIS_RELEASE_ACCOUNTS'), 'the mode block was found');
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\nenv | { grep '^JARVIS_' || true; } | sort`], {
+  const run = spawnSync('bash', ['-c', `set -euo pipefail\nVERSION="$RELEASE_VERSION"\n${block}\nenv | { grep '^JARVIS_' || true; } | sort`], {
     cwd: new URL('..', import.meta.url), encoding: 'utf8',
-    env: { PATH: process.env.PATH ?? '', ...held, ...flags },
+    env: { PATH: process.env.PATH ?? '', ...held, ...flags, RELEASE_VERSION: version },
   });
   const build = Object.fromEntries(run.stdout.split('\n').filter(line => line.startsWith('JARVIS_') && !line.startsWith('JARVIS_RELEASE_')).map(line => line.split('=', 2)));
   return { status: run.status, build, said: run.stdout.split('\n').find(line => line.startsWith('==>')) ?? '', err: run.stderr, out: run.stdout };
 }
 
-test('the default release is the free build, whatever the .env holds', () => {
+test('before v1.0.1 the default release is the free build, whatever the .env holds', () => {
   for (const flags of [{}, { JARVIS_RELEASE_FREE: '1' }, { JARVIS_RELEASE_ACCOUNTS: '0' }, { JARVIS_RELEASE_ACCOUNTS: 'true' }]) {
     const { status, build, said } = releaseMode(flags);
     assert.equal(status, 0);
     assert.deepEqual(build, {}, 'no account setting, no JARVIS AI address, no accounts-only flag');
     assert.match(said, /Free build/);
   }
+});
+
+test('from v1.0.1 a free build is refused unless the operator overrides it on purpose', () => {
+  for (const version of ['1.0.1', '1.0.2', '1.1.0', '2.0.0', '1.0.1-beta.1']) {
+    for (const flags of [{}, { JARVIS_RELEASE_FREE: '1' }]) {
+      const { status, build, said, out } = releaseMode(flags, undefined, version);
+      assert.equal(status, 1, `${version} ${JSON.stringify(flags)}`);
+      assert.equal(said, '', 'no build was announced');
+      assert.deepEqual(build, {}, 'the block stopped before the build settings were printed');
+      assert.match(out, /from v1\.0\.1 JARVIS sells Pro/);
+      assert.match(out, /JARVIS_RELEASE_ACCOUNTS=1/);
+      assert.match(out, /JARVIS_RELEASE_ALLOW_FREE=1/);
+    }
+    const allowed = releaseMode({ JARVIS_RELEASE_ALLOW_FREE: '1' }, undefined, version);
+    assert.equal(allowed.status, 0, version);
+    assert.deepEqual(allowed.build, {});
+    assert.match(allowed.said, /Free build/);
+  }
+  for (const version of ['0.5.17', '1.0.0']) {
+    assert.equal(releaseMode({}, undefined, version).status, 0, version);
+  }
+  // The billing build is unchanged from v1.0.1.
+  assert.equal(releaseMode({ JARVIS_RELEASE_BILLING: '1' }, undefined, '1.0.1').status, 0);
 });
 
 test('a billing release is what it was: accounts, paywall and checkout, and no JARVIS AI', () => {
@@ -105,7 +128,7 @@ function releaseModeAtTerminal(flags: Record<string, string>, held: Record<strin
   const block = script.slice(script.indexOf('RELEASE_MODES=0'), script.indexOf('echo "==> 0/10'));
   const run = spawnSync('bash', ['-c', `(sleep 0.5; printf '%s\\n' "$TYPED"; sleep 0.5) | script -q /dev/null bash -c "$BLOCK"`], {
     cwd: new URL('..', import.meta.url), encoding: 'utf8',
-    env: { PATH: process.env.PATH ?? '', ...held, ...flags, TYPED: typed, BLOCK: `set -euo pipefail\n${block}\nenv | { grep '^JARVIS_' || true; } | sort\necho BLOCK-DONE` },
+    env: { PATH: process.env.PATH ?? '', ...held, ...flags, TYPED: typed, BLOCK: `set -euo pipefail\nVERSION=1.0.1\n${block}\nenv | { grep '^JARVIS_' || true; } | sort\necho BLOCK-DONE` },
   });
   return { ...readTerminal(run.stdout), out: run.stdout };
 }

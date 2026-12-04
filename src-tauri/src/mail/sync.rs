@@ -206,7 +206,7 @@ pub async fn connect(
     // Reconnecting a mailbox Free does not include needs Pro; asked before
     // the browser opens. A new mailbox is checked once its address is known.
     if let Some(account) = &expected {
-        if super::additional::needs_pro(db, &account.id)? {
+        if super::additional::connection_needs_pro(db, &account.email, Some(&account.id))? {
             crate::plan::require_pro().await?;
         }
     }
@@ -431,8 +431,10 @@ pub async fn sync_connected(db: &Database) -> Result<Option<(usize, Vec<String>)
     let mut saved = 0;
     let mut problems = Vec::new();
     // Without Pro only the mailbox Free includes syncs; the others are
-    // skipped quietly (not a problem to report) and keep their mail.
-    let included = if crate::plan::checked().await.has_pro() { None } else { Some(super::additional::included_mailbox(db)?) };
+    // skipped quietly (not a problem to report) and keep their mail. With one
+    // mailbox connected nothing is extra, so /me is not asked under the lock.
+    let several = super::additional::connected_count(db)? > 1;
+    let included = if !several || crate::plan::checked().await.has_pro() { None } else { Some(super::additional::included_mailbox(db)?) };
     for account in store::list_accounts(db)?.into_iter().filter(|a| a.connected) {
         if included.as_ref().is_some_and(|id| id.as_deref() != Some(account.id.as_str())) {
             continue;

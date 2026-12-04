@@ -20,6 +20,13 @@ pub async fn account_status(
     Ok(session.status(refresh.unwrap_or(false)).await)
 }
 
+/// What is paused for an account without Pro (`plan::paused`), for the
+/// one-time notice after the update. Read from this Mac only.
+#[tauri::command]
+pub fn pro_paused(db: State<'_, Arc<crate::db::Database>>) -> Result<crate::plan::Paused, String> {
+    crate::plan::paused(&db)
+}
+
 #[tauri::command]
 pub async fn account_sign_in(
     provider: Option<String>,

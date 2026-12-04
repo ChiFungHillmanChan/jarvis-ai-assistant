@@ -31,6 +31,17 @@ fn is_secret_preference(key: &str) -> bool {
     SECRET_PREFERENCE_KEYS.contains(&key)
 }
 
+/// Preferences only the app itself writes: `account_` rows hold what the
+/// JARVIS server said about the account (the saved Pro confirmation,
+/// `auth::cognito::PLAN_PREFERENCE`). The webview may not write them, or it
+/// could vouch for a plan the server never confirmed.
+fn refuse_reserved_preference(key: &str) -> Result<(), String> {
+    if key.trim().to_ascii_lowercase().starts_with("account_") {
+        return Err(format!("'{key}' is kept by the app and cannot be set."));
+    }
+    Ok(())
+}
+
 /// Replace every credential-bearing row with a boolean `<key>_configured` flag.
 fn redact_secret_preferences(values: HashMap<String, String>) -> HashMap<String, String> {
     values
@@ -65,6 +76,7 @@ pub fn update_setting(
     key: String,
     value: String,
 ) -> Result<(), String> {
+    refuse_reserved_preference(&key)?;
     {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
@@ -113,6 +125,7 @@ pub async fn set_user_preference(
     value: String,
     db: tauri::State<'_, std::sync::Arc<crate::db::Database>>,
 ) -> Result<(), String> {
+    refuse_reserved_preference(&key)?;
     let conn = db.conn.lock().map_err(|e| format!("db lock: {e}"))?;
     conn.execute(
         "INSERT INTO user_preferences (key, value) VALUES (?1, ?2)
@@ -276,6 +289,25 @@ mod tests {
             "google_refresh_token",
         ] {
             assert!(is_secret_preference(key), "{key} must be denied");
+        }
+    }
+
+    /// The webview cannot write the saved Pro confirmation (or any other
+    /// `account_` row) through either preference command, so it cannot fake
+    /// 72 hours of Pro offline.
+    #[test]
+    fn the_webview_cannot_write_the_saved_plan() {
+        for key in [crate::auth::cognito::PLAN_PREFERENCE, "account_plan_confirmation", "Account_Plan_Confirmation", " account_anything"] {
+            assert!(refuse_reserved_preference(key).is_err(), "{key}");
+        }
+        for key in ["ai_provider", "language", "google_account_email", "pro_update_notice_dismissed"] {
+            assert_eq!(refuse_reserved_preference(key), Ok(()), "{key}");
+        }
+        let code = include_str!("settings.rs");
+        for command in ["pub fn update_setting(", "pub async fn set_user_preference("] {
+            let body = code.split_once(command).unwrap().1.split_once("\n}\n").unwrap().0;
+            let gate = body.find("refuse_reserved_preference(&key)?").unwrap_or_else(|| panic!("{command} does not refuse"));
+            assert!(gate < body.find("INSERT INTO user_preferences").unwrap(), "{command} refuses before writing");
         }
     }
 

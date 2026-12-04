@@ -6,7 +6,7 @@ import './tsx.ts';
 import { createElement, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
-import { PRO_REQUIRED, hasPro, isProRequired, planAccess, proNoticeLine, proOffer, proOfferState } from '../src/lib/plan.ts';
+import { PRO_PAUSED_NOTICE_KEY, PRO_REQUIRED, hasPro, isProRequired, pausedNoticeText, planAccess, proNoticeLine, proOffer, proOfferState, showPausedNotice, type ProPaused } from '../src/lib/plan.ts';
 import type { AccountStatus } from '../src/lib/types.ts';
 import type { MailAccount } from '../src/lib/mail.ts';
 
@@ -192,4 +192,85 @@ test('with Pro the extra mailbox syncs as before and another can be added', asyn
   await until(() => page.has('Add another Google account'), 'adding is open');
   assert.ok(!page.text().includes('Paused until you upgrade'));
   assert.ok(page.text().includes('Mail and calendar'));
+});
+
+// ---- The one-time notice after the update (review S6).
+const nothing: ProPaused = { integrations: [], automations: 0, mailboxes: 0 };
+const some: ProPaused = { integrations: ['Notion', 'GitHub'], automations: 2, mailboxes: 1 };
+
+test('the paused notice is only for a free account with something paused, until dismissed', () => {
+  assert.equal(showPausedNotice('free', some, false), true);
+  assert.equal(showPausedNotice('free', nothing, false), false, 'nothing paused: nothing to say');
+  assert.equal(showPausedNotice('free', some, true), false, 'dismissed stays dismissed');
+  assert.equal(showPausedNotice('pro', some, false), false);
+  assert.equal(showPausedNotice('open', some, false), false, 'a build without accounts sells nothing');
+  assert.equal(showPausedNotice('free', null, false), false, 'not loaded yet');
+  for (const one of [{ ...nothing, integrations: ['Obsidian'] }, { ...nothing, automations: 1 }, { ...nothing, mailboxes: 1 }]) {
+    assert.equal(showPausedNotice('free', one, false), true, JSON.stringify(one));
+  }
+  assert.ok(!PRO_PAUSED_NOTICE_KEY.startsWith('account_'), 'the webview may not write account_ rows');
+});
+
+test('the paused notice says what is paused and that the data is kept, in English and written Chinese', () => {
+  const english = pausedNoticeText(some, en);
+  assert.deepEqual(english.lines, [
+    'Your Notion and GitHub connections are paused.',
+    '2 automations you created are paused.',
+    '1 additional Google mailbox has stopped syncing.',
+  ]);
+  assert.match(english.kept, /nothing was deleted/);
+  assert.match(english.kept, /HK\$148 a month/);
+  assert.deepEqual(pausedNoticeText({ integrations: ['Obsidian'], automations: 1, mailboxes: 0 }, en).lines, ['Your Obsidian connection is paused.', '1 automation you created is paused.']);
+  const chinese = pausedNoticeText(some, zh);
+  assert.deepEqual(chinese.lines, ['你的 Notion、GitHub 連接已暫停。', '你建立的 2 項自動排程已暫停。', '1 個其他 Google 郵箱已停止同步。']);
+  assert.match(chinese.kept, /沒有任何資料被刪除/);
+  for (const line of [...chinese.lines, chinese.title, chinese.kept]) assert.doesNotMatch(line, /[嘅咗喺唔]/, 'written Chinese, not colloquial');
+});
+
+const { default: ProPausedNotice } = await import('../src/components/ProPausedNotice.tsx');
+
+test('a free account with something paused sees the notice once; Not now is saved', async () => {
+  const page = show(createElement(ProPausedNotice), { account_status: status(), pro_paused: some, set_user_preference: null });
+  await until(() => page.has('Upgrade to Pro'), 'the notice shows');
+  assert.ok(page.text().includes('Some features are now part of JARVIS Pro'));
+  assert.ok(page.text().includes('nothing was deleted'));
+  page.click('Not now');
+  await until(() => !page.has('Upgrade to Pro'), 'dismissed');
+  assert.deepEqual(calls.find(call => call.command === 'set_user_preference')?.args, { key: PRO_PAUSED_NOTICE_KEY, value: 'true' });
+});
+
+test('the notice stays away once dismissed, and for Pro', async () => {
+  const dismissed = show(createElement(ProPausedNotice), { account_status: status(), pro_paused: some, get_settings: { values: { [PRO_PAUSED_NOTICE_KEY]: 'true' } } });
+  await until(() => calls.some(call => call.command === 'pro_paused'), 'asked');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.ok(!dismissed.has('Upgrade to Pro'));
+  const pro = show(createElement(ProPausedNotice), { account_status: status({ tier: 'pro' }), pro_paused: some });
+  await until(() => calls.some(call => call.command === 'account_status'), 'the plan was read');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.ok(!pro.has('Upgrade to Pro'));
+  assert.ok(!calls.some(call => call.command === 'pro_paused'), 'Pro is not asked what is paused');
+});
+
+test('the notice is in the workspace and the backend command is registered', () => {
+  assert.match(read('../src/App.tsx'), /<ProPausedNotice \/>/);
+  assert.match(read('../src-tauri/src/lib.rs'), /commands::account::pro_paused,/);
+});
+
+// ---- Review S7, the Account nav, and the plan read on focus.
+test('a sync refused for Pro shows the upgrade line, never the raw code', () => {
+  const page = read('../src/pages/EmailPage.tsx');
+  const sync = page.slice(page.indexOf('async function sync('), page.indexOf('const addNeedsPro'));
+  assert.match(sync, /const problem = isProRequired\(e\) \? proNoticeLine\("mailboxes", text\) : e;/);
+  assert.match(sync, /throw problem;/);
+  assert.match(sync, /String\(problem\)/);
+  assert.doesNotMatch(sync, /throw e;|String\(e\)/);
+});
+
+test('a build without accounts shows no Account section; the plan is read again on focus', () => {
+  const dialog = read('../src/settings/SettingsDialog.tsx');
+  assert.match(dialog, /const accountShown = accountSectionVisible\(plan\.status\);/);
+  assert.match(dialog, /navGroups\.map\(group =>/);
+  assert.match(dialog, /searchRows\(query, ROWS, locale\)\.filter\(group => group\.section !== 'account' \|\| accountShown\)/);
+  assert.doesNotMatch(dialog, /\{NAV_GROUPS\.map|NAV_GROUPS\.flat\(\)/, 'every nav list goes through navGroups');
+  assert.match(read('../src/hooks/usePlan.ts'), /window\.addEventListener\('focus', focused\)/);
 });

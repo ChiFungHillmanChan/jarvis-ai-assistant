@@ -205,6 +205,7 @@ export function installWorkspacePreview() {
       case 'account_sign_out': planSignedIn = false; jarvisAiSignedIn = false; return null;
       case 'payments_start_checkout': setTimeout(() => { planTier = 'pro'; }, 3000); return { url: 'https://checkout.example/preview', browser_opened: true, session_generation: 1, session_id: 'preview', already_subscribed: false };
       case 'payments_open_portal': return { url: 'https://billing.example/preview', browser_opened: true, session_generation: 1 };
+      case 'pro_paused': return planFlag && planTier !== 'pro' ? { integrations: ['Notion'], automations: 1, mailboxes: 1 } : { integrations: [], automations: 0, mailboxes: 0 };
       case 'get_settings': return { values: { ai_provider: 'gemini_primary', google_email: 'alex@example.com', ...saved, ...(firstRun ? { onboarding_intro_complete: 'true' } : {}) } };
       case 'update_setting': case 'set_user_preference': saved[args.key] = args.value; localStorage.setItem('jarvis-workspace-preview', JSON.stringify(saved)); return null;
       case 'get_user_preference': if (args.key in saved) return saved[args.key]; throw 'db read: Query returned no rows';

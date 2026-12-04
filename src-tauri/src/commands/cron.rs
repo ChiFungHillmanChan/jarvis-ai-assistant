@@ -66,8 +66,14 @@ pub fn get_cron_jobs(db: State<Arc<Database>>) -> Result<Vec<CronJobView>, Strin
 /// built-in jobs (mail and calendar sync, the briefing) are never asked.
 async fn require_pro_for(db: &Database, job_id: i64) -> Result<(), String> {
     let needs = {
+        use rusqlite::OptionalExtension;
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
-        needs_pro(&conn, job_id, &conn.query_row("SELECT action_type FROM cron_jobs WHERE id = ?1", [job_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?)?
+        let action = conn
+            .query_row("SELECT action_type FROM cron_jobs WHERE id = ?1", [job_id], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Automation not found".to_string())?;
+        needs_pro(&conn, job_id, &action)?
     };
     if needs { crate::plan::require_pro().await } else { Ok(()) }
 }
@@ -414,6 +420,7 @@ mod tests {
         let _pro = plan(Access::Pro);
         assert_eq!(change_cron_status(&db, &scheduler, job.id, Some("active".into())).await, Ok("active".into()));
         assert_eq!(require_pro_for(&db, job.id).await, Ok(()));
+        assert_eq!(require_pro_for(&db, 999_999).await, Err("Automation not found".into()), "not a raw SQL error");
     }
 
     /// Creating an automation asks for Pro before anything else, the AI

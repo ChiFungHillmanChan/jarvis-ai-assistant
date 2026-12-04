@@ -269,9 +269,11 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
           saved += result.saved;
           if (result.warning) notes.push(accounts.length > 1 ? `${item.email}：${result.warning}` : result.warning);
         } catch (e) {
+          // An extra mailbox without Pro: the upgrade line, never the raw code.
+          const problem = isProRequired(e) ? proNoticeLine("mailboxes", text) : e;
           // Google may have just refused this mailbox: show that on its row now.
-          if (accounts.length === 1) { setFailedId(item.id); refreshWorkspace(); throw e; }
-          notes.push(`${item.email}：${String(e)}`);
+          if (accounts.length === 1) { setFailedId(item.id); refreshWorkspace(); throw problem; }
+          notes.push(`${item.email}：${String(problem)}`);
         }
       }
       let message = text(`Saved ${saved} new emails.`, `已儲存 ${saved} 封新郵件。`);

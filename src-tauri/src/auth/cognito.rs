@@ -545,11 +545,17 @@ impl AccountStatus {
 /// server cannot be reached: 72 hours after the last answer that said so.
 pub const OFFLINE_GRACE_SECS: i64 = 72 * 60 * 60;
 /// Where builds before v1.0.1 kept the confirmation, next to the refresh
-/// token. Nothing reads it now; a sign-out still removes it.
+/// token. Nothing reads it now; it is removed once (`LEGACY_PLAN_CLEARED`).
 const PLAN_KEYCHAIN_ACCOUNT: &str = "plan_confirmation";
 /// The user_preferences row that holds the last paid plan the server
 /// confirmed, as JSON (`PlanConfirmation`).
 pub const PLAN_PREFERENCE: &str = "account_plan_confirmation";
+/// The user_preferences row that records that the Keychain copy older builds
+/// kept was removed, so the Keychain is not touched again.
+const LEGACY_PLAN_CLEARED: &str = "account_plan_keychain_cleared";
+/// How far in the future a confirmation may be dated and still count: the
+/// Mac's clock and the moment it was saved may disagree by a few minutes.
+const CLOCK_SKEW_SECS: i64 = 5 * 60;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanConfirmation {
@@ -558,11 +564,12 @@ pub struct PlanConfirmation {
 }
 
 /// The paid tier a saved confirmation still vouches for at `now`. A
-/// confirmation dated in the future (the clock moved back) vouches for nothing.
+/// confirmation dated more than five minutes in the future (the clock moved
+/// back) vouches for nothing.
 pub fn saved_plan(saved: Option<&PlanConfirmation>, now: i64) -> Option<String> {
     let saved = saved?;
     let age = now - saved.confirmed_at;
-    (matches!(saved.tier.as_str(), "pro" | "team") && (0..=OFFLINE_GRACE_SECS).contains(&age)).then(|| saved.tier.clone())
+    (matches!(saved.tier.as_str(), "pro" | "team") && (-CLOCK_SKEW_SECS..=OFFLINE_GRACE_SECS).contains(&age)).then(|| saved.tier.clone())
 }
 
 /// Where the last paid plan the server confirmed is kept: the app's database
@@ -611,8 +618,23 @@ impl PlanStore {
                 let _ = conn.execute("DELETE FROM user_preferences WHERE key = ?1", [PLAN_PREFERENCE]);
             }
         }
-        // The copy builds before v1.0.1 kept.
+    }
+
+    /// Removes the Keychain copy builds before v1.0.1 kept, once per
+    /// database: after that a row says it is done and the Keychain is left alone.
+    fn clear_legacy_keychain_once(&self) {
+        let Some(db) = &self.db else { return };
+        let Ok(conn) = db.conn.lock() else { return };
+        let done = conn.query_row("SELECT 1 FROM user_preferences WHERE key = ?1", [LEGACY_PLAN_CLEARED], |_| Ok(())).is_ok();
+        if done {
+            return;
+        }
         let _ = KeychainStore::delete(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT);
+        let _ = conn.execute(
+            "INSERT INTO user_preferences (key, value, updated_at) VALUES (?1, '1', datetime('now'))
+             ON CONFLICT(key) DO NOTHING",
+            [LEGACY_PLAN_CLEARED],
+        );
     }
 
     /// A paid answer from the server is saved for the offline rule; any other
@@ -776,6 +798,7 @@ impl CognitoSession {
     /// restart. Without this it is kept in memory only.
     pub fn with_plan_store(mut self, db: std::sync::Arc<crate::db::Database>) -> Self {
         self.plans.db = Some(db);
+        self.plans.clear_legacy_keychain_once();
         self
     }
 
@@ -1457,7 +1480,9 @@ mod tests {
         assert_eq!(saved_plan(Some(&at("pro", now)), now).as_deref(), Some("pro"));
         assert_eq!(saved_plan(Some(&at("team", now - OFFLINE_GRACE_SECS)), now).as_deref(), Some("team"));
         assert_eq!(saved_plan(Some(&at("pro", now - OFFLINE_GRACE_SECS - 1)), now), None, "older than 72 hours");
-        assert_eq!(saved_plan(Some(&at("pro", now + 60)), now), None, "dated in the future: the clock moved back");
+        assert_eq!(saved_plan(Some(&at("pro", now + 60)), now).as_deref(), Some("pro"), "a minute of clock skew is allowed");
+        assert_eq!(saved_plan(Some(&at("pro", now + CLOCK_SKEW_SECS)), now).as_deref(), Some("pro"));
+        assert_eq!(saved_plan(Some(&at("pro", now + CLOCK_SKEW_SECS + 1)), now), None, "dated further in the future: the clock moved back");
         assert_eq!(saved_plan(Some(&at("free", now)), now), None);
         assert_eq!(saved_plan(None, now), None);
     }
@@ -1544,6 +1569,24 @@ mod tests {
         session.forget_local();
         assert!(saved_row(&db).is_none(), "sign-out removes the saved plan");
         assert_eq!(session.known_access(), crate::plan::Access::Free);
+    }
+
+    /// The Keychain copy older builds kept is removed once per database, at
+    /// launch; a free answer from `/me` never touches the Keychain.
+    #[test]
+    fn the_legacy_keychain_copy_is_removed_once() {
+        let _guard = plan_guard();
+        let db = std::sync::Arc::new(crate::db::test_database());
+        KeychainStore::put(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT, "old").unwrap();
+        let session = CognitoSession::new(Some(cfg())).with_plan_store(std::sync::Arc::clone(&db));
+        assert!(KeychainStore::get(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT).is_err(), "removed at launch");
+
+        KeychainStore::put(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT, "again").unwrap();
+        session.plans.remember("free");
+        session.forget_local();
+        let _relaunch = CognitoSession::new(Some(cfg())).with_plan_store(std::sync::Arc::clone(&db));
+        assert!(KeychainStore::get(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT).is_ok(), "not touched again");
+        let _ = KeychainStore::delete(KEYCHAIN_SERVICE, PLAN_KEYCHAIN_ACCOUNT);
     }
 
     #[test]

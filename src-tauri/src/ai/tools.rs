@@ -26,6 +26,10 @@ pub const PRO_TOOLS: &[&str] = &[
     "search_notes", "read_note",
 ];
 
+/// The line the system prompt carries for an account without Pro, so the
+/// model can say where the missing integrations are instead of guessing.
+pub const PRO_INTEGRATIONS_LINE: &str = "Plan: Notion, GitHub and Obsidian are part of JARVIS Pro, which this account does not have, so their tools are not available. If the user asks for them, say they come with JARVIS Pro (Settings → Account) and that anything already connected is kept.";
+
 /// What the model is offered for a chat turn: every tool, less the Pro ones
 /// when `access` has no Pro.
 pub fn offered_tools(access: crate::plan::Access) -> Vec<Tool> {
@@ -1896,11 +1900,16 @@ pub fn build_dynamic_suffix(
     language: &str, // "en" | "yue" | "bilingual" -- used by B4
     db: &crate::db::Database,
 ) -> String {
-    let header = format!(
+    let mut header = format!(
         "Current user: {user_name}\n{time_line}\nResponse language: {language}\n{persona}",
         time_line = current_time_line(now),
         persona = super::persona::block(db, user_name),
     );
+    // Without Pro the Notion, GitHub and Obsidian tools are not offered
+    // (`offered_tools`), so the model is told why instead of guessing.
+    if !crate::plan::known().has_pro() {
+        header.push_str(&format!("\n{PRO_INTEGRATIONS_LINE}"));
+    }
     let memory_block = load_memory_block(db);
     if memory_block.is_empty() {
         header
@@ -2116,6 +2125,24 @@ mod injection_tests {
         assert!(free.iter().all(|n| all.contains(n)), "the free surface is a subset of the checked registry");
         for kept in ["read_email", "search_emails", "list_events", "create_event", "draft_email"] {
             assert!(free.iter().any(|n| n == kept), "{kept} is free");
+        }
+    }
+
+    /// Without Pro the system prompt says where Notion, GitHub and Obsidian
+    /// went; with Pro, or in a build without accounts, it says nothing.
+    #[test]
+    fn without_pro_the_prompt_says_the_integrations_are_pro() {
+        use crate::plan::Access;
+        let db = crate::db::test_database();
+        let suffix = |access| {
+            let _plan = crate::plan::tests::set(access);
+            build_dynamic_suffix("Alex", chrono::Local::now(), "en", &db)
+        };
+        let free = suffix(Access::Free);
+        assert_eq!(free.matches(PRO_INTEGRATIONS_LINE).count(), 1);
+        assert!(PRO_INTEGRATIONS_LINE.contains("Settings → Account"));
+        for access in [Access::Pro, Access::Open] {
+            assert!(!suffix(access).contains("JARVIS Pro"), "{access:?}");
         }
     }
 

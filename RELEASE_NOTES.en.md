@@ -16,3 +16,9 @@ Changes
 - The built-in background work stays free: mail sync, calendar sync, deadline reminders and the daily briefing.
 - Without Pro, the assistant does not use the Notion, GitHub and Obsidian tools.
 - If JARVIS cannot reach its server for a while, a confirmed Pro plan keeps working for 72 hours after it was last confirmed.
+- After this update, if something you set up is now paused, JARVIS says once what it is and that your data is kept.
+
+Also in v1.0.0 (if you are updating from an earlier version)
+- How to use: 11 short videos inside the app, from the sidebar, the bottom of the window or ⌘K search.
+- Mail sorting stops retrying an email after 3 charged tries, so you are not charged for it again.
+- The TypeSafe API key setting was removed; mail is no longer sent to TypeSafe.

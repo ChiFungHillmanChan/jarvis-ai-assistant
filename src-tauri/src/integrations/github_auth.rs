@@ -234,6 +234,15 @@ async fn identity_at(token: &str, user_url: &str) -> Result<String, String> {
         .map(str::to_owned)
         .ok_or_else(|| "GitHub 未提供有效的帳戶身分。".into())
 }
+/// Whether a GitHub connection is stored on this Mac, read without reaching
+/// GitHub (for the notice that says what is paused without Pro).
+pub fn stored() -> bool {
+    match read_connection(STORAGE) {
+        Ok(Some(StoredConnection::Disconnected)) | Err(_) => false,
+        Ok(Some(_)) => true,
+        Ok(None) => crate::integration_keys::resolve("github_token").is_some(),
+    }
+}
 fn read_connection(storage: Storage<'_>) -> Result<Option<StoredConnection>, String> {
     decode_connection(KeychainStore::get(storage.service, storage.account))
 }

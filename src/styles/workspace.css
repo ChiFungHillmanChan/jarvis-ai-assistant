@@ -134,6 +134,8 @@
 .tool-approval-decline:hover { background:var(--surface-hover); color:var(--text-primary); }
 /* Top right, clear of the update toast (bottom left) and the approval card (bottom right). */
 .unencrypted-notice { left:auto; right:16px; bottom:auto; top:16px; max-width:340px; }
+/* Top right, under the title bar: shown once after the Pro update (ProPausedNotice). */
+.pro-paused-notice { left:auto; right:16px; bottom:auto; top:52px; max-width:340px; }
 /* The consent card and the error card (P06), inline where the request was made. */
 .ai-card { display:flex; flex-direction:column; gap:8px; margin:8px 0; padding:12px 14px; border:1px solid rgba(0,180,255,0.45); border-radius:10px; background:var(--surface-solid); }
 .ai-card.is-error { border-color:rgba(255,100,100,0.5); }

@@ -72,6 +72,48 @@ export function proOffer(text: Text) {
   };
 }
 
+/** What an account without Pro has that is now paused (src-tauri/src/plan.rs `Paused`). */
+export interface ProPaused { integrations: string[]; automations: number; mailboxes: number }
+
+/** The preference that records the paused notice was dismissed. Not `account_`: those rows are the app's own. */
+export const PRO_PAUSED_NOTICE_KEY = 'pro_paused_notice_dismissed';
+
+/**
+ * Whether to show the one-time notice after the update that introduced Pro:
+ * only to an account without Pro (not a build without accounts) that has
+ * something now paused, and only until it is dismissed.
+ */
+export function showPausedNotice(access: PlanAccess, paused: ProPaused | null, dismissed: boolean): boolean {
+  if (access !== 'free' || dismissed || !paused) return false;
+  return paused.integrations.length > 0 || paused.automations > 0 || paused.mailboxes > 0;
+}
+
+/** The notice's title and one line per paused kind, then what is kept. */
+export function pausedNoticeText(paused: ProPaused, text: Text): { title: string; lines: string[]; kept: string } {
+  const lines: string[] = [];
+  if (paused.integrations.length) {
+    const en = paused.integrations.join(paused.integrations.length === 2 ? ' and ' : ', ');
+    const zh = paused.integrations.join('、');
+    lines.push(text(`Your ${en} connection${paused.integrations.length > 1 ? 's are' : ' is'} paused.`, `你的 ${zh} 連接已暫停。`));
+  }
+  if (paused.automations > 0) {
+    const n = paused.automations;
+    lines.push(text(`${n} automation${n > 1 ? 's' : ''} you created ${n > 1 ? 'are' : 'is'} paused.`, `你建立的 ${n} 項自動排程已暫停。`));
+  }
+  if (paused.mailboxes > 0) {
+    const n = paused.mailboxes;
+    lines.push(text(`${n} additional Google mailbox${n > 1 ? 'es' : ''} ${n > 1 ? 'have' : 'has'} stopped syncing.`, `${n} 個其他 Google 郵箱已停止同步。`));
+  }
+  return {
+    title: text('Some features are now part of JARVIS Pro', '部分功能現屬於 JARVIS Pro'),
+    lines,
+    kept: text(
+      'Your data is kept: nothing was deleted, and it all resumes when you upgrade to Pro (HK$148 a month).',
+      '你的資料會保留，沒有任何資料被刪除；升級至 Pro（每月 HK$148）後即會全部恢復。',
+    ),
+  };
+}
+
 /** The short line a locked place shows beside its "Upgrade to Pro" button. */
 export function proNoticeLine(feature: 'integrations' | 'automations' | 'mailboxes', text: Text): string {
   switch (feature) {

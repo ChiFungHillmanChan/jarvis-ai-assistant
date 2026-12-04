@@ -1,6 +1,7 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import type { Pick } from "./ai-error.ts";
 import type { CheckoutPage, PaymentPage } from "./types";
+import type { ProPaused } from "./plan.ts";
 import type { UiLocale } from "../i18n/catalog";
 import type { MailAccount } from "./mail";
 import { beginAccountSessionChange, finishAccountSessionChange } from "./account.ts";
@@ -60,6 +61,10 @@ export async function submitBetaFeedback(input: BetaFeedbackInput): Promise<void
 // Account (Cognito). Signing in is optional; it is required for checkout.
 export async function accountStatus(refresh = false): Promise<AccountStatus> {
   return invoke("account_status", { refresh });
+}
+/** What an account without Pro has that is now paused (src-tauri/src/plan.rs `paused`). */
+export async function proPaused(): Promise<ProPaused> {
+  return invoke("pro_paused");
 }
 export async function accountSignIn(provider?: "google"): Promise<AccountStatus> {
   const revision = beginAccountSessionChange();

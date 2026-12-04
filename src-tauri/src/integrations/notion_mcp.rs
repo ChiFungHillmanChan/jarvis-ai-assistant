@@ -359,6 +359,16 @@ pub fn method(db: &Database) -> Result<Option<String>, String> {
         .map_err(|_| "無法讀取 Notion 連接設定。".into())
 }
 
+/// Whether a Notion connection is stored on this Mac, read without reaching
+/// Notion (for the notice that says what is paused without Pro).
+pub fn stored(db: &Database) -> bool {
+    match method(db).ok().flatten().as_deref() {
+        Some("mcp") => true,
+        Some("disconnected") => false,
+        _ => crate::integration_keys::resolve("notion_api_key").is_some(),
+    }
+}
+
 pub fn generation(db: &Database) -> Result<Option<String>, String> {
     use rusqlite::OptionalExtension;
     db.conn

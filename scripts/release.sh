@@ -55,6 +55,8 @@ fi
 # it the build is free whatever the .env holds (the dev .env carries sandbox
 # values), so all three are cleared and option_env! bakes none of them in.
 # JARVIS_RELEASE_FREE=1 is still accepted and means the same as leaving billing off.
+# From v1.0.1 the free build is refused unless JARVIS_RELEASE_ALLOW_FREE=1 is
+# set (see the free branch below): Pro is sold through the accounts build.
 #
 # JARVIS_RELEASE_ACCOUNTS=1 is the third mode, opt-in too: account sign-in and
 # JARVIS AI (the managed AI service, at JARVIS_AI_PROXY_URL), with no paywall
@@ -108,6 +110,18 @@ elif [ "${JARVIS_RELEASE_ACCOUNTS:-}" = "1" ]; then
   fi
   echo "==> Accounts build: account sign-in, JARVIS AI and the Pro upgrade are included; the full-app paywall is left out"
 else
+  # From v1.0.1 the app sells Pro, and a build without accounts sells nothing
+  # and holds nothing back (plan.rs Access::Open): every Pro feature would be
+  # free for everyone who updates, and nobody could subscribe or manage a
+  # subscription. So the free build is refused from v1.0.1 on, unless the
+  # operator says so on purpose with JARVIS_RELEASE_ALLOW_FREE=1.
+  if [ "${JARVIS_RELEASE_ALLOW_FREE:-}" != "1" ] && node -e 'const [major, minor, patch] = process.argv[1].split(/[-+]/)[0].split(".").map(Number); process.exit(major > 1 || (major === 1 && (minor > 0 || patch >= 1)) ? 0 : 1)' "${VERSION}"; then
+    echo "Refused: v${VERSION} would be a free build (no account sign-in), but from v1.0.1 JARVIS sells Pro."
+    echo "         A free build unlocks every Pro feature for everyone who updates, and nobody could subscribe."
+    echo "         Release with JARVIS_RELEASE_ACCOUNTS=1 instead."
+    echo "         To publish a free build anyway, set JARVIS_RELEASE_ALLOW_FREE=1. Nothing was built."
+    exit 1
+  fi
   unset JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID JARVIS_AI_PROXY_URL JARVIS_ACCOUNTS_ONLY
   echo "==> Free build: account sign-in and checkout are left out"
 fi

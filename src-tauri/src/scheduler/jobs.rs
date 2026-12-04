@@ -68,6 +68,12 @@ pub fn needs_pro(conn: &rusqlite::Connection, job_id: i64, action_type: &str) ->
     if PRO_ACTIONS.contains(&action_type) {
         return Ok(true);
     }
+    is_users_job(conn, job_id, action_type)
+}
+
+/// Whether a job is one the user created (on the Automations page), not a
+/// built-in one. A missing row is neither.
+pub fn is_users_job(conn: &rusqlite::Connection, job_id: i64, action_type: &str) -> Result<bool, String> {
     use rusqlite::OptionalExtension;
     let row: Option<(String, i64)> = conn
         .query_row(
@@ -82,15 +88,17 @@ pub fn needs_pro(conn: &rusqlite::Connection, job_id: i64, action_type: &str) ->
     Ok(!built_in)
 }
 
-/// `Some(PRO_SKIP)` when the job needs Pro and the account does not have it.
-/// The plan is asked only for a Pro-only job, so the five-minute mail sync
-/// never waits on `/me`.
+/// `Some(PRO_SKIP)` when the job needs Pro and the server said the account
+/// does not have it. The plan is asked only for a Pro-only job, so the
+/// five-minute mail sync never waits on `/me`. A signed-in account whose plan
+/// could not be read (no answer, no recent confirmation) gets
+/// `Err(plan::PLAN_UNKNOWN)`: the slot stays owed instead of being skipped.
 pub async fn pro_skip(db: &Database, job_id: i64, action_type: &str) -> Result<Option<&'static str>, String> {
     let needs = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
         needs_pro(&conn, job_id, action_type)?
     };
-    if !needs || crate::plan::checked().await.has_pro() {
+    if !needs || crate::plan::checked_for_job().await?.has_pro() {
         return Ok(None);
     }
     Ok(Some(PRO_SKIP))
@@ -767,6 +775,19 @@ mod tests {
             assert_eq!(pro_skip(&db, mine, "calendar_sync").await, Ok(None), "{access:?}");
             assert_eq!(pro_skip(&db, notion, "notion_sync").await, Ok(None), "{access:?}");
         }
+    }
+
+    /// Signed in, `/me` not reached and no paid plan confirmed in the grace:
+    /// the plan is unknown, not free. The run fails so its slot stays owed,
+    /// and is not recorded as a Pro skip. Free jobs are not affected.
+    #[tokio::test]
+    async fn an_unknown_plan_leaves_the_slot_owed_instead_of_skipping_it() {
+        let db = crate::db::test_database();
+        let mine = user_job(&db, "Weekday calendar", "calendar_sync");
+        let mail = job_id(&db, "email_sync");
+        let _offline = crate::plan::tests::unreachable();
+        assert_eq!(pro_skip(&db, mine, "calendar_sync").await, Err(crate::plan::PLAN_UNKNOWN.to_string()));
+        assert_eq!(pro_skip(&db, mail, "email_sync").await, Ok(None), "the plan is not asked for a free job");
     }
 
     /// The app's runner asks before any job's work, the briefing's included.
