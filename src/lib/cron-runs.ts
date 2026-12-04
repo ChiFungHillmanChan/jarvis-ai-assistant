@@ -73,6 +73,7 @@ const SCHEDULER_TEXT: Record<string, string> = {
   "Interrupted again on the retry; this occurrence is not retried a second time": "重新執行時再次中斷；這一次不會再重試。",
   "This automation is already running": "此自動排程正在執行中。",
   "Automation not found": "找不到此自動排程。",
+  "Skipped: needs JARVIS Pro": "已略過：需要 JARVIS Pro。此排程已保留，升級後會恢復執行。",
   "The scheduler is still starting. Try again in a moment.": "排程功能仍在啟動，請稍後再試。",
   "Already shown today": "今天已顯示過簡報。",
   "Not shown: this briefing was for an earlier day": "沒有顯示：這次簡報屬於較早的日子。",

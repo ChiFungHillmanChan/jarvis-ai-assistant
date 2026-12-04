@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useTauriCommand } from "../hooks/useTauriCommand";
 import type { NotionPageView } from "../lib/types";
 import { openUrl, syncNotion } from "../lib/commands";
+import { isProRequired, proNoticeLine } from "../lib/plan";
 import { useWorkspaceValue } from "../workspace/WorkspaceContext";
 import "./tool-pages.css";
 import { useUiLocale } from "../i18n";
@@ -13,7 +14,7 @@ export default function NotionPage() {
   const [selectedId, setSelectedId] = useWorkspaceValue<number | null>("notionPageId", null); const [syncing, setSyncing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null); const [notice, setNotice] = useState<string | null>(null);
   const selected = (data ?? []).find(page => page.id === selectedId) ?? null;
-  async function sync() { setSyncing(true); setActionError(null); try { setNotice(await syncNotion()); refetch(); } catch (e) { setActionError(String(e)); } finally { setSyncing(false); } }
+  async function sync() { setSyncing(true); setActionError(null); try { setNotice(await syncNotion()); refetch(); } catch (e) { setActionError(isProRequired(e) ? proNoticeLine("integrations", text) : String(e)); } finally { setSyncing(false); } }
   async function openSelected() { if (!selected?.url) return; setActionError(null); try { await openUrl(selected.url); } catch (e) { setActionError(String(e)); } }
   return <main className="tool-page"><header className="tool-page__header"><div><p className="tool-page__eyebrow">Notes</p><h1>{text("Notion sources", "Notion 來源")}</h1><p>{text("Browse page metadata available from your Notion connection.", "瀏覽 Notion 連接提供的頁面資料。")}</p></div><button className="tool-button" onClick={sync} disabled={syncing}>{syncing ? text("Syncing…", "同步中…") : text("Sync Notion", "同步 Notion")}</button></header>
     {(loadError || actionError || notice) && <div className={loadError || actionError ? "tool-alert tool-alert--error" : "tool-alert"} role={loadError || actionError ? "alert" : "status"}>{actionError || loadError || notice}</div>}

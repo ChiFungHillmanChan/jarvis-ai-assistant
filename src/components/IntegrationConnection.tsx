@@ -4,6 +4,8 @@ import { openUrl } from '../lib/commands';
 import type { IntegrationService } from '../lib/connections';
 import { disconnectConfirm, useIntegrationConnection } from '../hooks/useIntegrationConnection';
 import Button from '../ui/Button';
+import { usePlan } from '../hooks/usePlan';
+import { ProChip, ProNotice } from './ProUpgrade';
 import '../pages/settings-workspace.css';
 
 const names = { github: 'GitHub', notion: 'Notion', obsidian: 'Obsidian' };
@@ -13,6 +15,8 @@ export default function IntegrationConnection({ service }: { service: Integratio
   const name = names[service];
   const connection = useIntegrationConnection(service);
   const { status, checking, busy, error, setError, notice, device, refresh, connect, cancel, openService, missingClient, switchable, showConnect, ownConnect } = connection;
+  const { isPro } = usePlan();
+  const stored = !!status && status.status !== 'not_connected';
   const [clientId, setClientId] = useState('');
   async function saveClient() {
     if (await connection.saveClient(clientId)) setClientId('');
@@ -20,8 +24,9 @@ export default function IntegrationConnection({ service }: { service: Integratio
   return <section className="integration-connection" aria-label={`${name} ${text('connection', '連接')}`}>
     <div className="integration-connection__heading">
       <h3>{name}</h3>
-      <span className={`connections-status${status?.status === 'connected' ? ' is-connected' : ''}`} role="status">
-        {checking ? text('Checking…', '檢查中…') : status?.status === 'connected' ? text('Verified', '已驗證連接') : status?.status === 'configured' ? text('Saved · Unverified', '已儲存 · 尚未驗證') : status ? text('Not connected', '尚未連接') : text('Status unavailable', '未能取得狀態')}
+      {!isPro && <ProChip />}
+      <span className={`connections-status${isPro && status?.status === 'connected' ? ' is-connected' : ''}`} role="status">
+        {!isPro && stored ? text('Paused', '已暫停') : checking ? text('Checking…', '檢查中…') : status?.status === 'connected' ? text('Verified', '已驗證連接') : status?.status === 'configured' ? text('Saved · Unverified', '已儲存 · 尚未驗證') : status ? text('Not connected', '尚未連接') : text('Status unavailable', '未能取得狀態')}
       </span>
     </div>
     {status?.identity && <p className="integration-identity">{status.identity}</p>}
@@ -34,8 +39,9 @@ export default function IntegrationConnection({ service }: { service: Integratio
         : status?.method === 'rest'
           ? text('Using the Local REST API plugin. Read and write access depends on the plugin and API key. Select a local vault to switch to read-only access without a key.', '目前使用 Local REST API 外掛，讀寫權限取決於外掛及 API key。選取本機資料庫可切換至毋須密鑰的唯讀存取。')
           : text('Select an existing Obsidian vault to allow read-only access to its Markdown notes. No plugin or API key is needed. Content used in a cloud AI conversation is sent to your selected AI provider.', '選取現有 Obsidian 資料庫，允許 JARVIS 唯讀存取其中的 Markdown 筆記。毋須外掛或 API key；在雲端 AI 對話中使用的筆記內容會傳送至所選 AI 供應商。')}</p>
+    {!isPro && <ProNotice feature="integrations" paused={stored} />}
     <div className="integration-actions">
-      {showConnect && <button className="connections-primary" onClick={() => { void connect(); }} disabled={busy || missingClient}>
+      {isPro && showConnect && <button className="connections-primary" onClick={() => { void connect(); }} disabled={busy || missingClient}>
         {busy ? text('Connecting…', '處理中…') : service === 'obsidian' ? text('Select vault and allow access', '選取資料庫並允許存取') : status?.status === 'configured' && !switchable ? `${text('Reconnect', '重新連接')} ${name}` : `${text('Connect', '連接')} ${name}`}
       </button>}
       <button onClick={() => { void openService(); }}>{text('Open', '開啟')} {name}</button>

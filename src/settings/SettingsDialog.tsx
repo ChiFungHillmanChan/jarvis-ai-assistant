@@ -10,6 +10,7 @@ import { ADVANCED_SECTIONS, NAV_GROUPS, advancedGroupLabel, sectionLabel, type S
 import { ROWS, rowText, type RowMeta } from './rows';
 import { searchRows } from './search';
 import General from './sections/General';
+import Account from './sections/Account';
 import YourAi from './sections/YourAi';
 import Usage from './sections/Usage';
 import Mail from './sections/Mail';
@@ -31,6 +32,7 @@ import './settings.css';
 // without a view is a type error.
 const SECTION_VIEWS: Record<SettingsSectionId, ComponentType> = {
   general: General,
+  account: Account,
   ai: YourAi,
   usage: Usage,
   mail: Mail,

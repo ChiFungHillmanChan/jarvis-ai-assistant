@@ -10,6 +10,11 @@ pub struct MailAccount {
     pub message_count: i64,
     /// Whether JARVIS may read this account's calendar (mail::additional).
     pub calendar: bool,
+    /// A mailbox after the one Free includes (mail::additional::needs_pro):
+    /// without Pro its mail stays readable but stops syncing. Worked out
+    /// where the list is sent to the app; false elsewhere.
+    #[serde(default)]
+    pub extra: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

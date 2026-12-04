@@ -14,7 +14,7 @@ const ALL: SettingsSectionId[] = [...NAV_GROUPS.flat(), ...ADVANCED_SECTIONS];
 
 test('nav groups follow the design board and advanced has five pages', () => {
   assert.deepEqual(NAV_GROUPS, [
-    ['general', 'ai', 'usage'],
+    ['general', 'account', 'ai', 'usage'],
     ['mail', 'briefing', 'voice'],
     ['connections', 'privacy', 'setup', 'about'],
   ]);

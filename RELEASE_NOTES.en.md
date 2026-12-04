@@ -1,19 +1,18 @@
-JARVIS v1.0.0
+JARVIS v1.0.1
 
-This update adds a How to use guide inside the app, and shows Google's warning screens with screenshots before you connect Google. If you are updating from v0.5.16 or earlier, you also get JARVIS accounts and JARVIS AI from v0.5.17: an AI service that needs no API key of your own.
+This update launches JARVIS Pro. Free keeps Gmail and Calendar on one Google account, chat, voice, mail sorting, the daily briefing and your own API keys. Pro adds the integrations, Automations and more Google mailboxes.
 
 New
-- How to use: choose How to use in the sidebar, at the bottom of the window or in ⌘K search to watch 11 short videos: a 2-minute Get started, Mail sorting, Draft a reply, Follow-ups, Calendar, Voice, Daily briefing, Automations, Connections, and Usage and top-ups. The English app plays English narration and the Chinese app plays Cantonese narration, both with English and Chinese subtitles.
-- Google warning screenshots: while Google is still reviewing JARVIS, it shows "Google hasn't verified this app" before you connect your account. The Google steps in first-run setup and in Settings > Connections now have "Show me the Google screens": five screenshots that mark exactly what to press. The How to use page has the same screenshots.
-- The hint under "Connect Gmail account" in Mail now has "See the screens", which opens the screenshots.
-
-Fixes
-- Mail sorting: if an email still cannot be sorted after 3 charged tries, JARVIS stops retrying it, so you are not charged for it again. Mail shows how many emails could not be sorted, with a "Try again" button.
+- JARVIS Pro: HK$148 a month, with HK$50 of JARVIS AI usage included every month (it resets each billing period). Pro includes:
+  - Notion, GitHub and Obsidian integrations
+  - Automations: jobs that run on a schedule
+  - Additional Google mailboxes
+- New Settings > Account: sign in, see your plan, upgrade to Pro, and change or cancel it with Manage subscription. On Pro, Settings > Usage shows how much of this period's Pro allowance is left.
+- JARVIS AI top-ups (HK$50, HK$100, HK$200) stay open to everyone.
 
 Changes
-- Mail sorting now uses only the AI you chose or JARVIS AI. The TypeSafe API key setting in Settings > Advanced > Cloud providers has been removed.
-
-Privacy
-- Mail is no longer sent to TypeSafe. If you added a TypeSafe key before, JARVIS no longer reads it.
-- A how-to video streams from our content delivery server (Amazon CloudFront) only when you play it; no account, email or other data is sent. The screenshots, video posters and subtitles are built into the app.
-- What you send through JARVIS AI passes through our server in Singapore to Amazon Bedrock in Tokyo. We do not store, log or read it. See section 7 of the privacy policy.
+- The Notion, GitHub and Obsidian integrations, Automations, and a second or further Google mailbox now need Pro.
+- Everything you already connected or created is kept, never deleted. Without Pro, integrations are paused, automations are skipped, and extra mailboxes keep their synced mail readable but stop syncing. Upgrading resumes them. You can still disconnect or delete any of them.
+- The built-in background work stays free: mail sync, calendar sync, deadline reminders and the daily briefing.
+- Without Pro, the assistant does not use the Notion, GitHub and Obsidian tools.
+- If JARVIS cannot reach its server for a while, a confirmed Pro plan keeps working for 72 hours after it was last confirmed.

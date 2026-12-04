@@ -87,7 +87,8 @@ test('the dialog shows General through its own component', () => {
 test('General renders every General row, in order, by its row id', () => {
   const general = source('../src/settings/sections/General.tsx');
   const ids = ROWS.filter(r => r.section === 'general').map(r => r.id);
-  assert.ok(ids.length >= 13);
+  // The account row moved to its own section, Settings > Account.
+  assert.ok(ids.length >= 12);
   let last = -1;
   // A row is placed by row('<id>') (title, description and DOM id) or, for an
   // anchor around a reused component, by id="<id>".
@@ -112,7 +113,7 @@ test('General keeps the reply-language flag and applies the UI rule', () => {
   assert.match(general, /'language_follows_ui', 'false'/);
   assert.match(general, /'language_follows_ui', 'true'/);
   assert.match(general, /replyLanguageOnLocaleChange\(locale, next, values\)/);
-  assert.match(general, /accountSectionVisible\(/);
+  assert.doesNotMatch(general, /AccountPanel/, 'the account has its own section, Settings > Account');
   assert.match(general, /<BackgroundSettings \/>/);
 });
 
@@ -192,7 +193,7 @@ test('Sign out asks first, and the question says what it clears and keeps', () =
   // hosted logout page (auth/cognito.rs sign_out); AI keys, mail and chats stay.
   assert.match(catalog, /signOutConfirm: \['Sign out of JARVIS on this Mac\? Your browser opens to finish signing out\. Your mail, chats, settings and AI keys stay on this Mac\.', '要在此 Mac 登出 JARVIS 嗎？瀏覽器會開啟以完成登出。你的郵件、對話、設定及 AI 密鑰會保留在此 Mac。'\]/);
   const cognito = source('../src-tauri/src/auth/cognito.rs');
-  assert.match(cognito, /KeychainStore::delete\(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT\);\s*forget_plan\(\);/);
+  assert.match(cognito, /KeychainStore::delete\(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT\);\s*self\.plans\.forget\(\);/);
   assert.match(cognito, /const KEYCHAIN_SERVICE: &str = "com\.jarvis\.account";/, 'not the AI key service');
   assert.match(cognito, /open::that\(logout_url\(&cfg\)\)/);
 });

@@ -137,7 +137,7 @@ function readTerminal(out: string) {
 
 test('the announcement is found whether the answer was typed after the prompt or before it', () => {
   const prompt = "Type 'all users' to publish this build to all users: ";
-  const said = '==> Accounts build: account sign-in and JARVIS AI are included; the paywall and checkout are left out';
+  const said = '==> Accounts build: account sign-in, JARVIS AI and the Pro upgrade are included; the full-app paywall is left out';
   assert.equal(announced(`${prompt}all users\r\n${said}\r\nBLOCK-DONE\r\n`), said);
   assert.equal(announced(`all users\r\n${prompt}${said}\r\nBLOCK-DONE\r\n`), said);
   for (const refused of [`${prompt}yes\r\nNot confirmed. Nothing was built.\r\n`, `yes\r\n${prompt}Not confirmed. Nothing was built.\r\n`]) {

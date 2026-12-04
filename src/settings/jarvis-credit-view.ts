@@ -42,7 +42,7 @@ export interface Figure { key: 'balance' | 'allowance' | 'debt'; label: string; 
  * so a server without top-ups shows the allowance alone, as before. The
  * allowance is shown only when it is the limit the server stops at.
  */
-export function creditFigures(credit: JarvisAiCredit, locale: UiLocale, text: Text): Figure[] {
+export function creditFigures(credit: JarvisAiCredit, locale: UiLocale, text: Text, pro = false): Figure[] {
   const figures: Figure[] = [];
   if (credit.balance) {
     figures.push({
@@ -68,11 +68,12 @@ export function creditFigures(credit: JarvisAiCredit, locale: UiLocale, text: Te
     const some = inHkd
       ? (nothing(inHkd.left) ? text('Less than HK$0.01', '不足 HK$0.01') : hkd(inHkd.left))
       : left < 10_000 ? text('Less than US$0.01', '不足 US$0.01') : dollars(left);
+    // On Pro the allowance is the JARVIS AI usage the plan includes each month.
     figures.push({
       key: 'allowance',
-      label: text('Allowance left', '本期額度尚餘'),
+      label: pro && !trial ? text('Pro allowance left', 'Pro 本期額度尚餘') : text('Allowance left', '本期額度尚餘'),
       value: left <= 0 ? text('Used up', '已用完') : some,
-      hint: text(`${used} of ${included} used.`, `已使用 ${used}（共 ${included}）。`) + ending,
+      hint: (pro && !trial ? text('Included with Pro each month. ', 'Pro 每月包含。') : '') + text(`${used} of ${included} used.`, `已使用 ${used}（共 ${included}）。`) + ending,
     });
   }
   if (owes(credit)) {

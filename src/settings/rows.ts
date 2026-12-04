@@ -30,7 +30,6 @@ function row(
 
 export const ROWS: RowMeta[] = [
   // General
-  row('account', 'general', ['Account', '帳戶'], ['Signed in, plan, billing and sign out.', '登入狀態、方案、帳單及登出。'], ['sign in', 'sign out', 'plan', 'billing', 'subscription', 'pro']),
   row('language', 'general', ['Language', '語言'], ['The language of menus and buttons.', '選單與按鈕使用的語言。'], ['interface', 'locale', 'english', '繁體中文']),
   row('reply-language', 'general', ['JARVIS replies in', 'JARVIS 回覆語言'], ['English, written Chinese or both.', '英文、繁體書面語或雙語。'], ['response language', 'bilingual']),
   row('chinese-replies', 'general', ['Chinese replies', '中文回覆'], ['Mail, events and notes for other people always use written Chinese.', '寫給他人的郵件、活動及筆記一律使用書面語。'], ['written chinese', 'cantonese', '廣東話']),
@@ -43,6 +42,10 @@ export const ROWS: RowMeta[] = [
   row('wallpaper', 'general', ['Wallpaper mode', '桌布模式'], ['Show JARVIS as the desktop background.', '將 JARVIS 顯示為桌面背景。'], ['desktop', 'background', 'experimental']),
   row('open-at-login', 'general', ['Open at login', '登入時開啟'], undefined, ['startup', 'launch', 'boot']),
   row('keep-awake', 'general', ['Keep awake on mains power', '接駁電源時保持喚醒'], ['Stops the Mac sleeping while plugged in, so background work continues.', '接駁電源時避免 Mac 進入睡眠，讓背景工作繼續。'], ['sleep', 'caffeinate', 'power', 'battery']),
+
+  // Account (the website sends people here to cancel: "Settings → Account")
+  row('account', 'account', ['Account', '帳戶'], ['Signed in, plan, billing and sign out.', '登入狀態、方案、帳單及登出。'], ['sign in', 'sign out', 'plan', 'billing', 'subscription', 'cancel', '取消', '訂閱']),
+  row('account-pro', 'account', ['JARVIS Pro', 'JARVIS Pro'], ['HK$148 a month: Notion, GitHub and Obsidian, Automations, additional Google mailboxes and HK$50 of JARVIS AI usage.', '每月 HK$148：Notion、GitHub 及 Obsidian 整合、自動排程、加入其他 Google 郵箱，以及 HK$50 的 JARVIS AI 用量。'], ['pro', 'upgrade', 'manage subscription', 'price', '升級', '管理訂閱']),
 
   // Your AI
   row('ai-current', 'ai', ['Now using', '目前使用'], ['The AI that answers chat, mail and calendar questions.', '負責回答對話、郵件及日曆問題的 AI。'], ['provider', 'model', 'chosen']),

@@ -58,7 +58,9 @@ fi
 #
 # JARVIS_RELEASE_ACCOUNTS=1 is the third mode, opt-in too: account sign-in and
 # JARVIS AI (the managed AI service, at JARVIS_AI_PROXY_URL), with no paywall
-# gate and no checkout. JARVIS_ACCOUNTS_ONLY=1 is what tells the app so; it is
+# gate. Since v1.0.1 it sells Pro: free users keep the app and see an upgrade
+# for the Pro features (src-tauri/src/plan.rs), with checkout and "Manage
+# subscription". JARVIS_ACCOUNTS_ONLY=1 is what tells the app so; it is
 # set here and nowhere else. The other two modes clear it and the JARVIS AI
 # address, so a billing build and a free build are exactly what they were
 # before this mode existed, whatever the .env holds.
@@ -104,7 +106,7 @@ elif [ "${JARVIS_RELEASE_ACCOUNTS:-}" = "1" ]; then
     echo "Not confirmed. Nothing was built."
     exit 1
   fi
-  echo "==> Accounts build: account sign-in and JARVIS AI are included; the paywall and checkout are left out"
+  echo "==> Accounts build: account sign-in, JARVIS AI and the Pro upgrade are included; the full-app paywall is left out"
 else
   unset JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID JARVIS_AI_PROXY_URL JARVIS_ACCOUNTS_ONLY
   echo "==> Free build: account sign-in and checkout are left out"

@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useTauriCommand } from "../hooks/useTauriCommand";
 import type { GitHubItemView } from "../lib/types";
 import { openUrl, syncGitHub } from "../lib/commands";
+import { isProRequired, proNoticeLine } from "../lib/plan";
 import { useWorkspaceValue } from "../workspace/WorkspaceContext";
 import "./tool-pages.css";
 import { useUiLocale } from "../i18n";
@@ -16,7 +17,7 @@ export default function GitHubPage() {
   const [selectedId, setSelectedId] = useWorkspaceValue<number | null>("githubItemId", null);
   const [syncing, setSyncing] = useState(false); const [actionError, setActionError] = useState<string | null>(null); const [notice, setNotice] = useState<string | null>(null);
   const selected = (data ?? []).find(item => item.id === selectedId) ?? null;
-  async function sync() { setSyncing(true); setActionError(null); try { setNotice(await syncGitHub()); refetch(); } catch (e) { setActionError(String(e)); } finally { setSyncing(false); } }
+  async function sync() { setSyncing(true); setActionError(null); try { setNotice(await syncGitHub()); refetch(); } catch (e) { setActionError(isProRequired(e) ? proNoticeLine("integrations", text) : String(e)); } finally { setSyncing(false); } }
   async function openSelected() { if (!selected?.url) return; setActionError(null); try { await openUrl(selected.url); } catch (e) { setActionError(String(e)); } }
   return <main className="tool-page"><header className="tool-page__header"><div><p className="tool-page__eyebrow">GitHub</p><h1>{text("Review and issue inbox", "審查及議題收件匣")}</h1><p>{text("Assigned work and review requests from your latest sync.", "最近一次同步的指派工作及審查請求。")}</p></div><button className="tool-button" onClick={sync} disabled={syncing}>{syncing ? text("Syncing…", "同步中…") : text("Sync GitHub", "同步 GitHub")}</button></header>
     {(loadError || actionError || notice) && <div className={loadError || actionError ? "tool-alert tool-alert--error" : "tool-alert"} role={loadError || actionError ? "alert" : "status"}>{actionError || loadError || notice}</div>}

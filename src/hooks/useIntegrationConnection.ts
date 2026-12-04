@@ -7,6 +7,7 @@ import {
   obsidianSelectVault, openObsidian,
   type ConnectionStatus, type GitHubDevicePrompt, type IntegrationService,
 } from '../lib/connections';
+import { isProRequired, proNoticeLine } from '../lib/plan';
 import { cancelOperation, currentOperation, finishOperation, isCurrentOperation, startOperation, subscribeOperations, type ConnectionOperation } from '../lib/connection-operation';
 
 /** The advanced credential each service takes in Settings > Advanced > Integrations, and the status method it shows as. */
@@ -32,7 +33,11 @@ export function useIntegrationConnection(service: IntegrationService) {
   const busy = activeOperation !== null;
   const ownOperation = useRef<ConnectionOperation | null>(null);
   const [checking, setChecking] = useState(() => status === null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setErrorText] = useState<string | null>(null);
+  // The backend refuses a Pro-only step with PRO_REQUIRED; say so in words.
+  const setError: typeof setErrorText = value => setErrorText(typeof value === 'string' && isProRequired(value)
+    ? proNoticeLine('integrations', text)
+    : value);
   const [notice, setNotice] = useState<string | null>(null);
   const [device, setDevice] = useState<GitHubDevicePrompt | null>(null);
   const mounted = useRef(false);

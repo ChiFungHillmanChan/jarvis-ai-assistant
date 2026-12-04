@@ -122,6 +122,11 @@ test('the figures: the balance in the server\'s HK$, the allowance used, left an
     { key: 'balance', label: '增值餘額', value: 'HK$63.20', hint: '尚未到期的增值額度。' },
     { key: 'allowance', label: '本期額度尚餘', value: 'US$4.20', hint: '已使用 US$15.80（共 US$20.00）。2027年1月1日 重設。' },
   ]);
+  // On Pro the allowance is the usage the plan includes each month, and says so.
+  const pro = creditFigures(both, 'en', en, true)[1];
+  assert.deepEqual([pro.label, pro.hint], ['Pro allowance left', 'Included with Pro each month. US$15.80 of US$20.00 used. Resets 1 Jan 2027.']);
+  const proZh = creditFigures(both, 'zh-HK', zh, true)[1];
+  assert.deepEqual([proZh.label, proZh.hint], ['Pro 本期額度尚餘', 'Pro 每月包含。已使用 US$15.80（共 US$20.00）。2027年1月1日 重設。']);
   // Used up, and what was used past the limit: never a negative amount.
   for (const used of [20_000_000, 20_400_000]) {
     const figure = creditFigures({ ...both, allowance: { ...both.allowance!, used_usd_micros: used } }, 'en', en)[1];
@@ -428,7 +433,7 @@ test('Settings, Usage shows the JARVIS AI section first, from the server\'s figu
   assert.deepEqual(afterFailedRead(NOT_OFFERED), NOT_OFFERED, 'never read: still nothing to show');
   assert.match(section, /\} else if \(!credit\) \{\s*body = <p className="settings-usage-empty">\s*\{text\('Your JARVIS AI credit could not be read just now\.'/);
   // The figures, the buttons, what a top-up is, the purchases, the notices, the features and the two lists.
-  assert.match(section, /creditFigures\(credit, locale, text\)\.map\(/);
+  assert.match(section, /creditFigures\(credit, locale, text, plan\.access === 'pro'\)\.map\(/);
   // While a top-up is waited for, no second one can be started (its arrival would confirm the wrong one); opening the page again stays.
   assert.match(section, /TOP_UP_PACKS_HKD\.map\(pack => <Button key=\{pack\} kind="secondary" disabled=\{blocked !== null \|\| busy \|\| payment === 'waiting'\} onClick=\{\(\) => topUp\(pack\)\} onError=\{failed\}>\{text\(`Top up HK\$\$\{pack\}`, `增值 HK\$\$\{pack\}`\)\}<\/Button>\)/);
   assert.match(section, /\{page && payment !== 'confirmed' && <Button kind="quiet" onClick=\{reopen\} onError=\{failed\}>\{t\('reopenCheckout'\)\}<\/Button>\}/);

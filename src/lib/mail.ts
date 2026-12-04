@@ -1,8 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Pick } from "./ai-error.ts";
 
-/** `calendar`: JARVIS may read this account's calendar (it is then an additional Google account in Settings). */
-export interface MailAccount { id: string; email: string; connected: boolean; last_synced: string | null; next_page_token: string | null; message_count: number; calendar: boolean }
+/** `calendar`: JARVIS may read this account's calendar (it is then an additional Google account in Settings).
+ *  `extra`: a mailbox after the one Free includes; without Pro its mail stays readable but it does not sync. */
+export interface MailAccount { id: string; email: string; connected: boolean; last_synced: string | null; next_page_token: string | null; message_count: number; calendar: boolean; extra?: boolean }
 export interface MailMessage { id: number; account_id: string; account_email: string; provider_id: string; thread_id: string | null; subject: string; sender: string; snippet: string; body: string | null; is_read: boolean; is_inbox: boolean; received_at: string; attachments: MailAttachment[] | null; triage: MailTriage | null; next_due: string | null }
 /** null: synced before attachments were recorded, so unknown until a rescan. */
 export interface MailAttachment { filename: string; mime_type: string; size: number }

@@ -131,6 +131,10 @@ pub async fn obsidian_select_vault(
     app: AppHandle,
     db: State<'_, Arc<Database>>,
 ) -> Result<ObsidianConnectionStatus, String> {
+    // The Obsidian integration is Pro (crate::plan): choosing a vault and
+    // reading or writing notes ask for it; the status, opening Obsidian and
+    // disconnecting do not.
+    crate::plan::require_pro().await?;
     if PICKER_ACTIVE.swap(true, Ordering::SeqCst) {
         return Err("資料夾選擇視窗已開啟。".to_string());
     }
@@ -166,6 +170,7 @@ pub async fn search_obsidian(
     db: State<'_, Arc<Database>>,
     query: String,
 ) -> Result<Vec<ObsidianNoteView>, String> {
+    crate::plan::require_pro().await?;
     Ok(obsidian::search_connected(&db, &query)
         .await?
         .into_iter()
@@ -181,6 +186,7 @@ pub async fn get_obsidian_note(
     db: State<'_, Arc<Database>>,
     path: String,
 ) -> Result<String, String> {
+    crate::plan::require_pro().await?;
     obsidian::read_connected(&db, &path).await
 }
 
@@ -190,16 +196,20 @@ pub async fn save_obsidian_note(
     path: String,
     content: String,
 ) -> Result<(), String> {
+    crate::plan::require_pro().await?;
     obsidian::save_connected(&db, &path, &content).await
 }
 
 #[tauri::command]
 pub async fn list_obsidian_files(db: State<'_, Arc<Database>>) -> Result<Vec<String>, String> {
+    crate::plan::require_pro().await?;
     obsidian::list_connected(&db).await
 }
 
 #[tauri::command]
-pub fn save_obsidian_key(db: State<Arc<Database>>, key: String) -> Result<(), String> {
+pub async fn save_obsidian_key(db: State<'_, Arc<Database>>, key: String) -> Result<(), String> {
+    // Removing a saved key (a blank one) is always allowed.
+    if !key.trim().is_empty() { crate::plan::require_pro().await?; }
     // The secret stays in Keychain. A nonempty manual credential explicitly
     // switches to REST mode; merely clearing it does not revoke vault access.
     crate::integration_keys::store(&db, "obsidian_api_key", &key)?;

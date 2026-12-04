@@ -15,6 +15,27 @@ pub fn read_language_pref(db: &crate::db::Database) -> String {
     .unwrap_or_else(|| "en".into())
 }
 
+/// The tools that reach a Pro integration: Notion, GitHub and Obsidian
+/// (crate::plan). They are not offered to the model for an account without
+/// Pro, and refused if called anyway. This hides features; it is not the
+/// tool-surface access control (see `injection_tests`), which still covers
+/// every tool in `get_tool_definitions`.
+pub const PRO_TOOLS: &[&str] = &[
+    "search_notion", "read_notion_page", "create_notion_page",
+    "list_github_items", "create_github_issue",
+    "search_notes", "read_note",
+];
+
+/// What the model is offered for a chat turn: every tool, less the Pro ones
+/// when `access` has no Pro.
+pub fn offered_tools(access: crate::plan::Access) -> Vec<Tool> {
+    let mut tools = get_tool_definitions();
+    if !access.has_pro() {
+        tools.retain(|tool| !PRO_TOOLS.contains(&tool.name.as_str()));
+    }
+    tools
+}
+
 /// Shared tool definitions used by Gemini, OpenAI-compatible local, and legacy APIs
 pub fn get_tool_definitions() -> Vec<Tool> {
     vec![
@@ -1462,6 +1483,11 @@ pub async fn execute_tool(
     if crate::chat_session::TOOL_EXECUTION_DISABLED.try_with(|v| *v).unwrap_or(false) {
         return "Tools are disabled for this request. Return only the requested output.".into();
     }
+    // Not offered without Pro (offered_tools); a model that calls one anyway
+    // is told so, and nothing runs.
+    if PRO_TOOLS.contains(&name) && !crate::plan::known().has_pro() {
+        return format!("{name} needs JARVIS Pro. Tell the user that the Notion, GitHub and Obsidian integrations are part of Pro (Settings → Account).");
+    }
     crate::ai::cost::note_tool_call();
     crate::chat_session::TOOL_CALL_ID.scope(uuid::Uuid::new_v4().to_string(),
         crate::chat_session::TOOL_RESULT_AVAILABLE.scope(std::cell::Cell::new(false), async {
@@ -2069,6 +2095,51 @@ mod injection_tests {
                 "{allowed} is on ALLOWED_OUTBOUND but no longer exists -- drop the stale entry"
             );
         }
+    }
+
+    /// Without Pro the model is not offered the Notion, GitHub and Obsidian
+    /// tools. Hiding only narrows the surface: both offered lists are drawn
+    /// from the registry the property above checks, so the guard covers them.
+    #[test]
+    fn without_pro_the_model_is_not_offered_the_pro_tools() {
+        use crate::plan::Access;
+        let names = |access| offered_tools(access).into_iter().map(|t| t.name).collect::<Vec<_>>();
+        let all: Vec<String> = get_tool_definitions().into_iter().map(|t| t.name).collect();
+        for pro in PRO_TOOLS {
+            assert!(all.iter().any(|n| n == pro), "{pro} is not in the registry: drop it from PRO_TOOLS");
+            assert!(!names(Access::Free).iter().any(|n| n == pro), "{pro} offered without Pro");
+        }
+        assert_eq!(names(Access::Pro), all);
+        assert_eq!(names(Access::Open), all, "a build without accounts holds nothing back");
+        let free = names(Access::Free);
+        assert_eq!(free.len(), all.len() - PRO_TOOLS.len());
+        assert!(free.iter().all(|n| all.contains(n)), "the free surface is a subset of the checked registry");
+        for kept in ["read_email", "search_emails", "list_events", "create_event", "draft_email"] {
+            assert!(free.iter().any(|n| n == kept), "{kept} is free");
+        }
+    }
+
+    /// A model that calls a Pro tool anyway (an old turn's tool list, or a
+    /// guess) is refused and nothing runs.
+    #[tokio::test]
+    async fn without_pro_a_pro_tool_call_is_refused() {
+        let _free = crate::plan::tests::set(crate::plan::Access::Free);
+        let db = crate::db::test_database();
+        let auth = std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty());
+        let ledger = crate::ai::SideEffectLedger::new();
+        for name in PRO_TOOLS {
+            let reply = execute_tool(name, "{}", &db, &auth, &ledger).await;
+            assert!(reply.starts_with(&format!("{name} needs JARVIS Pro")), "{name}: {reply}");
+        }
+    }
+
+    /// Every chat turn's request is built from the offered list.
+    #[test]
+    fn the_chat_request_offers_the_plans_tools() {
+        let code = include_str!("mod.rs");
+        let body = code.split_once("fn chat_request(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(body.contains("tools: tools::offered_tools(crate::plan::known())"));
+        assert!(!body.contains("get_tool_definitions"));
     }
 
     #[test]

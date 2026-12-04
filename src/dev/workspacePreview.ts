@@ -18,7 +18,7 @@ export function installWorkspacePreview() {
   const tr = (pair: Pair) => pick(locale(), pair);
   const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
   const mailSettings = { processing_mode: 'local', local_model: 'qwen3:8b', bedrock_model: '', openai_model: '' };
-  const accounts = [{ id: 'sample-account', email: 'alex@example.com', connected: true, message_count: 4, last_synced: now.toISOString(), next_page_token: null, calendar: true }];
+  const accounts = [{ id: 'sample-account', email: 'alex@example.com', connected: true, message_count: 4, last_synced: now.toISOString() as string | null, next_page_token: null, calendar: true, extra: false }];
   const groups = [{ id: 1, name: 'Customer follow-ups', instructions: 'Summarize the decisions and follow-ups.', message_count: 2 }];
   const shift = (days: number) => shiftDay(now, days);
   // Synthetic mail with the triage shape the backend returns (mail/triage.rs).
@@ -77,6 +77,21 @@ export function installWorkspacePreview() {
     usage_by_feature: { chat: { requests: 12, billed_usd_micros: 13_080, billed_hkd: '0.10' }, mail_sort: { requests: 240, billed_usd_micros: 9_600, billed_hkd: '0.07' }, voice: { requests: 1, billed_usd_micros: 1_090, billed_hkd: '0.01' } },
     notices: [{ kind: 'expiry', at: at(-9), lot_id: 'sample-lot-0', hkd: '4.10', taken_hkd: '0.00', debt_usd_micros: 0, debt_hkd: '0.00' }],
   };
+  // Add &plan=free, &plan=pro or &plan=signed-out for an accounts build that sells Pro (v1.0.1): Settings >
+  // Account shows the offer or "Manage subscription", and the Pro places (Connections, Automations, Mail,
+  // Settings > Connections) show what is kept and paused. A second sample mailbox is added, the one Free
+  // does not include. Upgrading "opens" checkout and the plan turns Pro a few seconds later; no payment is made.
+  const planFlag = homeFlags.get('plan');
+  let planSignedIn = planFlag === 'free' || planFlag === 'pro';
+  let planTier = planFlag === 'pro' ? 'pro' : 'free';
+  const planStatus = () => ({
+    available: true, signed_in: planSignedIn, email: planSignedIn ? 'alex@example.com' : null, tier: planSignedIn ? planTier : null,
+    subscription_status: planSignedIn && planTier === 'pro' ? 'active' : null, trial_ends_at: null,
+    period_ends_at: planSignedIn && planTier === 'pro' ? at(20) : null, cancel_at_period_end: false, trial_days: 0,
+    plan_checked: planSignedIn ? 'live' : 'none', accounts_only: true, jarvis_ai: planSignedIn ? jarvisAiCredit : null,
+    plan_access: planSignedIn && planTier === 'pro' ? 'pro' : 'free',
+  });
+  if (planFlag) accounts.push({ id: 'sample-work', email: 'work@example.com', connected: true, message_count: 0, last_synced: null, next_page_token: null, calendar: true, extra: true });
   // A refused test request as the backend sends it (ai/failure.rs): its sentence in the interface language.
   const jarvisAiRefused = (code: string, en: string, zh: string) => JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { code, provider_reason: null, message: saved.ui_locale === 'zh-HK' ? zh : en } } });
   let endSignIn: (() => void) | null = null;
@@ -164,7 +179,7 @@ export function installWorkspacePreview() {
     switch (command) {
       case 'check_onboarding_status': return onboarded;
       case 'mark_onboarding_complete': onboarded = true; return null;
-      case 'account_status': return { available: false, signed_in: false, email: null, tier: null, subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false };
+      case 'account_status': if (planFlag) return planStatus(); return { available: false, signed_in: false, email: null, tier: null, subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false };
       case 'jarvis_ai_status': return { offered: jarvisAi !== null && !(jarvisAi === 'unavailable' && jarvisAiSignedIn), signed_in: jarvisAiSignedIn, in_use: currentAiValue?.provider === 'jarvis_ai', credit: jarvisAiCredit };
       case 'jarvis_ai_in_build': return jarvisAi !== null;
       case 'jarvis_ai_request_access': return { requested_at: new Date().toISOString() };
@@ -183,8 +198,13 @@ export function installWorkspacePreview() {
       case 'account_sign_in':
         // The backend ends a cancelled sign-in and one it gave up waiting for the same way.
         await new Promise<void>((done, cancelled) => { const wait = setTimeout(jarvisAi === 'unfinished' ? () => cancelled('sign_in_cancelled') : done, 2500); endSignIn = () => { clearTimeout(wait); cancelled('sign_in_cancelled'); }; }).finally(() => { endSignIn = null; });
-        jarvisAiSignedIn = true; return { available: true, signed_in: true, email: 'alex@example.com', tier: 'free', subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false, trial_days: 0, plan_checked: 'live', accounts_only: true };
+        jarvisAiSignedIn = true;
+        if (planFlag) { planSignedIn = true; return planStatus(); }
+        return { available: true, signed_in: true, email: 'alex@example.com', tier: 'free', subscription_status: null, trial_ends_at: null, period_ends_at: null, cancel_at_period_end: false, trial_days: 0, plan_checked: 'live', accounts_only: true };
       case 'account_cancel_sign_in': endSignIn?.(); return null;
+      case 'account_sign_out': planSignedIn = false; jarvisAiSignedIn = false; return null;
+      case 'payments_start_checkout': setTimeout(() => { planTier = 'pro'; }, 3000); return { url: 'https://checkout.example/preview', browser_opened: true, session_generation: 1, session_id: 'preview', already_subscribed: false };
+      case 'payments_open_portal': return { url: 'https://billing.example/preview', browser_opened: true, session_generation: 1 };
       case 'get_settings': return { values: { ai_provider: 'gemini_primary', google_email: 'alex@example.com', ...saved, ...(firstRun ? { onboarding_intro_complete: 'true' } : {}) } };
       case 'update_setting': case 'set_user_preference': saved[args.key] = args.value; localStorage.setItem('jarvis-workspace-preview', JSON.stringify(saved)); return null;
       case 'get_user_preference': if (args.key in saved) return saved[args.key]; throw 'db read: Query returned no rows';
@@ -296,7 +316,8 @@ export function installWorkspacePreview() {
       case 'create_event': { addEvent(args.summary, args.start, args.end, args.description ?? null); return 'preview-event | created'; }
       case 'get_github_items': return github;
       case 'get_notion_pages': return notes;
-      case 'get_cron_jobs': return jobs.map(localJob);
+      // The sample automations are the user's own, so Pro (scheduler::jobs::needs_pro).
+      case 'get_cron_jobs': return jobs.map(job => ({ ...localJob(job), needs_pro: true }));
       case 'get_cron_runs': return runs.filter(r => r.job_id === args.jobId).reverse();
       case 'get_upcoming_runs': return [day + 'T09:00:00Z'];
       case 'preview_custom_cron': await pause(900); return interpretSchedule(locale(), args.description);
@@ -359,7 +380,7 @@ export function installWorkspacePreview() {
       case 'get_preference': return '';
       case 'is_model_downloaded': return true;
       case 'stop_speaking': endSpeech?.(); void emit('chat-state', { state: 'idle' }); return null;
-      case 'google_accounts': return { main: { state: homeNeedsGoogle ? 'not_connected' : 'connected', name: 'Alex Chan', email: 'alex@example.com', gmail: !homeNeedsGoogle, calendar: !homeNeedsGoogle }, others: [] };
+      case 'google_accounts': return { main: { state: homeNeedsGoogle ? 'not_connected' : 'connected', name: 'Alex Chan', email: 'alex@example.com', gmail: !homeNeedsGoogle, calendar: !homeNeedsGoogle }, others: accounts.filter(a => a.extra) };
       case 'current_ai': return homeNeedsAi ? null : currentAiValue;
       // Nothing is sent or saved: the preview answers as if the test passed and keeps no key.
       case 'choose_ai': { const c = args.choice;

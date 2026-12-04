@@ -13,7 +13,7 @@ export type GateScreen = 'checking' | 'sign-in' | 'offer' | 'waiting' | 'unconfi
  * while the credit cannot be read: the same as a saved paid plan
  * (auth/cognito.rs OFFLINE_GRACE_SECS; a test keeps the two equal).
  */
-export const OFFLINE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+export const OFFLINE_GRACE_MS = 72 * 60 * 60 * 1000;
 
 /** The last read in which the account's credit passed: when, and for which account. Kept in memory only. */
 export interface CreditPass { email: string | null; at: number }

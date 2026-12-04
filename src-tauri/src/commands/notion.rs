@@ -41,13 +41,20 @@ pub fn get_notion_pages(
     Ok(pages)
 }
 
+// The Notion integration is Pro (crate::plan). Connecting and syncing ask
+// for it first; reading pages already synced, the status and disconnecting
+// do not, so a free user keeps and can remove what is stored.
+
 #[tauri::command]
 pub async fn sync_notion(db: State<'_, Arc<Database>>) -> Result<String, String> {
+    crate::plan::require_pro().await?;
     notion::sync_connected(&db).await
 }
 
 #[tauri::command]
 pub async fn save_notion_token(db: State<'_, Arc<Database>>, token: String) -> Result<(), String> {
+    // Removing a saved token (a blank one) is always allowed.
+    if !token.trim().is_empty() { crate::plan::require_pro().await?; }
     // Keychain, not user_preferences -- the row keeps only a marker.
     crate::integrations::notion_mcp::save_rest_token(&db, &token).await
 }
@@ -57,6 +64,7 @@ pub async fn notion_connect(
     _app: tauri::AppHandle,
     db: State<'_, Arc<Database>>,
 ) -> Result<crate::integrations::notion_mcp::NotionConnectionStatus, String> {
+    crate::plan::require_pro().await?;
     crate::integrations::notion_mcp::connect(&db).await
 }
 

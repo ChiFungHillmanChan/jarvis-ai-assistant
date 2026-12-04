@@ -37,6 +37,65 @@ pub fn reconcile_interrupted_runs(db: &Arc<Database>) -> Result<usize, String> {
     conn.execute(RECONCILE_INTERRUPTED_RUNS_QUERY, []).map_err(|e| e.to_string())
 }
 
+/// What a Pro-only job records for an account without Pro. The run is a
+/// completed skip, never a failure (no failure alert), and the job itself is
+/// left as it is: not deleted, not paused. It runs again after an upgrade.
+pub const PRO_SKIP: &str = "Skipped: needs JARVIS Pro";
+
+/// The jobs the app seeds itself (migrations V2, V3, V5, V21, V28, V33), by
+/// name and action. They keep the free features working in the background:
+/// mail and calendar sync, reminders, the briefing.
+const BUILT_IN_JOBS: &[(&str, &str)] = &[
+    ("Email Sync", "email_sync"),
+    ("Calendar Sync", "calendar_sync"),
+    ("Deadline Monitor", "deadline_monitor"),
+    ("Notion Sync", "notion_sync"),
+    ("GitHub Digest", "github_digest"),
+    ("Proactive Check", "proactive_check"),
+    ("Auto Archive", "auto_archive_emails"),
+    ("Mail Workspace Sync", "mail_workspace_sync"),
+    ("Daily Briefing", "daily_briefing"),
+];
+
+/// The jobs that sync a Pro integration, built in or not.
+const PRO_ACTIONS: &[&str] = &["notion_sync", "github_digest"];
+
+/// Whether a job needs Pro: the user's own automations (every row the
+/// Automations page created) and the Notion and GitHub syncs. A built-in job
+/// is the oldest row with a seeded name and action; a row the user created
+/// later with the same name is still the user's.
+pub fn needs_pro(conn: &rusqlite::Connection, job_id: i64, action_type: &str) -> Result<bool, String> {
+    if PRO_ACTIONS.contains(&action_type) {
+        return Ok(true);
+    }
+    use rusqlite::OptionalExtension;
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT j.name, (SELECT MIN(k.id) FROM cron_jobs k WHERE k.name = j.name AND k.action_type = j.action_type) FROM cron_jobs j WHERE j.id = ?1",
+            [job_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((name, oldest)) = row else { return Ok(false) };
+    let built_in = oldest == job_id && BUILT_IN_JOBS.iter().any(|(seeded, action)| *seeded == name && *action == action_type);
+    Ok(!built_in)
+}
+
+/// `Some(PRO_SKIP)` when the job needs Pro and the account does not have it.
+/// The plan is asked only for a Pro-only job, so the five-minute mail sync
+/// never waits on `/me`.
+pub async fn pro_skip(db: &Database, job_id: i64, action_type: &str) -> Result<Option<&'static str>, String> {
+    let needs = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        needs_pro(&conn, job_id, action_type)?
+    };
+    if !needs || crate::plan::checked().await.has_pro() {
+        return Ok(None);
+    }
+    Ok(Some(PRO_SKIP))
+}
+
 /// Does the work of one job. Everything around it (the `cron_runs` row, the
 /// handled slot, retention, whether the job is still active) belongs to the
 /// engine.
@@ -655,6 +714,69 @@ async fn run_auto_archive(db: &Arc<Database>, auth: &Arc<GoogleAuth>) -> Result<
 mod tests {
     use super::*;
     use rusqlite::Connection;
+    use crate::plan::{tests::set as plan, Access};
+
+    fn job_id(db: &Database, action: &str) -> i64 {
+        db.conn.lock().unwrap().query_row("SELECT MIN(id) FROM cron_jobs WHERE action_type = ?1", [action], |r| r.get(0)).unwrap()
+    }
+
+    fn user_job(db: &Database, name: &str, action: &str) -> i64 {
+        let conn = db.conn.lock().unwrap();
+        conn.execute("INSERT INTO cron_jobs (name, schedule, action_type, status) VALUES (?1, '0 0 9 * * *', ?2, 'active')", [name, action]).unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// The built-in jobs keep the free features running; the user's own
+    /// automations and the Notion and GitHub syncs are Pro.
+    #[test]
+    fn the_users_automations_and_the_pro_syncs_need_pro_and_built_in_jobs_do_not() {
+        let db = crate::db::test_database();
+        let conn_free = |id: i64, action: &str| needs_pro(&db.conn.lock().unwrap(), id, action).unwrap();
+        for action in ["email_sync", "calendar_sync", "deadline_monitor", "proactive_check", "auto_archive_emails", "mail_workspace_sync", "daily_briefing"] {
+            assert!(!conn_free(job_id(&db, action), action), "built-in {action}");
+        }
+        for action in ["notion_sync", "github_digest"] {
+            assert!(conn_free(job_id(&db, action), action), "{action} syncs a Pro integration");
+        }
+        // Created on the Automations page: Pro whatever it runs, even under a seeded name.
+        let friday = user_job(&db, "Friday mail", "email_sync");
+        let copy = user_job(&db, "Email Sync", "email_sync");
+        assert!(conn_free(friday, "email_sync") && conn_free(copy, "email_sync"));
+        assert!(!conn_free(i64::MAX, "email_sync"), "a row that is gone runs nothing");
+    }
+
+    /// The scheduler skips a Pro job for a free account as a completed run,
+    /// and leaves the job as it was: not deleted, not paused.
+    #[tokio::test]
+    async fn without_pro_the_scheduler_skips_automations_and_keeps_them() {
+        let db = crate::db::test_database();
+        let mine = user_job(&db, "Weekday calendar", "calendar_sync");
+        let notion = job_id(&db, "notion_sync");
+        let mail = job_id(&db, "email_sync");
+
+        let _free = plan(Access::Free);
+        assert_eq!(pro_skip(&db, mine, "calendar_sync").await, Ok(Some(PRO_SKIP)));
+        assert_eq!(pro_skip(&db, notion, "notion_sync").await, Ok(Some(PRO_SKIP)));
+        assert_eq!(pro_skip(&db, mail, "email_sync").await, Ok(None), "free mail sync still runs");
+        let (count, status): (i64, String) = db.conn.lock().unwrap()
+            .query_row("SELECT COUNT(*), MIN(status) FROM cron_jobs WHERE id IN (?1, ?2)", [mine, notion], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((count, status.as_str()), (2, "active"), "kept, and still active for when the account upgrades");
+
+        for access in [Access::Pro, Access::Open] {
+            let _paid = plan(access);
+            assert_eq!(pro_skip(&db, mine, "calendar_sync").await, Ok(None), "{access:?}");
+            assert_eq!(pro_skip(&db, notion, "notion_sync").await, Ok(None), "{access:?}");
+        }
+    }
+
+    /// The app's runner asks before any job's work, the briefing's included.
+    #[test]
+    fn the_app_runner_asks_the_plan_first() {
+        let code = include_str!("mod.rs");
+        let body = code.split_once("async fn run(&self, run: &Run)").unwrap().1;
+        let gate = body.find("jobs::pro_skip(").unwrap();
+        assert!(gate < body.find("self.briefing.run(").unwrap() && gate < body.find("jobs::run_action(").unwrap());
+    }
 
     /// A Calendar-only grant is the normal state now that Gmail is opt-in.
     /// The Gmail jobs skip it as a completed run: no Gmail call, no failed run

@@ -9,6 +9,7 @@ import Button from '../../ui/Button';
 import { sectionLabel } from '../sections';
 import { useSettingsDialog } from '../SettingsContext';
 import { useTestCreditRequest } from '../../hooks/useJarvisAiCredit';
+import { usePlan } from '../../hooks/usePlan';
 import { accessView, settingsMayRequest } from '../../lib/jarvis-ai-access';
 import { afterFailedRead, creditFigures, dayLabel, emptyPages, featureLines, hasMore, historyLine, loadNext, lotLine, noticeLine, rateNote, requestLine, topUpBlocked, topUpStateLine, topUpTerms, type Paged } from '../jarvis-credit-view';
 
@@ -40,6 +41,8 @@ export default function JarvisAiCredit({ id, title }: { id: string; title: strin
   const monitor = useRef<ReturnType<typeof createAccountMonitor> | null>(null);
   // Free test credit, given only when the founder approves a request.
   const ask = useTestCreditRequest();
+  // Pro includes HK$50 of JARVIS AI usage a month: its allowance is named as Pro's.
+  const plan = usePlan();
 
   // `refresh` asks the server again; without it a figure read in the last minute is shown.
   const read = (refresh = true) => jarvisAiStatus(refresh).then(next => {
@@ -137,7 +140,7 @@ export default function JarvisAiCredit({ id, title }: { id: string; title: strin
     body = <>
       <p className="ui-hint" role="status">{creditLine(credit, text)}</p>
       <div className="settings-usage-tiles">
-        {creditFigures(credit, locale, text).map(figure => (
+        {creditFigures(credit, locale, text, plan.access === 'pro').map(figure => (
           <div key={figure.key} className="settings-usage-tile">
             <div className="settings-usage-tile-label">{figure.label}</div>
             <div className="settings-usage-tile-value">{figure.value}</div>

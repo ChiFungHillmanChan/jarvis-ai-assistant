@@ -72,8 +72,12 @@ fn sync_summary(count: usize, warning: Option<&str>) -> String {
     }
 }
 
+// The GitHub integration is Pro (crate::plan). Connecting and syncing ask
+// for it first; items already synced, the status and disconnecting do not.
+
 #[tauri::command]
 pub async fn sync_github(db: State<'_, Arc<Database>>) -> Result<String, String> {
+    crate::plan::require_pro().await?;
     let fetched = crate::integrations::github_auth::sync_connected(&db).await?;
     let count = fetched.items.len();
     Ok(sync_summary(count, fetched.warning.as_deref()))
@@ -81,6 +85,7 @@ pub async fn sync_github(db: State<'_, Arc<Database>>) -> Result<String, String>
 
 #[tauri::command]
 pub async fn save_github_token(db: State<'_, Arc<Database>>, token: String) -> Result<(), String> {
+    crate::plan::require_pro().await?;
     crate::integrations::github_auth::save_manual(&db, &token).await
 }
 
@@ -88,6 +93,7 @@ pub async fn save_github_token(db: State<'_, Arc<Database>>, token: String) -> R
 pub async fn github_begin_connect(
     db: State<'_, Arc<Database>>,
 ) -> Result<crate::integrations::github_auth::DevicePrompt, String> {
+    crate::plan::require_pro().await?;
     crate::integrations::github_auth::begin(&db).await
 }
 #[tauri::command]
@@ -95,6 +101,7 @@ pub async fn github_complete_connect(
     db: State<'_, Arc<Database>>,
     flow_id: String,
 ) -> Result<crate::integrations::github_auth::ConnectionStatus, String> {
+    crate::plan::require_pro().await?;
     crate::integrations::github_auth::complete(&db, &flow_id).await
 }
 #[tauri::command]
