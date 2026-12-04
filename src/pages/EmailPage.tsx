@@ -76,9 +76,8 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
   // "Not sorted yet" lists both: mail waiting to be sorted and mail sorting gave up on.
   const unsorted = (triage?.untriaged ?? 0) + (triage?.given_up ?? 0);
   const gaveUp = gaveUpText(triage?.given_up ?? 0, t);
-  // Sorting needs the user's opt-in and something to classify with: a
-  // TypeSafe key, or the AI chosen in setup.
-  const triageReady = !!triage?.enabled && (!!triage.typesafe_key || !!triage.chosen_ai);
+  // Sorting needs the user's opt-in and the AI chosen in setup.
+  const triageReady = !!triage?.enabled && !!triage.chosen_ai;
   // Sorting is on but nothing can read the mail: say so instead of a button
   // that fails on every email.
   const noAi = !!triage?.enabled && !triageReady;
@@ -236,7 +235,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
       const result = await mail.mailTriageRun(locale === "zh-HK" ? "zh-HK" : "en");
       // Local models are free (cost_usd is null): show the tokens they used.
       // A model without a price shows its tokens too, never as free.
-      const tokens = (result.jev_input_tokens + result.luna_input_tokens + result.luna_output_tokens).toLocaleString();
+      const tokens = (result.luna_input_tokens + result.luna_output_tokens).toLocaleString();
       const usd = result.cost_usd === null ? "" : result.cost_usd < 0.01 ? "< US$0.01" : `US$${result.cost_usd.toFixed(2)}`;
       const cost = result.price_unknown
         ? (result.cost_usd === null ? text(`price unknown, ${tokens} tokens`, `價格未知，使用 ${tokens} tokens`) : text(`AI cost ${usd} plus usage with price unknown`, `AI 費用 ${usd}，另有價格未知的用量`))

@@ -56,9 +56,8 @@ test('Save reads the mail settings again just before it writes', () => {
 });
 
 test('the sorting status reuses the Mail page text', () => {
-  assert.equal(sortedByText({ typesafe_key: false, chosen_ai: null }, en), 'Choose your AI in Settings → Your AI first.');
-  assert.match(sortedByText({ typesafe_key: false, chosen_ai: 'Gemini' }, en), /^Gemini, the AI you chose/);
-  assert.match(sortedByText({ typesafe_key: true, chosen_ai: 'Gemini' }, en), /^TypeSafe Jev decides/);
+  assert.equal(sortedByText({ chosen_ai: null }, en), 'Choose your AI in Settings → Your AI first.');
+  assert.match(sortedByText({ chosen_ai: 'Gemini' }, en), /^Gemini, the AI you chose/);
 });
 
 test('the dialog shows Mail through its own component', () => {
@@ -91,10 +90,10 @@ test('Mail: sorting Switch with a Recommended badge, one Save, links to Advanced
   assert.match(code, /在進階 → 模型中選擇郵件模型/);
   assert.match(code, /openSettings\('ai'\)/);
   assert.match(code, /Settings → Advanced → Local AI/);
-  for (const field of ['local_model', 'openai_model', 'BedrockModelPicker', 'TypeSafe API key', '<select']) {
+  for (const field of ['local_model', 'openai_model', 'BedrockModelPicker', 'TypeSafe', 'Jev', '<select']) {
     assert.ok(!code.includes(field), `Mail.tsx has no ${field}`);
   }
-  assert.ok(!hook.includes('saveTypeSafeKey'), 'the TypeSafe key is saved in Advanced > Cloud providers');
+  assert.ok(!hook.includes('saveTypeSafeKey'), 'no TypeSafe key field');
 });
 
 test('a failed sorting toggle rolls back and says so in both languages', () => {

@@ -10,6 +10,10 @@ New
 Fixes
 - Mail sorting: if an email still cannot be sorted after 3 charged tries, JARVIS stops retrying it, so you are not charged for it again. Mail shows how many emails could not be sorted, with a "Try again" button.
 
+Changes
+- Mail sorting now uses only the AI you chose or JARVIS AI. The TypeSafe API key setting in Settings > Advanced > Cloud providers has been removed.
+
 Privacy
+- Mail is no longer sent to TypeSafe. If you added a TypeSafe key before, JARVIS no longer reads it.
 - A how-to video streams from our content delivery server (Amazon CloudFront) only when you play it; no account, email or other data is sent. The screenshots, video posters and subtitles are built into the app.
 - What you send through JARVIS AI passes through our server in Singapore to Amazon Bedrock in Tokyo. We do not store, log or read it. See section 7 of the privacy policy.

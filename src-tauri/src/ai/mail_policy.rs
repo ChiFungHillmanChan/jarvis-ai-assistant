@@ -15,10 +15,6 @@
 //! the chosen AI (sorting, analysis, briefings, chat context and tools) asks
 //! `check` first. Google Calendar data falls under the same Google rules, so
 //! event titles and places in the chat context and `list_events` ask it too.
-//!
-//! TypeSafe, which classifies mail when the user adds its key, is not the
-//! chosen AI and is not checked here: its privacy policy says it does not
-//! train or fine-tune models on prompts or other input.
 
 use super::bedrock::UiLanguage;
 use super::compat;
@@ -187,9 +183,9 @@ pub(crate) async fn may_send_on(db: &Database, router: &super::AiRouter) -> Resu
 
 /// Whether Gmail content may go to `provider` used on the user's own key
 /// rather than as the chosen AI: the Email page's OpenAI-key and Bedrock
-/// modes, TypeSafe sorting and the OpenAI summary in sorting. The registry's
-/// terms decide as they do for the chosen AI, so a fetched copy that tightens
-/// one of these takes effect there too (review B, I-4).
+/// modes. The registry's terms decide as they do for the chosen AI, so a
+/// fetched copy that tightens one of these takes effect there too (review B,
+/// I-4).
 pub fn may_send_to(db: &Database, provider: &str) -> Result<(), Blocked> {
     judge(db, Subject { provider: provider.to_string(), base_url: String::new() })
 }

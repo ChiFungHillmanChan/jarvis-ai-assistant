@@ -286,6 +286,7 @@ export function providerLabel(provider: string, text: Text): string {
     case 'bedrock': return 'AWS Bedrock';
     case 'jarvis_ai': return 'JARVIS AI';
     case 'minimax': return 'MiniMax';
+    // Mail sorting rows from before TypeSafe was removed.
     case 'typesafe': return 'TypeSafe';
     case 'kimi': return 'Kimi';
     case 'qwen': return 'Qwen';

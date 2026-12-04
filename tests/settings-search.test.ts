@@ -77,7 +77,7 @@ test('required rows exist', () => {
   const required = [
     'account', 'language', 'purge-cache', 'purge-backups', 'purge-models', 'purge-mail-bodies', 'purge-conversations',
     'delete-everything', 'ai-consents', 'chain-order', 'local-endpoints', 'key-gemini', 'key-claude', 'key-openai',
-    'key-typesafe', 'aws-secret-key', 'google-other-accounts', 'keep-recordings',
+    'aws-secret-key', 'google-other-accounts', 'keep-recordings',
   ];
   for (const id of required) assert.ok(ROWS_BY_ID[id], id);
 });
@@ -86,8 +86,9 @@ test('disconnect and remove find the rows that have those actions', () => {
   const ids = (q: string) => searchRows(q, ROWS, 'en').flatMap((g) => g.rows.map((r) => r.id));
   assert.ok(ids('disconnect').includes('google-other-accounts'));
   assert.ok(ids('remove').includes('google-other-accounts'));
-  assert.ok(ids('remove').includes('key-typesafe'));
-  assert.ok(searchRows('移除', ROWS, 'zh-HK').flatMap((g) => g.rows.map((r) => r.id)).includes('key-typesafe'));
+  assert.ok(ids('remove').includes('key-openai'));
+  assert.ok(searchRows('移除', ROWS, 'zh-HK').flatMap((g) => g.rows.map((r) => r.id)).includes('local-endpoints'));
+  assert.ok(!ROWS_BY_ID['key-typesafe'], 'the TypeSafe key row is gone');
   assert.ok(searchRows('中斷連接', ROWS, 'zh-HK').flatMap((g) => g.rows.map((r) => r.id)).includes('google-other-accounts'));
 });
 

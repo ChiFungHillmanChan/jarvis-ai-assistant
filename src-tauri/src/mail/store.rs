@@ -758,16 +758,16 @@ pub fn save_triage(
     message_id: i64,
     sender: &str,
     triage: &MailTriage,
-    jev_model: &str,
     luna_model: Option<&str>,
     corrects_earlier: bool,
     items: &[NewItem],
 ) -> Result<(), String> {
     let mut conn = db.conn.lock().map_err(err)?;
     let tx = conn.transaction().map_err(err)?;
+    // jev_model (NOT NULL, V27) is no longer used: new rows store ''.
     tx.execute("INSERT INTO mail_triage(message_id,category,category_confidence,needs_reply,action_required,has_date,importance,sent_by_owner,attention,summary,decided_by,jev_model,luna_model,corrects_earlier) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
       ON CONFLICT(message_id) DO UPDATE SET category=excluded.category,category_confidence=excluded.category_confidence,needs_reply=excluded.needs_reply,action_required=excluded.action_required,has_date=excluded.has_date,importance=excluded.importance,sent_by_owner=excluded.sent_by_owner,attention=excluded.attention,summary=excluded.summary,decided_by=excluded.decided_by,jev_model=excluded.jev_model,luna_model=excluded.luna_model,corrects_earlier=excluded.corrects_earlier,triaged_at=datetime('now')",
-      params![message_id,triage.category,triage.category_confidence,triage.needs_reply,triage.action_required,triage.has_date,triage.importance,triage.sent_by_owner,triage.attention,triage.summary,triage.decided_by,jev_model,luna_model,corrects_earlier]).map_err(err)?;
+      params![message_id,triage.category,triage.category_confidence,triage.needs_reply,triage.action_required,triage.has_date,triage.importance,triage.sent_by_owner,triage.attention,triage.summary,triage.decided_by,"",luna_model,corrects_earlier]).map_err(err)?;
     // Sorted: earlier failed attempts no longer matter.
     tx.execute("DELETE FROM mail_triage_failures WHERE message_id=?1", [message_id]).map_err(err)?;
     // A re-triage replaces untouched suggestions but keeps anything the user
@@ -873,7 +873,7 @@ pub fn set_auto_triage(db: &Database, enabled: bool) -> Result<(), String> {
 
 /// Counts for the sidebar. With `account_id`, they match what the message
 /// list shows for that mailbox; without it, every mailbox.
-pub fn triage_status(db: &Database, account_id: Option<&str>, typesafe_key: bool, openai_key: bool, chosen_ai: Option<String>) -> Result<MailTriageStatus, String> {
+pub fn triage_status(db: &Database, account_id: Option<&str>, openai_key: bool, chosen_ai: Option<String>) -> Result<MailTriageStatus, String> {
     let conn = db.conn.lock().map_err(err)?;
     let count = |sql: &str| -> Result<i64, String> { conn.query_row(sql, [account_id], |r| r.get(0)).map_err(err) };
     let enabled: bool = conn.query_row("SELECT auto_triage FROM mail_settings WHERE id=1", [], |r| r.get(0)).map_err(err)?;
@@ -886,7 +886,7 @@ pub fn triage_status(db: &Database, account_id: Option<&str>, typesafe_key: bool
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM mail_triage t JOIN mail_messages m ON m.id=t.message_id WHERE t.category=?1 AND (?2 IS NULL OR m.account_id=?2)", params![category, account_id], |r| r.get(0)).map_err(err)?;
         categories.push((category.to_string(), n));
     }
-    Ok(MailTriageStatus { enabled, typesafe_key, openai_key, chosen_ai, untriaged, given_up, attention, open_items, categories })
+    Ok(MailTriageStatus { enabled, openai_key, chosen_ai, untriaged, given_up, attention, open_items, categories })
 }
 
 const ITEM_SELECT: &str = "SELECT i.id,i.message_id,i.kind,i.title,i.due_date,i.due_time,i.end_time,i.location,i.evidence,i.evidence_verified,i.status,i.remind_at,i.reminded_at,i.calendar_event_id,m.subject,m.sender,i.superseded_by FROM mail_items i JOIN mail_messages m ON m.id=i.message_id";
@@ -1011,11 +1011,11 @@ mod tests {
             (1,'a','p1','Airbnb <express@airbnb.com>','2026-09-20T10:00:00Z'),
             (2,'a','p2','Airbnb <automated@airbnb.com>','2026-09-20T10:05:00Z'),
             (3,'a','p3','Other <x@other.com>','2026-09-20T10:05:00Z');").unwrap();
-        let triage = MailTriage { category: "schedule".into(), category_confidence: 0.9, needs_reply: 0.0, action_required: 0.2, has_date: 0.9, importance: 1.6, sent_by_owner: false, attention: true, summary: None, decided_by: "jev".into() };
+        let triage = MailTriage { category: "schedule".into(), category_confidence: 0.9, needs_reply: 0.0, action_required: 0.2, has_date: 0.9, importance: 1.6, sent_by_owner: false, attention: true, summary: None, decided_by: "ai".into() };
         let check_in = NewItem { kind: "event".into(), title: "Check in".into(), due_date: Some("2026-10-02".into()), due_time: Some("15:00".into()), end_time: None, location: None, evidence: String::new(), evidence_verified: true, same_as: vec![] };
-        save_triage(&db, 1, "Airbnb <express@airbnb.com>", &triage, "jev", None, false, &[check_in.clone()]).unwrap();
-        save_triage(&db, 2, "Airbnb <automated@airbnb.com>", &triage, "jev", None, false, &[check_in.clone()]).unwrap();
-        save_triage(&db, 3, "Other <x@other.com>", &triage, "jev", None, false, &[check_in]).unwrap();
+        save_triage(&db, 1, "Airbnb <express@airbnb.com>", &triage, None,false, &[check_in.clone()]).unwrap();
+        save_triage(&db, 2, "Airbnb <automated@airbnb.com>", &triage, None,false, &[check_in.clone()]).unwrap();
+        save_triage(&db, 3, "Other <x@other.com>", &triage, None,false, &[check_in]).unwrap();
         assert_eq!(list_items(&db, None, false).unwrap().len(), 2);
         // Re-triaging the first message replaces its own item, not a duplicate.
         assert_eq!(list_items(&db, Some(1), true).unwrap().len(), 1);
@@ -1025,8 +1025,8 @@ mod tests {
             (5,'a','p5','Ideation <b@hkstp.org>','2026-09-20T11:00:00Z');").unwrap();
         let session = NewItem { kind: "event".into(), title: "Mentor session".into(), due_date: Some("2026-10-02".into()), due_time: None, end_time: None, location: None, evidence: String::new(), evidence_verified: true, same_as: vec![] };
         let report = NewItem { kind: "deadline".into(), title: "Submit report".into(), ..session.clone() };
-        save_triage(&db, 4, "\"a@hkstp.org\" <a@hkstp.org>", &triage, "jev", None, false, &[session.clone()]).unwrap();
-        save_triage(&db, 5, "Ideation <b@hkstp.org>", &triage, "jev", None, false, &[report, session]).unwrap();
+        save_triage(&db, 4, "\"a@hkstp.org\" <a@hkstp.org>", &triage, None,false, &[session.clone()]).unwrap();
+        save_triage(&db, 5, "Ideation <b@hkstp.org>", &triage, None,false, &[report, session]).unwrap();
         assert_eq!(list_items(&db, Some(5), true).unwrap().len(), 1, "the repeated session merges, the report stays");
         assert_eq!(sender_domain("\"alice@corp.com\" <alice@corp.com>"), "corp.com");
     }
@@ -1053,7 +1053,7 @@ mod tests {
     }
 
     fn work_triage() -> MailTriage {
-        MailTriage { category: "work".into(), category_confidence: 0.9, needs_reply: 0.0, action_required: 0.9, has_date: 0.9, importance: 2.5, sent_by_owner: false, attention: true, summary: None, decided_by: "jev".into() }
+        MailTriage { category: "work".into(), category_confidence: 0.9, needs_reply: 0.0, action_required: 0.9, has_date: 0.9, importance: 2.5, sent_by_owner: false, attention: true, summary: None, decided_by: "ai".into() }
     }
 
     fn only_item(db: &Database, message_id: i64) -> MailItem {
@@ -1070,18 +1070,18 @@ mod tests {
     #[test]
     fn a_correction_replaces_the_date_it_changes() {
         let db = correction_db();
-        save_triage(&db, 1, AWS, &work_triage(), "jev", None, false, &[deadline("提交 Ideation 第二里程碑所需文件", "2026-09-28", &[])]).unwrap();
+        save_triage(&db, 1, AWS, &work_triage(), None,false, &[deadline("提交 Ideation 第二里程碑所需文件", "2026-09-28", &[])]).unwrap();
         let original = only_item(&db, 1).id;
         assert_eq!(known_ids(&db, 2), [original]);
-        save_triage(&db, 2, AWS, &work_triage(), "jev", None, true, &[deadline("提交第二階段金章評核材料", "2026-10-16", &[original])]).unwrap();
+        save_triage(&db, 2, AWS, &work_triage(), None,true, &[deadline("提交第二階段金章評核材料", "2026-10-16", &[original])]).unwrap();
         let corrected = only_item(&db, 2);
         let replaced = only_item(&db, 1);
         assert_eq!((replaced.status.as_str(), replaced.superseded_by), ("dismissed", Some(corrected.id)));
         assert_eq!(list_items(&db, None, false).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [corrected.id]);
-        assert_eq!(triage_status(&db, None, true, true, None).unwrap().attention, 1, "the corrected email stops asking");
+        assert_eq!(triage_status(&db, None, true, None).unwrap().attention, 1, "the corrected email stops asking");
         // The later reply restates the new date: still one follow-up.
         assert_eq!(known_ids(&db, 3), [corrected.id], "a replaced item is not offered again");
-        save_triage(&db, 3, AWS, &work_triage(), "jev", None, false, &[deadline("提交第二階段里程碑材料", "2026-10-16", &[corrected.id])]).unwrap();
+        save_triage(&db, 3, AWS, &work_triage(), None,false, &[deadline("提交第二階段里程碑材料", "2026-10-16", &[corrected.id])]).unwrap();
         assert!(list_items(&db, Some(3), true).unwrap().is_empty());
         assert_eq!(list_items(&db, None, false).unwrap().len(), 1);
         // Restoring the replaced item is final: it is not offered or replaced again.
@@ -1092,11 +1092,11 @@ mod tests {
     #[test]
     fn a_correction_triaged_before_its_original_still_wins() {
         let db = correction_db();
-        save_triage(&db, 2, AWS, &work_triage(), "jev", None, true, &[deadline("Submit", "2026-10-16", &[])]).unwrap();
+        save_triage(&db, 2, AWS, &work_triage(), None,true, &[deadline("Submit", "2026-10-16", &[])]).unwrap();
         let corrected = only_item(&db, 2).id;
         let known = known_items_from_sender(&db, 1, "aws-startups-hk@amazon.com", "2026-09-18T07:38:28Z").unwrap();
         assert!(known[0].later);
-        save_triage(&db, 1, AWS, &work_triage(), "jev", None, false, &[deadline("Submit", "2026-09-28", &[corrected])]).unwrap();
+        save_triage(&db, 1, AWS, &work_triage(), None,false, &[deadline("Submit", "2026-09-28", &[corrected])]).unwrap();
         let original = only_item(&db, 1);
         assert_eq!((original.status.as_str(), original.superseded_by), ("dismissed", Some(corrected)));
         assert_eq!(list_items(&db, None, false).unwrap().len(), 1);
@@ -1105,7 +1105,7 @@ mod tests {
         update_item(&db, original.id, "open", None).unwrap();
         db.conn.lock().unwrap().execute("UPDATE mail_items SET superseded_by=NULL WHERE id=?1", [original.id]).unwrap();
         set_item_calendar_event(&db, original.id, "evt").unwrap();
-        save_triage(&db, 1, AWS, &work_triage(), "jev", None, false, &[deadline("Submit", "2026-09-28", &[original.id, corrected])]).unwrap();
+        save_triage(&db, 1, AWS, &work_triage(), None,false, &[deadline("Submit", "2026-09-28", &[original.id, corrected])]).unwrap();
         let kept = only_item(&db, 1);
         assert_eq!((kept.id, kept.status.as_str(), kept.superseded_by), (original.id, "open", Some(corrected)));
     }
@@ -1113,9 +1113,9 @@ mod tests {
     #[test]
     fn a_new_date_without_a_stated_correction_keeps_both() {
         let db = correction_db();
-        save_triage(&db, 1, AWS, &work_triage(), "jev", None, false, &[deadline("Submit", "2026-09-28", &[])]).unwrap();
+        save_triage(&db, 1, AWS, &work_triage(), None,false, &[deadline("Submit", "2026-09-28", &[])]).unwrap();
         let original = only_item(&db, 1).id;
-        save_triage(&db, 2, AWS, &work_triage(), "jev", None, false, &[deadline("Submit", "2026-10-16", &[original])]).unwrap();
+        save_triage(&db, 2, AWS, &work_triage(), None,false, &[deadline("Submit", "2026-10-16", &[original])]).unwrap();
         assert_eq!(list_items(&db, None, false).unwrap().len(), 2);
         // An id from another sender, or from this message, is not a link.
         db.conn.lock().unwrap().execute("INSERT INTO mail_messages(id,account_id,provider_id,sender,received_at) VALUES (4,'a','p4','Someone <x@example.org>','2026-09-19T00:00:00Z')", []).unwrap();
@@ -1126,10 +1126,10 @@ mod tests {
     #[test]
     fn an_item_the_user_acted_on_stays_open_but_is_marked_changed() {
         let db = correction_db();
-        save_triage(&db, 1, AWS, &work_triage(), "jev", None, false, &[deadline("Submit", "2026-09-28", &[])]).unwrap();
+        save_triage(&db, 1, AWS, &work_triage(), None,false, &[deadline("Submit", "2026-09-28", &[])]).unwrap();
         let original = only_item(&db, 1).id;
         set_item_calendar_event(&db, original, "evt").unwrap();
-        save_triage(&db, 2, AWS, &work_triage(), "jev", None, true, &[deadline("Submit", "2026-10-16", &[original])]).unwrap();
+        save_triage(&db, 2, AWS, &work_triage(), None,true, &[deadline("Submit", "2026-10-16", &[original])]).unwrap();
         let corrected = only_item(&db, 2).id;
         let kept = only_item(&db, 1);
         assert_eq!((kept.status.as_str(), kept.superseded_by), ("open", Some(corrected)));
@@ -1138,14 +1138,14 @@ mod tests {
     #[test]
     fn re_triage_reuses_what_the_user_kept_and_still_applies_the_correction() {
         let db = correction_db();
-        save_triage(&db, 2, AWS, &work_triage(), "jev", None, true, &[deadline("Submit", "2026-10-16", &[]), deadline("Quiz", "2026-10-16", &[])]).unwrap();
+        save_triage(&db, 2, AWS, &work_triage(), None,true, &[deadline("Submit", "2026-10-16", &[]), deadline("Quiz", "2026-10-16", &[])]).unwrap();
         assert_eq!(list_items(&db, Some(2), true).unwrap().len(), 2, "two things due the same day both save");
         let in_calendar = list_items(&db, Some(2), true).unwrap()[0].id;
         set_item_calendar_event(&db, in_calendar, "evt").unwrap();
         // The original is processed later, before the correction's re-check.
-        save_triage(&db, 1, AWS, &work_triage(), "jev", None, false, &[deadline("Submit", "2026-09-28", &[])]).unwrap();
+        save_triage(&db, 1, AWS, &work_triage(), None,false, &[deadline("Submit", "2026-09-28", &[])]).unwrap();
         let original = only_item(&db, 1).id;
-        save_triage(&db, 2, AWS, &work_triage(), "jev", None, true, &[deadline("Submit again", "2026-10-16", &[original])]).unwrap();
+        save_triage(&db, 2, AWS, &work_triage(), None,true, &[deadline("Submit again", "2026-10-16", &[original])]).unwrap();
         assert_eq!(list_items(&db, Some(2), true).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [in_calendar], "no second copy of the kept item");
         assert_eq!(only_item(&db, 1).superseded_by, Some(in_calendar));
     }
@@ -1156,21 +1156,21 @@ mod tests {
         // submission in the calendar before the re-check.
         let db = correction_db();
         let items = |submit: &[i64], watch: &[i64], quiz: &[i64]| vec![deadline("Submit", "2026-10-16", submit), deadline("Watch curriculum 2", "2026-10-16", watch), deadline("Quiz", "2026-10-16", quiz)];
-        save_triage(&db, 1, AWS, &work_triage(), "jev", None, false, &[deadline("Submit", "2026-09-28", &[]), deadline("Watch curriculum 2", "2026-09-28", &[]), deadline("Quiz", "2026-09-28", &[])]).unwrap();
+        save_triage(&db, 1, AWS, &work_triage(), None,false, &[deadline("Submit", "2026-09-28", &[]), deadline("Watch curriculum 2", "2026-09-28", &[]), deadline("Quiz", "2026-09-28", &[])]).unwrap();
         let old: Vec<i64> = list_items(&db, Some(1), true).unwrap().iter().map(|i| i.id).collect();
-        save_triage(&db, 2, AWS, &work_triage(), "jev", None, true, &items(&[old[0]], &[old[1]], &[old[2]])).unwrap();
+        save_triage(&db, 2, AWS, &work_triage(), None,true, &items(&[old[0]], &[old[1]], &[old[2]])).unwrap();
         let submit = list_items(&db, Some(2), true).unwrap().into_iter().find(|i| i.title == "Submit").unwrap().id;
         set_item_calendar_event(&db, submit, "evt").unwrap();
         let received = "2026-09-18T08:21:57Z";
         let own: Vec<KnownItem> = known_items_from_sender(&db, 2, "aws-startups-hk@amazon.com", received).unwrap().into_iter().filter(|k| k.this_email).collect();
         assert_eq!(own.iter().map(|k| k.id).collect::<Vec<_>>(), [submit], "only what the user acted on is offered from this email");
         // Re-check: the model links the submission to the kept item.
-        save_triage(&db, 2, AWS, &work_triage(), "jev", None, true, &items(&[submit], &[], &[])).unwrap();
+        save_triage(&db, 2, AWS, &work_triage(), None,true, &items(&[submit], &[], &[])).unwrap();
         let titles: Vec<String> = list_items(&db, Some(2), false).unwrap().into_iter().map(|i| i.title).collect();
         assert_eq!(titles.len(), 3, "{titles:?}");
         assert_eq!(list_items(&db, None, false).unwrap().len(), 3, "the 28 Sept versions stay replaced");
         // Without a link and with three candidates, nothing is folded into the kept item.
-        save_triage(&db, 2, AWS, &work_triage(), "jev", None, true, &items(&[], &[], &[])).unwrap();
+        save_triage(&db, 2, AWS, &work_triage(), None,true, &items(&[], &[], &[])).unwrap();
         assert_eq!(list_items(&db, Some(2), false).unwrap().len(), 4, "a duplicate is better than a lost task");
     }
 
@@ -1179,14 +1179,14 @@ mod tests {
         let db = crate::db::test_database();
         upsert_account(&db, "a", "me@example.com", true).unwrap();
         db.conn.lock().unwrap().execute("INSERT INTO mail_messages(id,account_id,provider_id,sender,received_at) VALUES (1,'a','p1','x@y.com','2026-09-20T10:00:00Z')", []).unwrap();
-        let triage = MailTriage { category: "work".into(), category_confidence: 0.9, needs_reply: 0.9, action_required: 0.9, has_date: 0.0, importance: 2.5, sent_by_owner: false, attention: true, summary: None, decided_by: "jev".into() };
+        let triage = MailTriage { category: "work".into(), category_confidence: 0.9, needs_reply: 0.9, action_required: 0.9, has_date: 0.0, importance: 2.5, sent_by_owner: false, attention: true, summary: None, decided_by: "ai".into() };
         let task = NewItem { kind: "task".into(), title: "A".into(), due_date: None, due_time: None, end_time: None, location: None, evidence: String::new(), evidence_verified: true, same_as: vec![] };
-        save_triage(&db, 1, "x@y.com", &triage, "jev", None, false, &[task.clone(), NewItem { title: "B".into(), ..task }]).unwrap();
+        save_triage(&db, 1, "x@y.com", &triage, None,false, &[task.clone(), NewItem { title: "B".into(), ..task }]).unwrap();
         let items = list_items(&db, Some(1), true).unwrap();
         update_item(&db, items[0].id, "done", None).unwrap();
-        assert_eq!(triage_status(&db, None, true, true, None).unwrap().attention, 1);
+        assert_eq!(triage_status(&db, None, true, None).unwrap().attention, 1);
         update_item(&db, items[1].id, "dismissed", None).unwrap();
-        assert_eq!(triage_status(&db, None, true, true, None).unwrap().attention, 0);
+        assert_eq!(triage_status(&db, None, true, None).unwrap().attention, 0);
     }
 
     /// Mail sorting gives up on a message after MAX_PAID_ATTEMPTS paid
@@ -1200,7 +1200,7 @@ mod tests {
             (1,'a','p1','x@y.com','2026-09-20T10:00:00Z'),
             (2,'a','p2','x@y.com','2026-09-21T10:00:00Z');").unwrap();
         let picked = || untriaged_messages(&db, 100).unwrap().iter().map(|m| m.id).collect::<Vec<_>>();
-        let counts = || { let s = triage_status(&db, None, true, false, None).unwrap(); (untriaged_count(&db).unwrap(), s.untriaged, s.given_up) };
+        let counts = || { let s = triage_status(&db, None, false, None).unwrap(); (untriaged_count(&db).unwrap(), s.untriaged, s.given_up) };
 
         for _ in 1..MAX_PAID_ATTEMPTS {
             record_paid_failure(&db, 1, Some("did not reply with valid JSON")).unwrap();
@@ -1210,7 +1210,7 @@ mod tests {
         record_paid_failure(&db, 1, Some("did not reply with valid JSON")).unwrap();
         assert_eq!(picked(), [2], "not picked at the cap");
         assert_eq!(counts(), (1, 1, 1));
-        assert_eq!(triage_status(&db, Some("other"), true, false, None).unwrap().given_up, 0, "per mailbox");
+        assert_eq!(triage_status(&db, Some("other"), false, None).unwrap().given_up, 0, "per mailbox");
         // The "Not sorted yet" list still shows it: it is not sorted.
         assert_eq!(message_ids(&list_messages(&db, None, None, "", 0, Some("untriaged")).unwrap()), [2, 1]);
 
@@ -1221,8 +1221,8 @@ mod tests {
 
         // A successful save clears the count.
         record_paid_failure(&db, 2, None).unwrap();
-        let triage = MailTriage { category: "work".into(), category_confidence: 0.9, needs_reply: 0.1, action_required: 0.1, has_date: 0.0, importance: 1.0, sent_by_owner: false, attention: false, summary: None, decided_by: "jev".into() };
-        save_triage(&db, 2, "x@y.com", &triage, "jev", None, false, &[]).unwrap();
+        let triage = MailTriage { category: "work".into(), category_confidence: 0.9, needs_reply: 0.1, action_required: 0.1, has_date: 0.0, importance: 1.0, sent_by_owner: false, attention: false, summary: None, decided_by: "ai".into() };
+        save_triage(&db, 2, "x@y.com", &triage, None,false, &[]).unwrap();
         let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM mail_triage_failures", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0);
         assert_eq!(picked(), [1]);
@@ -1243,7 +1243,7 @@ mod tests {
         for _ in 0..MAX_PAID_ATTEMPTS {
             record_paid_failure(&db, 5, None).unwrap();
         }
-        assert_eq!(triage_status(&db, None, true, false, None).unwrap().given_up, 1);
+        assert_eq!(triage_status(&db, None, false, None).unwrap().given_up, 1);
         // Removing the message removes its count.
         db.conn.lock().unwrap().execute("DELETE FROM mail_messages WHERE id=5", []).unwrap();
         let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM mail_triage_failures", [], |r| r.get(0)).unwrap();

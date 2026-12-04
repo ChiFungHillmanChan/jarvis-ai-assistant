@@ -27,11 +27,6 @@ const ALLOWED: Record<string, string> = {
   // The browser preview (npm run dev without Tauri) answers commands with
   // made-up data; it is never part of the app.
   'src/dev/workspacePreview.ts|qwen3:8b': 'browser preview sample data, not shipped in the app',
-  'src/dev/workspacePreview.ts|jev': 'browser preview sample data (a decided_by value), not shipped in the app',
-  // Sorting rows record who decided ("rule", "jev" or the user): a fixed
-  // value of the mail_triage.decided_by column, not a model choice.
-  'src-tauri/src/mail/triage.rs|jev': 'the decided_by value of a sorting row, not a model id',
-  'src/lib/mail.ts|jev': 'the decided_by value of a sorting row, not a model id',
 };
 
 /**

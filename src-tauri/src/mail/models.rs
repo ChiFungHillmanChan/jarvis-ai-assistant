@@ -40,8 +40,9 @@ pub struct MailMessage {
 pub const MAIL_CATEGORIES: [&str; 7] =
     ["work", "jobs", "finance", "schedule", "account", "personal", "promotions"];
 
-/// One message's triage. The probabilities are Jev's raw answers; `attention`
-/// and `sent_by_owner` are decided in code (mail/triage.rs), not by a model.
+/// One message's triage. The probabilities come from the chosen AI's answer;
+/// `attention` and `sent_by_owner` are decided in code (mail/triage.rs), not
+/// by a model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MailTriage {
     pub category: String,
@@ -53,7 +54,8 @@ pub struct MailTriage {
     pub sent_by_owner: bool,
     pub attention: bool,
     pub summary: Option<String>,
-    /// "jev", or "luna" when gpt-6-luna overrode an uncertain category.
+    /// "ai" for mail sorted now. Rows sorted by older versions may hold
+    /// "jev" or "luna"; they are still read as they are.
     pub decided_by: String,
 }
 
@@ -84,9 +86,8 @@ pub struct MailItem {
 #[derive(Debug, Clone, Serialize)]
 pub struct MailTriageStatus {
     pub enabled: bool,
-    pub typesafe_key: bool,
     pub openai_key: bool,
-    /// Name of the AI chosen in setup, which sorts mail without TypeSafe.
+    /// Name of the AI chosen in setup, which sorts mail.
     pub chosen_ai: Option<String>,
     /// Waiting to be sorted; leaves out `given_up`.
     pub untriaged: i64,
@@ -106,7 +107,6 @@ pub struct MailTriageRun {
     pub items: usize,
     pub failed: usize,
     pub remaining: i64,
-    pub jev_input_tokens: i64,
     pub luna_input_tokens: i64,
     pub luna_output_tokens: i64,
     /// None when only a local model ran: it is free, so show the tokens.

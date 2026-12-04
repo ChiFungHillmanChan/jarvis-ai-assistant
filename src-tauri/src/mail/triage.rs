@@ -1,21 +1,16 @@
 //! Automatic triage for the mail workspace.
 //!
 //! Three layers, each doing what it is reliable at:
-//! 1. Jev (TypeSafe) answers typed questions about every message: category,
-//!    needs-reply, action-required, has-date and importance. Cheap (US$0.042
-//!    per 1M input tokens, output free) and calibrated.
-//! 2. Code applies the policy. Jev is weak at indirection, so "the mailbox
-//!    owner wrote this" is decided here from the account addresses, and a
-//!    confident "promotions" answer vetoes marketing calls to action.
-//! 3. gpt-6-luna runs only where it adds something: messages that need
-//!    attention or mention a date (summary + dated follow-ups), messages Jev
-//!    was unsure about, and CJK-heavy mail, where Jev is weaker. Code then
-//!    validates every date and checks each quoted piece of evidence against
-//!    the message text.
-//! Without a TypeSafe key, the AI chosen in setup answers Jev's questions
-//! in the same call as the extraction (`parse_combined`), so triage works
-//! with that one AI alone; the policy in `finalize` is the same either way.
-//! 4. Follow-ups are reconciled across emails: gpt-6-luna sees the sender's
+//! 1. The AI chosen in setup (JARVIS AI or the user's own key) reads each
+//!    message once, in one call: category, needs-reply, action-required,
+//!    has-date and importance (`parse_combined`), plus a summary and dated
+//!    follow-ups (`parse_luna`).
+//! 2. Code applies the policy in `finalize`. "The mailbox owner wrote this"
+//!    is decided here from the account addresses, and a confident
+//!    "promotions" answer vetoes marketing calls to action.
+//! 3. Code validates every date and checks each quoted piece of evidence
+//!    against the message text.
+//! 4. Follow-ups are reconciled across emails: the AI sees the sender's
 //!    open follow-ups and links repeats and corrections to them, and
 //!    store::save_triage keeps one current version of each. A sender's mail
 //!    is triaged oldest first, one message at a time, so a correction always
@@ -25,48 +20,14 @@
 //! text can only influence labels and suggestions the user sees.
 use super::{
     models::{MailTriage, MailTriageRun, MAIL_CATEGORIES},
-    openai::{self, Endpoint as OpenAiEndpoint},
     store::{self, NewItem, TriageInput},
 };
-use crate::{ai::{cost::Feature, Workload}, db::Database};
+use crate::{ai::cost::Feature, db::Database};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone};
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
-const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
-
-/// Where sorting sends Jev and OpenAI requests. Production callers cannot
-/// change either host; only unit tests point both at one loopback fixture,
-/// as mail/analysis.rs does.
-#[derive(Clone, Copy)]
-enum Endpoints {
-    Production,
-    #[cfg(test)]
-    Loopback(u16),
-}
-
-impl Endpoints {
-    fn jev(self) -> String {
-        match self {
-            Endpoints::Production => JEV_URL.to_string(),
-            #[cfg(test)]
-            Endpoints::Loopback(port) => format!("http://127.0.0.1:{port}/v1/systemone"),
-        }
-    }
-
-    fn openai(self) -> OpenAiEndpoint {
-        match self {
-            Endpoints::Production => OpenAiEndpoint::Production,
-            #[cfg(test)]
-            Endpoints::Loopback(port) => OpenAiEndpoint::Loopback(port),
-        }
-    }
-}
-/// Jev accuracy drops as state fills with irrelevant detail; the opening of a
-/// message carries what these questions need.
-const JEV_TEXT_CHARS: usize = 1_500;
 const LUNA_TEXT_CHARS: usize = 6_000;
 /// Messages per run. A first run on a large mailbox continues on the next.
 pub const RUN_LIMIT: usize = 100;
@@ -74,25 +35,19 @@ const CONCURRENCY: usize = 6;
 const MAX_ITEMS: usize = 5;
 
 pub struct TriageKeys {
-    /// Optional: Jev classifies when the user added a TypeSafe key.
-    pub typesafe: Option<String>,
-    /// Summaries and dates on api.openai.com, when OpenAI is the chosen AI.
-    pub openai: Option<String>,
-    pub openai_model: String,
-    /// The AI chosen in setup, for everything the keys above do not cover.
+    /// The AI chosen in setup: it sorts every message.
     pub assistant: Option<crate::ai::AiRouter>,
 }
 
+/// The classification signals `finalize` reads, from the chosen AI's answer.
 #[derive(Debug, Clone, PartialEq)]
-pub struct JevAnswers {
+pub struct Signals {
     pub category: String,
     pub category_confidence: f64,
     pub needs_reply: f64,
     pub action_required: f64,
     pub has_date: f64,
     pub importance: f64,
-    pub model: String,
-    pub input_tokens: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,64 +59,6 @@ pub struct LunaExtraction {
     /// The email says, in words code found in its text, that it corrects an
     /// earlier email. store::save_triage decides what that replaces.
     pub corrects_earlier: bool,
-}
-
-fn category_criteria() -> Value {
-    json!({
-        "work": "Correspondence about the user's own business, clients, partners, accelerator or funding programmes, or projects, written by a real person or an organisation the user works with.",
-        "jobs": "Job hunting and recruitment: job applications, recruiters, interview invitations, assessments, job-board alerts.",
-        "finance": "Money: receipts, invoices, bank or card statements, payments, refunds, subscription billing.",
-        "schedule": "Bookings and events: reservations, appointment or membership confirmations, event registrations, calendar invitations.",
-        "account": "Account and security notices: sign-in codes, password resets, security alerts, account setup or verification, service notices.",
-        "personal": "Personal life: friends, family, housing or landlord, government, police or legal matters that concern the user personally.",
-        "promotions": "Marketing, newsletters, product announcements and unsolicited sales outreach."
-    })
-}
-
-/// The typed questions. Question ids are for code; their meaning is spelled
-/// out in full because Jev never sees the ids.
-fn jev_questions() -> Value {
-    json!({
-        "category": {
-            "type": "choice",
-            "instructions": "Which category best describes `email`? Judge by what the email is about, not by its tone.",
-            "criteria": category_criteria()
-        },
-        "needs_reply": {
-            "type": "noul",
-            "instructions": "Does the sender of `email` personally expect the mailbox owner to reply, answer a question, make a decision, or send something back?",
-            "criteria": {
-                "true": "A person is waiting for the mailbox owner's answer or input.",
-                "false": "No reply is expected: automated notices, newsletters, receipts, alerts, or the mailbox owner is the sender."
-            }
-        },
-        "action_required": {
-            "type": "noul",
-            "instructions": "Does `email` ask the mailbox owner to do a specific task, such as pay, submit, sign, book, confirm, upload, prepare or attend something?",
-            "criteria": {
-                "true": "There is a concrete task for the mailbox owner.",
-                "false": "Nothing to do, or only a generic marketing call to action such as 'shop now' or 'learn more'."
-            }
-        },
-        "has_date": {
-            "type": "noul",
-            "instructions": "Does `email` mention a specific deadline, appointment, meeting, interview or event date that matters to the mailbox owner?",
-            "criteria": {
-                "true": "A concrete date or time the owner needs to act by or attend.",
-                "false": "No such date; sale end dates and newsletter dates do not count."
-            }
-        },
-        "importance": {
-            "type": "score",
-            "instructions": "How much attention does `email` need from the mailbox owner?",
-            "criteria": [
-                "Can be ignored: marketing, newsletters, routine automated notices.",
-                "Worth knowing, but nothing to do.",
-                "Needs attention this week: a task, a reply, a booking or a bill.",
-                "Urgent or high-stakes: money, legal, an important person waiting, or a deadline within days."
-            ]
-        }
-    })
 }
 
 /// Drop the From/To/Date/Subject block get_message_full prepends; keep To.
@@ -195,19 +92,6 @@ fn message_text(message: &TriageInput) -> (String, String) {
     (to.unwrap_or("").to_string(), text)
 }
 
-fn jev_state(message: &TriageInput, owners: &[String]) -> Value {
-    let (to, text) = message_text(message);
-    json!({
-        "email": {
-            "from": take_chars(&message.sender, 300),
-            "to": take_chars(&to, 300),
-            "subject": take_chars(&message.subject, 300),
-            "text": take_chars(&text, JEV_TEXT_CHARS),
-        },
-        "mailbox_owner": {"addresses": owners},
-    })
-}
-
 /// The address inside a From header, lower-cased.
 fn sender_address(sender: &str) -> String {
     let sender = sender.trim();
@@ -222,34 +106,6 @@ fn sender_address(sender: &str) -> String {
 pub fn sent_by_owner(sender: &str, owners: &[String]) -> bool {
     let address = sender_address(sender);
     !address.is_empty() && owners.iter().any(|owner| owner == &address)
-}
-
-/// Share of letters that are CJK. Jev is weaker on CJK text.
-pub fn cjk_share(text: &str) -> f64 {
-    let mut letters = 0usize;
-    let mut cjk = 0usize;
-    for ch in text.chars().filter(|c| c.is_alphabetic()) {
-        letters += 1;
-        if matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF) {
-            cjk += 1;
-        }
-    }
-    if letters == 0 { 0.0 } else { cjk as f64 / letters as f64 }
-}
-
-fn confident_promotion(j: &JevAnswers) -> bool {
-    j.category == "promotions" && j.category_confidence >= 0.5
-}
-
-/// First-pass attention from Jev alone; decides whether gpt-6-luna runs.
-/// `finalize` makes the final call. Thresholds were checked against 100 real messages
-/// (2026-09-25): with them, Jev and gpt-6-luna agreed on 88 of 100 attention
-/// decisions, and most disagreements were genuinely borderline.
-pub fn needs_attention(j: &JevAnswers, sent_by_owner: bool) -> bool {
-    if sent_by_owner || confident_promotion(j) {
-        return false;
-    }
-    j.importance >= 1.5 && (j.needs_reply >= 0.7 || j.action_required >= 0.75 || j.has_date >= 0.7)
 }
 
 /// Facts about a message that code knows better than any model.
@@ -267,12 +123,12 @@ pub struct Facts {
 /// work.
 pub const STALE_AFTER_DAYS: i64 = 14;
 
-/// Final attention decision and follow-up list, combining Jev's signals, the
-/// extraction (if gpt-6-luna ran) and deterministic facts. Jev cannot compare
-/// dates, so everything about "past" or "upcoming" is decided here.
-pub fn finalize(j: &JevAnswers, category: &str, luna: Option<&LunaExtraction>, facts: Facts) -> (bool, Vec<NewItem>) {
+/// Final attention decision and follow-up list, combining the AI's signals,
+/// its extraction and deterministic facts. Everything about "past" or
+/// "upcoming" is decided here, in code.
+pub fn finalize(j: &Signals, category: &str, l: &LunaExtraction, facts: Facts) -> (bool, Vec<NewItem>) {
     let today = facts.today.to_string();
-    let mut items: Vec<NewItem> = luna.map(|l| l.items.clone()).unwrap_or_default();
+    let mut items: Vec<NewItem> = l.items.clone();
     // An event that already happened is not a follow-up.
     items.retain(|i| !(i.kind == "event" && i.due_date.as_deref().is_some_and(|d| d < today.as_str())));
     if facts.replied_later {
@@ -295,88 +151,18 @@ pub fn finalize(j: &JevAnswers, category: &str, luna: Option<&LunaExtraction>, f
     let action_signal = j.action_required >= 0.75 && !routine;
     let date_signal = j.has_date >= 0.7;
     let promotion = category == "promotions" && (j.category != "promotions" || j.category_confidence >= 0.5);
-    let jev_says = !promotion && j.importance >= 1.5 && (reply_signal || action_signal || date_signal);
-    let attention = match luna {
-        None => jev_says && !stale && !(date_signal && !reply_signal && !action_signal),
-        Some(l) => {
-            let asked = jev_says || (l.needs_attention && !promotion);
-            // A person clearly waiting on the owner counts even when the
-            // extractor returned no item for it.
-            let has_work = if routine { reply_signal || upcoming || overdue_work } else { reply_signal || upcoming || overdue_work || undated_work };
-            asked && has_work && (!stale || upcoming)
-        }
-    };
+    let signals_say = !promotion && j.importance >= 1.5 && (reply_signal || action_signal || date_signal);
+    let asked = signals_say || (l.needs_attention && !promotion);
+    // A person clearly waiting on the owner counts even when the
+    // extractor returned no item for it.
+    let has_work = if routine { reply_signal || upcoming || overdue_work } else { reply_signal || upcoming || overdue_work || undated_work };
+    let attention = asked && has_work && (!stale || upcoming);
     // Mail that needs nothing can still carry a booking worth seeing on the
     // agenda, but not "if this wasn't you, reset your password" chores.
     if !attention {
         items.retain(|i| i.due_date.as_deref().is_some_and(|d| d >= today.as_str()));
     }
     (attention, items)
-}
-
-/// Whether gpt-6-luna should look at this message at all.
-pub fn needs_luna(j: &JevAnswers, sent_by_owner: bool, cjk: f64) -> bool {
-    if sent_by_owner {
-        return false;
-    }
-    needs_attention(j, false)
-        || (j.has_date >= 0.5 && !confident_promotion(j))
-        || j.category_confidence < 0.45
-        || (cjk >= 0.3 && !confident_promotion(j))
-}
-
-/// Luna's category replaces Jev's only where Jev said it was unsure, or on
-/// CJK-heavy text where Jev is known to be weaker.
-fn luna_overrides_category(j: &JevAnswers, cjk: f64) -> bool {
-    j.category_confidence < 0.45 || (cjk >= 0.3 && j.category_confidence < 0.6)
-}
-
-pub fn parse_jev(response: &Value) -> Result<JevAnswers, String> {
-    let bad = || "TypeSafe 回覆格式無效。".to_string();
-    let answers = response.get("answers").ok_or_else(bad)?;
-    let noul = |id: &str| answers.get(id).and_then(|a| a.get("noul")).and_then(Value::as_f64).ok_or_else(bad);
-    let category = answers.get("category").ok_or_else(bad)?;
-    let choice = category.get("choice").and_then(Value::as_str).ok_or_else(bad)?;
-    if !MAIL_CATEGORIES.contains(&choice) {
-        return Err(bad());
-    }
-    let importance = answers.get("importance").ok_or_else(bad)?;
-    Ok(JevAnswers {
-        category: choice.to_string(),
-        category_confidence: category.get("confidence").and_then(Value::as_f64).ok_or_else(bad)?,
-        needs_reply: noul("needs_reply")?,
-        action_required: noul("action_required")?,
-        has_date: noul("has_date")?,
-        importance: importance.get("score").and_then(Value::as_f64).ok_or_else(bad)?,
-        model: response.get("model").and_then(Value::as_str).map(str::to_string).unwrap_or_else(crate::ai::models::jev),
-        input_tokens: response.pointer("/usage/input_tokens").and_then(Value::as_i64).unwrap_or(0),
-    })
-}
-
-async fn ask_jev(client: &reqwest::Client, url: &str, key: &str, state: Value) -> Result<JevAnswers, String> {
-    let body = json!({"state": state, "model": crate::ai::models::jev(), "questions": jev_questions()});
-    let mut delay = Duration::from_millis(800);
-    for attempt in 0..3 {
-        let response = client.post(url).bearer_auth(key).json(&body).send().await;
-        match response {
-            Ok(response) if response.status().is_success() => {
-                let value: Value = response.json().await.map_err(|_| "TypeSafe 回覆格式無效。".to_string())?;
-                return parse_jev(&value);
-            }
-            Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                return Err("TypeSafe API 密鑰無效，請在設定中重新輸入。".into());
-            }
-            // 429 rate limit, 529 overloaded and 5xx are worth a short retry.
-            Ok(response) if attempt < 2 && (response.status().as_u16() == 429 || response.status().as_u16() == 529 || response.status().is_server_error()) => {}
-            // Error bodies can echo the request; never surface them.
-            Ok(response) => return Err(format!("TypeSafe 暫時未能分類（{}）。", response.status().as_u16())),
-            Err(_) if attempt < 2 => {}
-            Err(_) => return Err("未能連接 TypeSafe，請檢查網絡。".into()),
-        }
-        tokio::time::sleep(delay).await;
-        delay *= 2;
-    }
-    Err("TypeSafe 暫時未能分類，請稍後重試。".into())
 }
 
 fn luna_schema() -> Value {
@@ -557,11 +343,10 @@ struct Outcome {
     triaged: bool,
     summarized: bool,
     items: usize,
-    jev_input: i64,
     luna_input: i64,
     luna_output: i64,
-    /// Some model (Jev, OpenAI or the chosen AI) answered, so the attempt was
-    /// billed even if its reply was then rejected before usage reached here.
+    /// The chosen AI answered, so the attempt was billed even if its reply
+    /// was then rejected before usage reached here.
     model_answered: bool,
     error: Option<String>,
 }
@@ -572,7 +357,7 @@ struct Outcome {
 /// refusal, no credit, a disabled model, no AI chosen) cost nothing and is
 /// retried on every run, as before.
 fn paid_attempt(outcome: &Outcome) -> bool {
-    outcome.model_answered || outcome.cost_micro.is_some() || outcome.jev_input > 0 || outcome.luna_input > 0 || outcome.luna_output > 0
+    outcome.model_answered || outcome.cost_micro.is_some() || outcome.luna_input > 0 || outcome.luna_output > 0
 }
 
 /// Counts a paid attempt that left the message unsorted, so a message that
@@ -586,19 +371,6 @@ fn note_failed_attempt(db: &Database, message_id: i64, outcome: &Outcome) {
     }
 }
 
-/// Store Jev's classification as mail sorting and return its cost.
-fn record_jev(db: &Database, answers: &JevAnswers, latency_ms: i64) -> Option<i64> {
-    crate::ai::cost::record_inference(db, "typesafe", Feature::MailSort, Workload::Volume, &answers.model, answers.input_tokens, 0, 0, 0, latency_ms);
-    crate::ai::models::usd_cost_micro("typesafe", &answers.model, answers.input_tokens, 0, 0, 0)
-}
-
-/// Store a summary request made with the OpenAI key (Settings > Mail) as
-/// mail sorting, under the provider id "openai", and return its cost.
-fn record_openai_sort(db: &Database, model: &str, usage: &openai::Usage, latency_ms: i64) -> Option<i64> {
-    crate::ai::cost::record_inference(db, "openai", Feature::MailSort, Workload::Volume, model, usage.input_tokens, usage.output_tokens, usage.cached_tokens, 0, latency_ms);
-    crate::ai::models::usd_cost_micro("openai", model, usage.input_tokens, usage.output_tokens, usage.cached_tokens, 0)
-}
-
 /// Add a request's cost; a local request (None) adds nothing.
 fn add_cost(total: &mut Option<i64>, cost: Option<i64>) {
     if let Some(cost) = cost {
@@ -606,8 +378,8 @@ fn add_cost(total: &mut Option<i64>, cost: Option<i64>) {
     }
 }
 
-/// What Jev would otherwise answer, asked of the chosen AI in the same call
-/// as the extraction when the user has no TypeSafe key.
+/// The classification questions, asked of the chosen AI in the same call as
+/// the extraction.
 fn combined_rules() -> &'static str {
     "Also answer these about the email, for its owner:\n\
      - needs_reply: true if a person is waiting for the owner's answer or input; false for automated notices, newsletters, receipts, alerts, or mail the owner sent.\n\
@@ -636,20 +408,16 @@ fn combined_schema() -> Value {
     schema
 }
 
-/// Jev-shaped answers from the one-call path, so `finalize` applies the same
-/// policy whichever AI classified the email.
-pub fn parse_combined(value: &Value, category: &str) -> JevAnswers {
+/// The classification signals from the one-call answer, for `finalize`.
+pub fn parse_combined(value: &Value, category: &str) -> Signals {
     let flag = |key: &str| if value.get(key).and_then(Value::as_bool).unwrap_or(false) { 0.9 } else { 0.1 };
-    JevAnswers {
+    Signals {
         category: category.to_string(),
         category_confidence: value.get("category_confidence").and_then(Value::as_f64).unwrap_or(0.8).clamp(0.0, 1.0),
         needs_reply: flag("needs_reply"),
         action_required: flag("action_required"),
         has_date: flag("has_date"),
         importance: value.get("importance").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0, 3.0),
-        // No Jev was involved; mail_triage.jev_model stays empty.
-        model: String::new(),
-        input_tokens: 0,
     }
 }
 
@@ -674,15 +442,10 @@ async fn ask_chosen_ai(router: &crate::ai::AiRouter, db: &Database, instructions
 
 /// Asked again just before each message is sent (review B, I-3 and I-4): a
 /// consent withdrawn, or terms tightened by a fetched registry copy, during a
-/// run stops every message not sent yet. For a service used on its own key
-/// (TypeSafe, the OpenAI summary). Refused: the message stays untriaged with
-/// the reason, raised once per launch.
-fn still_allowed(db: &Database, provider: &str) -> Result<(), String> {
-    crate::ai::mail_policy::may_send_to(db, provider).map_err(refused)
-}
-
-/// [`still_allowed`] for the chosen AI: the row the run's own router sends
-/// to, not the choice saved since the run began (review B, r4-m1).
+/// run stops every message not sent yet. It judges the row the run's own
+/// router sends to, not the choice saved since the run began (review B,
+/// r4-m1). Refused: the message stays untriaged with the reason, raised once
+/// per launch.
 async fn still_allowed_on(db: &Database, router: &crate::ai::AiRouter) -> Result<(), String> {
     crate::ai::mail_policy::may_send_on(db, router).await.map_err(refused)
 }
@@ -692,17 +455,14 @@ fn refused(blocked: crate::ai::mail_policy::Blocked) -> String {
     blocked.user_message()
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn triage_one(
     db: &Database,
-    client: &reqwest::Client,
-    endpoints: Endpoints,
     keys: &TriageKeys,
     owners: &[String],
     language: &str,
     message: TriageInput,
 ) -> Outcome {
-    let mut outcome = Outcome { cost_micro: None, price_unknown: false, triaged: false, summarized: false, items: 0, jev_input: 0, luna_input: 0, luna_output: 0, model_answered: false, error: None };
+    let mut outcome = Outcome { cost_micro: None, price_unknown: false, triaged: false, summarized: false, items: 0, luna_input: 0, luna_output: 0, model_answered: false, error: None };
     let sent = sent_by_owner(&message.sender, owners);
     let replied_later = match message.thread_id.as_deref() {
         Some(thread) if !sent => store::later_senders_in_thread(db, thread, &message.received_at)
@@ -715,7 +475,6 @@ async fn triage_one(
     let received_date = received_at.as_ref().map(|at| at.date_naive()).unwrap_or(today);
     let facts = Facts { sent_by_owner: sent, replied_later, age_days: (today - received_date).num_days(), today };
     let (to, text) = message_text(&message);
-    let cjk = cjk_share(&format!("{} {}", message.subject, take_chars(&text, 2_000)));
     let received_local = received_at
         .map(|at| at.format("%Y-%m-%d %H:%M (%a, UTC%:z)").to_string())
         .unwrap_or_else(|_| message.received_at.clone());
@@ -739,149 +498,49 @@ async fn triage_one(
     })
     .to_string();
 
-    // Classification: Jev when the user added a TypeSafe key, otherwise the
-    // chosen AI answers the same questions in one call with the extraction.
-    let mut combined: Option<(LunaExtraction, String)> = None;
-    let jev = match (keys.typesafe.as_deref(), keys.assistant.as_ref()) {
-        (Some(key), _) => {
-            if let Err(error) = still_allowed(db, "typesafe") {
-                outcome.error = Some(error);
-                return outcome;
-            }
-            let started = Instant::now();
-            match ask_jev(client, &endpoints.jev(), key, jev_state(&message, owners)).await {
-                Ok(answers) => {
-                    outcome.model_answered = true;
-                    outcome.jev_input = answers.input_tokens;
-                    add_cost(&mut outcome.cost_micro, record_jev(db, &answers, started.elapsed().as_millis() as i64));
-                    outcome.price_unknown |= !crate::ai::models::price_known("typesafe", &answers.model);
-                    answers
-                }
-                Err(error) => {
-                    outcome.error = Some(error);
-                    return outcome;
-                }
-            }
-        }
-        (None, Some(router)) => {
-            if let Err(error) = still_allowed_on(db, router).await {
-                outcome.error = Some(error);
-                return outcome;
-            }
-            let instructions = format!("{}\n{}", luna_instructions(language, &today_text, &received_local), combined_rules());
-            let answered = AtomicBool::new(false);
-            let parsed = ask_chosen_ai(router, db, &instructions, &input, combined_schema(), &answered).await.and_then(|(value, done)| {
-                outcome.luna_input = done.input_tokens;
-                outcome.luna_output = done.output_tokens;
-                add_cost(&mut outcome.cost_micro, done.cost_micro);
-                outcome.price_unknown |= done.price_unknown;
-                let extraction = parse_luna(&value, &message.subject, &text, received_date, &Local, &known_ids)?;
-                Ok((parse_combined(&value, &extraction.category), extraction, format!("{} · {}", done.provider, done.model)))
-            });
-            outcome.model_answered |= answered.load(Ordering::Relaxed);
-            match parsed {
-                Ok((answers, extraction, model)) => {
-                    combined = Some((extraction, model));
-                    answers
-                }
-                Err(error) => {
-                    outcome.error = Some(error);
-                    return outcome;
-                }
-            }
-        }
-        (None, None) => {
-            outcome.error = Some(crate::ai::no_ai_chosen(crate::ai::bedrock::UiLanguage::read(db)));
+    // The chosen AI classifies the message in one call with the extraction.
+    let Some(router) = keys.assistant.as_ref() else {
+        outcome.error = Some(crate::ai::no_ai_chosen(crate::ai::bedrock::UiLanguage::read(db)));
+        return outcome;
+    };
+    if let Err(error) = still_allowed_on(db, router).await {
+        outcome.error = Some(error);
+        return outcome;
+    }
+    let instructions = format!("{}\n{}", luna_instructions(language, &today_text, &received_local), combined_rules());
+    let answered = AtomicBool::new(false);
+    let parsed = ask_chosen_ai(router, db, &instructions, &input, combined_schema(), &answered).await.and_then(|(value, done)| {
+        outcome.luna_input = done.input_tokens;
+        outcome.luna_output = done.output_tokens;
+        add_cost(&mut outcome.cost_micro, done.cost_micro);
+        outcome.price_unknown |= done.price_unknown;
+        let extraction = parse_luna(&value, &message.subject, &text, received_date, &Local, &known_ids)?;
+        Ok((parse_combined(&value, &extraction.category), extraction, format!("{} · {}", done.provider, done.model)))
+    });
+    outcome.model_answered |= answered.load(Ordering::Relaxed);
+    let (signals, extraction, luna_model) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            outcome.error = Some(error);
             return outcome;
         }
     };
     let mut triage = MailTriage {
-        category: jev.category.clone(),
-        category_confidence: jev.category_confidence,
-        needs_reply: jev.needs_reply,
-        action_required: jev.action_required,
-        has_date: jev.has_date,
-        importance: jev.importance,
+        category: signals.category.clone(),
+        category_confidence: signals.category_confidence,
+        needs_reply: signals.needs_reply,
+        action_required: signals.action_required,
+        has_date: signals.has_date,
+        importance: signals.importance,
         sent_by_owner: sent,
         attention: false,
-        summary: None,
-        decided_by: if combined.is_some() { "ai" } else { "jev" }.into(),
+        summary: Some(extraction.summary.clone()).filter(|s| !s.is_empty()),
+        decided_by: "ai".into(),
     };
-    let mut extraction = None;
-    let mut luna_model: Option<String> = None;
-    if let Some((parsed, model)) = combined {
-        triage.summary = Some(parsed.summary.clone()).filter(|s| !s.is_empty());
-        outcome.summarized = triage.summary.is_some();
-        luna_model = Some(model);
-        extraction = Some(parsed);
-    } else if needs_luna(&jev, sent, cjk) {
-        // Summaries and dates come from the chosen AI; api.openai.com keeps
-        // the Responses API path with a strict schema.
-        let instructions = luna_instructions(language, &today_text, &received_local);
-        let answer: Option<Result<(Value, String), String>> = if let (Some(_), Err(stopped)) = (keys.openai.as_deref(), crate::ai::disabled::check("openai", &keys.openai_model)) {
-            // The saved OpenAI model is disabled: not sent, no other model
-            // in its place (ai/disabled.rs). The message stays untriaged.
-            Some(Err(crate::ai::disabled::stop(stopped, false, crate::ai::bedrock::UiLanguage::read(db))))
-        } else if let Some(Err(error)) = keys.openai.as_deref().map(|_| still_allowed(db, "openai")) {
-            // Asked only with an OpenAI key: without one the summary goes to
-            // the chosen AI, and no OpenAI notice is raised (review A, N-4).
-            Some(Err(error))
-        } else if let Some(openai_key) = keys.openai.as_deref() {
-            let started = Instant::now();
-            Some(openai::send_json(openai_key, &keys.openai_model, &instructions, &input, "mail_triage", luna_schema(), endpoints.openai()).await.map(|(value, usage)| {
-                outcome.model_answered = true;
-                outcome.luna_input = usage.input_tokens;
-                outcome.luna_output = usage.output_tokens;
-                add_cost(&mut outcome.cost_micro, record_openai_sort(db, &keys.openai_model, &usage, started.elapsed().as_millis() as i64));
-                outcome.price_unknown |= !crate::ai::models::price_known("openai", &keys.openai_model);
-                (value, keys.openai_model.clone())
-            }))
-        } else if let Some(router) = keys.assistant.as_ref() {
-            let answered = AtomicBool::new(false);
-            let answer = match still_allowed_on(db, router).await {
-                Err(error) => Err(error),
-                Ok(()) => ask_chosen_ai(router, db, &instructions, &input, luna_schema(), &answered).await,
-            };
-            outcome.model_answered |= answered.load(Ordering::Relaxed);
-            Some(answer.map(|(value, done)| {
-                outcome.luna_input = done.input_tokens;
-                outcome.luna_output = done.output_tokens;
-                add_cost(&mut outcome.cost_micro, done.cost_micro);
-                outcome.price_unknown |= done.price_unknown;
-                (value, format!("{} · {}", done.provider, done.model))
-            }))
-        } else {
-            // TypeSafe only: the email is sorted, without a summary or dates.
-            None
-        };
-        let asked = answer.is_some();
-        match answer {
-            Some(Ok((value, model))) => match parse_luna(&value, &message.subject, &text, received_date, &Local, &known_ids) {
-                Ok(parsed) => {
-                    if luna_overrides_category(&jev, cjk) && parsed.category != triage.category {
-                        triage.category = parsed.category.clone();
-                        triage.decided_by = "luna".into();
-                    }
-                    triage.summary = Some(parsed.summary.clone()).filter(|s| !s.is_empty());
-                    outcome.summarized = triage.summary.is_some();
-                    luna_model = Some(model);
-                    extraction = Some(parsed);
-                }
-                Err(error) => outcome.error = Some(error),
-            },
-            Some(Err(error)) => outcome.error = Some(error),
-            None => {}
-        }
-        if asked && extraction.is_none() {
-            // Leave the message untriaged so the next run retries the
-            // summary; saving now would keep it summary-less forever.
-            return outcome;
-        }
-    }
-    let (attention, items) = finalize(&jev, &triage.category, extraction.as_ref(), facts);
+    outcome.summarized = triage.summary.is_some();
+    let (attention, items) = finalize(&signals, &triage.category, &extraction, facts);
     triage.attention = attention;
-    let corrects_earlier = extraction.as_ref().is_some_and(|e| e.corrects_earlier);
-    match store::save_triage(db, message.id, &message.sender, &triage, &jev.model, luna_model.as_deref(), corrects_earlier, &items) {
+    match store::save_triage(db, message.id, &message.sender, &triage, Some(&luna_model), extraction.corrects_earlier, &items) {
         Ok(()) => {
             outcome.triaged = true;
             outcome.items = items.len();
@@ -914,18 +573,9 @@ fn sender_chains(messages: Vec<TriageInput>) -> Vec<Vec<TriageInput>> {
 
 /// Triage up to RUN_LIMIT untriaged messages, newest first.
 pub async fn run(db: &Database, keys: TriageKeys, language: &str) -> Result<MailTriageRun, String> {
-    run_on(db, keys, language, Endpoints::Production).await
-}
-
-async fn run_on(db: &Database, keys: TriageKeys, language: &str, endpoints: Endpoints) -> Result<MailTriageRun, String> {
     let messages = store::untriaged_messages(db, RUN_LIMIT)?;
     let owners = store::owner_addresses(db)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "未能建立網絡連線。".to_string())?;
-    let (client, keys, owners) = (&client, &keys, &owners);
+    let (keys, owners) = (&keys, &owners);
     // One run for JARVIS AI, which ends it on a refusal of the account
     // (ai::jarvis_proxy::sort_run); nothing changes for any other AI.
     let outcomes = crate::ai::jarvis_proxy::sort_run(
@@ -933,7 +583,7 @@ async fn run_on(db: &Database, keys: TriageKeys, language: &str, endpoints: Endp
             let mut outcomes = Vec::with_capacity(chain.len());
             for message in chain {
                 let id = message.id;
-                let outcome = triage_one(db, client, endpoints, keys, owners, language, message).await;
+                let outcome = triage_one(db, keys, owners, language, message).await;
                 note_failed_attempt(db, id, &outcome);
                 outcomes.push(outcome);
             }
@@ -954,7 +604,6 @@ async fn run_on(db: &Database, keys: TriageKeys, language: &str, endpoints: Endp
         run.triaged += outcome.triaged as usize;
         run.summarized += outcome.summarized as usize;
         run.items += outcome.items;
-        run.jev_input_tokens += outcome.jev_input;
         run.luna_input_tokens += outcome.luna_input;
         run.luna_output_tokens += outcome.luna_output;
         if !outcome.triaged {
@@ -974,25 +623,10 @@ async fn run_on(db: &Database, keys: TriageKeys, language: &str, endpoints: Endp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
-    fn answers(category: &str, confidence: f64, reply: f64, action: f64, date: f64, importance: f64) -> JevAnswers {
-        JevAnswers { category: category.into(), category_confidence: confidence, needs_reply: reply, action_required: action, has_date: date, importance, model: "jev-1.13.0".into(), input_tokens: 1000 }
-    }
-
-    /// Both sorting requests outside complete() are stored as mail_sort: Jev
-    /// under "typesafe", the OpenAI key under "openai" (it was "openai-mail").
-    #[test]
-    fn sorting_usage_is_stored_as_mail_sort_with_provider_ids() {
-        let db = crate::ai::cost::tests::temp_metrics_db("");
-        record_jev(&db, &answers("work", 0.9, 0.1, 0.1, 0.1, 0.5), 1);
-        let usage = openai::Usage { input_tokens: 2_000, output_tokens: 100, cached_tokens: 0 };
-        assert_eq!(record_openai_sort(&db, "gpt-6-luna", &usage, 1), Some(250));
-        assert_eq!(record_openai_sort(&db, "gpt-unlisted-1", &usage, 1), None);
-        let rows: Vec<(String, String, Option<i64>, bool)> = crate::ai::cost::tests::usage_rows(&db).into_iter().map(|row| (row.provider, row.feature, row.usd_cost_micro, row.price_unknown)).collect();
-        assert_eq!(rows[0].0, "typesafe");
-        assert_eq!(rows[0].1, "mail_sort");
-        assert_eq!(rows[1], ("openai".to_string(), "mail_sort".to_string(), Some(250), false));
-        assert_eq!(rows[2], ("openai".to_string(), "mail_sort".to_string(), None, true));
+    fn answers(category: &str, confidence: f64, reply: f64, action: f64, date: f64, importance: f64) -> Signals {
+        Signals { category: category.into(), category_confidence: confidence, needs_reply: reply, action_required: action, has_date: date, importance }
     }
 
     #[test]
@@ -1002,43 +636,6 @@ mod tests {
         assert!(sent_by_owner("hillmanchan709@gmail.com", &owners));
         assert!(!sent_by_owner("\"Hillman Chan\" <hillman@other.com>", &owners));
         assert!(!sent_by_owner("", &owners));
-    }
-
-    /// Jev said 0.93 "needs reply" to mail the owner sent (live run,
-    /// 2026-09-25). The rule lives in code for exactly that reason.
-    #[test]
-    fn sent_mail_never_needs_attention_whatever_jev_says() {
-        let j = answers("work", 0.9, 0.93, 0.9, 0.2, 2.8);
-        assert!(needs_attention(&j, false));
-        assert!(!needs_attention(&j, true));
-        assert!(!needs_luna(&j, true, 0.0));
-    }
-
-    #[test]
-    fn confident_promotions_do_not_count_as_tasks_but_unsure_ones_still_can() {
-        // Webinar invite: Jev reads "register now" as an action.
-        assert!(!needs_attention(&answers("promotions", 0.8, 0.1, 0.89, 0.8, 1.6), false));
-        // Trade-in "send by 24/09 for £420", labelled promotions at 0.36.
-        assert!(needs_attention(&answers("promotions", 0.36, 0.62, 0.96, 0.92, 2.15), false));
-    }
-
-    #[test]
-    fn attention_needs_both_importance_and_a_concrete_signal() {
-        assert!(!needs_attention(&answers("finance", 0.9, 0.1, 0.9, 0.1, 1.2), false));
-        assert!(!needs_attention(&answers("work", 0.9, 0.5, 0.5, 0.5, 2.5), false));
-        assert!(needs_attention(&answers("work", 0.9, 0.95, 0.2, 0.1, 2.5), false));
-    }
-
-    #[test]
-    fn luna_is_called_only_where_it_adds_something() {
-        // Plain newsletter: no.
-        assert!(!needs_luna(&answers("promotions", 0.9, 0.0, 0.1, 0.1, 0.2), false, 0.0));
-        // Booking with a date: yes, to extract it.
-        assert!(needs_luna(&answers("schedule", 0.9, 0.0, 0.4, 0.9, 1.4), false, 0.0));
-        // Jev unsure of the category: yes.
-        assert!(needs_luna(&answers("work", 0.3, 0.0, 0.1, 0.1, 1.0), false, 0.0));
-        // Chinese bank notice: yes; Jev is weaker on CJK.
-        assert!(needs_luna(&answers("finance", 0.8, 0.0, 0.1, 0.08, 1.7), false, 0.9));
     }
 
     fn item(kind: &str, due: Option<&str>) -> NewItem {
@@ -1056,22 +653,22 @@ mod tests {
     fn past_trips_and_routine_statements_do_not_need_attention() {
         // Trainline e-tickets for 7 Sep, triaged on 25 Sep.
         let trip = answers("schedule", 0.9, 0.03, 0.58, 0.91, 1.89);
-        let (attention, items) = finalize(&trip, "schedule", Some(&extraction(true, vec![item("event", Some("2026-09-07"))])), facts(18, false));
+        let (attention, items) = finalize(&trip, "schedule", &extraction(true, vec![item("event", Some("2026-09-07"))]), facts(18, false));
         assert!(!attention);
         assert!(items.is_empty());
         // Bank statement: "please read it" is not work.
         let statement = answers("finance", 0.9, 0.08, 0.87, 0.11, 1.71);
-        let (attention, _) = finalize(&statement, "finance", Some(&extraction(true, vec![item("task", None)])), facts(2, false));
+        let (attention, _) = finalize(&statement, "finance", &extraction(true, vec![item("task", None)]), facts(2, false));
         assert!(!attention);
     }
 
     #[test]
     fn a_thread_the_owner_already_answered_stops_asking_for_a_reply() {
         let rawr = answers("work", 0.9, 0.84, 0.59, 0.03, 2.02);
-        let (attention, items) = finalize(&rawr, "work", Some(&extraction(true, vec![item("reply", None)])), facts(1, true));
+        let (attention, items) = finalize(&rawr, "work", &extraction(true, vec![item("reply", None)]), facts(1, true));
         assert!(!attention);
         assert!(items.is_empty());
-        let (attention, _) = finalize(&rawr, "work", Some(&extraction(true, vec![item("reply", None)])), facts(1, false));
+        let (attention, _) = finalize(&rawr, "work", &extraction(true, vec![item("reply", None)]), facts(1, false));
         assert!(attention);
     }
 
@@ -1079,12 +676,12 @@ mod tests {
     fn old_mail_keeps_only_future_dated_follow_ups() {
         // HMRC, 17 days old, tax return due 31 Jan 2027: still matters.
         let hmrc = answers("personal", 0.9, 0.59, 0.96, 0.97, 1.69);
-        let (attention, items) = finalize(&hmrc, "personal", Some(&extraction(true, vec![item("deadline", Some("2027-01-31")), item("task", None)])), facts(17, false));
+        let (attention, items) = finalize(&hmrc, "personal", &extraction(true, vec![item("deadline", Some("2027-01-31")), item("task", None)]), facts(17, false));
         assert!(attention);
         assert_eq!(items.len(), 1);
         // Company-registration back-and-forth from three weeks ago: done.
         let old = answers("work", 0.9, 0.97, 0.96, 0.09, 2.76);
-        let (attention, items) = finalize(&old, "work", Some(&extraction(true, vec![item("reply", None), item("task", None)])), facts(21, false));
+        let (attention, items) = finalize(&old, "work", &extraction(true, vec![item("reply", None), item("task", None)]), facts(21, false));
         assert!(!attention);
         assert!(items.is_empty());
     }
@@ -1092,12 +689,12 @@ mod tests {
     #[test]
     fn overdue_deadlines_stay_but_sent_mail_never_needs_attention() {
         let deadline = answers("work", 0.9, 0.2, 0.9, 0.9, 2.2);
-        let (attention, items) = finalize(&deadline, "work", Some(&extraction(true, vec![item("deadline", Some("2026-09-24"))])), facts(3, false));
+        let (attention, items) = finalize(&deadline, "work", &extraction(true, vec![item("deadline", Some("2026-09-24"))]), facts(3, false));
         assert!(attention);
         assert_eq!(items.len(), 1);
         let mut mine = facts(0, false);
         mine.sent_by_owner = true;
-        assert!(!finalize(&deadline, "work", Some(&extraction(true, vec![item("task", None)])), mine).0);
+        assert!(!finalize(&deadline, "work", &extraction(true, vec![item("task", None)]), mine).0);
     }
 
     #[test]
@@ -1114,39 +711,12 @@ mod tests {
     }
 
     #[test]
-    fn cjk_share_counts_letters_only() {
-        assert!(cjk_share("付款指示通知書 Ref:[D9O93440396]") > 0.3);
-        assert!(cjk_share("Your statement is ready 123") < 0.01);
-        assert_eq!(cjk_share("1234 !!"), 0.0);
-    }
-
-    #[test]
     fn stored_header_block_is_removed_but_to_is_kept() {
         let body = "From: A <a@x.com>\nTo: me@x.com\nDate: Fri\nSubject: Hi\n\nHello\n there";
         let (to, text) = split_stored_body(body);
         assert_eq!(to, Some("me@x.com"));
         assert_eq!(text, "Hello\n there");
         assert_eq!(split_stored_body("Plain snippet"), (None, "Plain snippet"));
-    }
-
-    #[test]
-    fn jev_answers_parse_and_unknown_categories_are_rejected() {
-        let response = json!({
-            "model": "jev-1.13.0",
-            "answers": {
-                "category": {"type": "choice", "choice": "jobs", "probabilities": {"jobs": 0.9}, "confidence": 0.81},
-                "needs_reply": {"type": "noul", "noul": 0.2},
-                "action_required": {"type": "noul", "noul": 0.7},
-                "has_date": {"type": "noul", "noul": 0.9},
-                "importance": {"type": "score", "score": 2.1, "confidence": 0.6}
-            },
-            "usage": {"input_tokens": 1400, "output_tokens": 30}
-        });
-        let parsed = parse_jev(&response).unwrap();
-        assert_eq!(parsed, JevAnswers { category: "jobs".into(), category_confidence: 0.81, needs_reply: 0.2, action_required: 0.7, has_date: 0.9, importance: 2.1, model: "jev-1.13.0".into(), input_tokens: 1400 });
-        let mut unknown = response.clone();
-        unknown["answers"]["category"]["choice"] = json!("spam");
-        assert!(parse_jev(&unknown).is_err());
     }
 
     #[test]
@@ -1163,8 +733,8 @@ mod tests {
     #[test]
     fn a_person_waiting_counts_even_without_an_extracted_item() {
         let waiting = answers("work", 0.9, 0.95, 0.3, 0.1, 2.5);
-        assert!(finalize(&waiting, "work", Some(&extraction(true, vec![])), facts(1, false)).0);
-        assert!(!finalize(&waiting, "work", Some(&extraction(true, vec![])), facts(1, true)).0);
+        assert!(finalize(&waiting, "work", &extraction(true, vec![]), facts(1, false)).0);
+        assert!(!finalize(&waiting, "work", &extraction(true, vec![]), facts(1, true)).0);
     }
 
     #[test]
@@ -1225,15 +795,14 @@ mod tests {
     }
 
     #[test]
-    fn one_ai_answers_become_the_same_signals_jev_gives() {
+    fn one_ai_answers_become_the_signals_finalize_reads() {
         let value = json!({"needs_reply": true, "action_required": false, "has_date": true, "importance": 3, "category_confidence": 0.7});
         let answers = parse_combined(&value, "work");
         assert_eq!((answers.category.as_str(), answers.category_confidence, answers.importance), ("work", 0.7, 3.0));
         assert!(answers.needs_reply >= 0.7 && answers.has_date >= 0.7 && answers.action_required < 0.5);
-        assert!(needs_attention(&answers, false), "a waiting person plus a date needs attention");
+        assert!(finalize(&answers, "work", &extraction(false, vec![]), facts(1, false)).0, "a waiting person plus a date needs attention");
         let sparse = parse_combined(&json!({"importance": 9}), "promotions");
         assert_eq!((sparse.importance, sparse.needs_reply, sparse.category_confidence), (3.0, 0.1, 0.8), "missing or wild values are bounded");
-        assert!(sparse.model.is_empty(), "no Jev involved");
         let schema = combined_schema();
         for field in ["summary", "items", "correction_evidence", "needs_reply", "importance", "category_confidence"] {
             assert!(schema["required"].as_array().unwrap().contains(&json!(field)), "{field}");
@@ -1263,7 +832,7 @@ mod tests {
 
     /// An attempt that did not sort its message, changed by `paid`.
     fn failed_attempt(paid: impl FnOnce(&mut Outcome)) -> Outcome {
-        let mut outcome = Outcome { cost_micro: None, price_unknown: false, triaged: false, summarized: false, items: 0, jev_input: 0, luna_input: 0, luna_output: 0, model_answered: false, error: Some("JARVIS's own error text".into()) };
+        let mut outcome = Outcome { cost_micro: None, price_unknown: false, triaged: false, summarized: false, items: 0, luna_input: 0, luna_output: 0, model_answered: false, error: Some("JARVIS's own error text".into()) };
         paid(&mut outcome);
         outcome
     }
@@ -1275,7 +844,6 @@ mod tests {
         assert!(!paid_attempt(&failed_attempt(|o| o.price_unknown = true)), "a price flag alone is not a request");
         assert!(paid_attempt(&failed_attempt(|o| o.model_answered = true)), "a reply rejected after it was billed");
         assert!(paid_attempt(&failed_attempt(|o| o.cost_micro = Some(0))));
-        assert!(paid_attempt(&failed_attempt(|o| o.jev_input = 400)), "Jev answered, then the summary failed");
         assert!(paid_attempt(&failed_attempt(|o| o.luna_input = 900)));
         assert!(paid_attempt(&failed_attempt(|o| o.luna_output = 50)));
     }
@@ -1290,11 +858,11 @@ mod tests {
         };
         note_failed_attempt(&db, 1, &failed_attempt(|_| {}));
         assert_eq!(attempts(), None, "an unpaid failure is not counted");
-        note_failed_attempt(&db, 1, &failed_attempt(|o| o.jev_input = 400));
+        note_failed_attempt(&db, 1, &failed_attempt(|o| o.luna_input = 400));
         assert_eq!(attempts(), Some((1, Some("JARVIS's own error text".into()))));
         note_failed_attempt(&db, 1, &failed_attempt(|o| o.model_answered = true));
         assert_eq!(attempts().map(|a| a.0), Some(2));
-        note_failed_attempt(&db, 1, &failed_attempt(|o| (o.triaged, o.jev_input) = (true, 400)));
+        note_failed_attempt(&db, 1, &failed_attempt(|o| (o.triaged, o.luna_input) = (true, 400)));
         assert_eq!(attempts().map(|a| a.0), Some(2), "a sorted message is not a failure");
     }
 
@@ -1319,50 +887,29 @@ mod tests {
         let keys = || {
             let mut router = crate::ai::AiRouter::new("").without_keys();
             router.load_from_db(&db);
-            TriageKeys { typesafe: None, openai: None, openai_model: String::new(), assistant: Some(router) }
+            TriageKeys { assistant: Some(router) }
         };
         assert_eq!(store::MAX_PAID_ATTEMPTS, 3);
         for attempt in 1..=3 {
-            let run = run_on(&db, keys(), "en", Endpoints::Loopback(0)).await.unwrap();
+            let run = super::run(&db, keys(), "en").await.unwrap();
             assert_eq!((run.triaged, run.failed), (0, 1), "attempt {attempt}: {:?}", run.warning);
             assert_eq!(server.seen().len(), attempt, "one billed request per run");
             assert_eq!(run.remaining, if attempt < 3 { 1 } else { 0 }, "attempt {attempt}");
         }
-        let run = run_on(&db, keys(), "en", Endpoints::Loopback(0)).await.unwrap();
+        let run = super::run(&db, keys(), "en").await.unwrap();
         assert_eq!((run.triaged, run.failed, run.remaining), (0, 0, 0));
         assert_eq!(server.seen().len(), 3, "not sent a fourth time");
-        let status = store::triage_status(&db, None, false, false, None).unwrap();
+        let status = store::triage_status(&db, None, false, None).unwrap();
         assert_eq!((status.untriaged, status.given_up), (0, 1));
 
         assert_eq!(store::clear_triage_failures(&db).unwrap(), 1, "Try again");
-        let run = run_on(&db, keys(), "en", Endpoints::Loopback(0)).await.unwrap();
+        let run = super::run(&db, keys(), "en").await.unwrap();
         assert_eq!(server.seen().len(), 4, "picked again");
         assert_eq!(run.remaining, 1, "with two paid tries left");
     }
 
-    /// End-to-end run of the production pipeline against a COPY of a real
-    /// database (never the live file):
-    /// JARVIS_TRIAGE_DB=/path/copy.db TYPESAFE_API_KEY=... OPENAI_API_KEY=... \
-    ///   cargo test live_triage_on_database_copy -- --ignored --nocapture
-    #[tokio::test]
-    #[ignore]
-    async fn live_triage_on_database_copy() {
-        let path = std::env::var("JARVIS_TRIAGE_DB").expect("JARVIS_TRIAGE_DB");
-        let db = crate::db::test_database_at(std::path::Path::new(&path));
-        let keys = TriageKeys {
-            typesafe: std::env::var("TYPESAFE_API_KEY").ok(),
-            openai: std::env::var("OPENAI_API_KEY").ok(),
-            openai_model: crate::ai::models::OPENAI_DEFAULT.into(),
-            assistant: None,
-        };
-        let started = Instant::now();
-        let result = run(&db, keys, "zh-HK").await.unwrap();
-        println!("{result:?}\nelapsed {:?}", started.elapsed());
-        assert!(result.triaged > 0);
-    }
-
-    /// The production pipeline with only the AI chosen in setup: no TypeSafe
-    /// and no OpenAI key. On a COPY of a real database:
+    /// The production pipeline with the AI chosen in setup. On a COPY of a
+    /// real database (never the live file):
     /// JARVIS_TRIAGE_DB=/path/copy.db GEMINI_API_KEY=... \
     ///   cargo test live_triage_with_only_the_chosen_ai -- --ignored --nocapture
     #[tokio::test]
@@ -1373,7 +920,7 @@ mod tests {
         let mut router = crate::ai::AiRouter::new("gemini_primary");
         router.set_gemini_key(&std::env::var("GEMINI_API_KEY").expect("GEMINI_API_KEY"));
         router.set_provider_chain(vec![crate::ai::ProviderChainEntry { position: 0, provider_type: "gemini".into(), endpoint_id: None, model_id: None, enabled: true, base_url: None }]);
-        let keys = TriageKeys { typesafe: None, openai: None, openai_model: String::new(), assistant: Some(router) };
+        let keys = TriageKeys { assistant: Some(router) };
         let started = Instant::now();
         let result = run(&db, keys, "zh-HK").await.unwrap();
         println!("{result:?}\nelapsed {:?}", started.elapsed());
@@ -1403,7 +950,7 @@ mod tests {
     }
 
     /// Sorts the measured set with `model` as the chosen AI, one email per
-    /// request as triage_one's no-TypeSafe path sends it (same instructions,
+    /// request as triage_one sends it (same instructions,
     /// input and schema; parse_luna and parse_combined read the answer). The
     /// items are read before `finalize`: the set was received in September,
     /// so the stale-mail rule would drop every dated item for both models
@@ -1421,7 +968,7 @@ mod tests {
             let started = Instant::now();
             let received_at = DateTime::parse_from_rfc3339(&message.received_at).unwrap().with_timezone(&Local);
             let received_local = received_at.format("%Y-%m-%d %H:%M (%a, UTC%:z)").to_string();
-            // Copied from triage_one's no-TypeSafe path: keep the two in sync.
+            // Copied from triage_one: keep the two in sync.
             let (to, text) = message_text(message);
             let input = json!({
                 "from": take_chars(&message.sender, 300),
@@ -1560,37 +1107,9 @@ mod tests {
         assert!(pass, "FAIL: {REFERENCE} failed {reference_failed} requests; {CANDIDATE} misses {} of {found}, wrong dates at emails {candidate_wrong:?}", misses.len());
     }
 
-    /// Live check against TypeSafe; run with TYPESAFE_API_KEY set:
-    /// cargo test --manifest-path src-tauri/Cargo.toml live_jev -- --ignored --nocapture
-    #[tokio::test]
-    #[ignore]
-    async fn live_jev_classifies_a_recruiter_email() {
-        let key = std::env::var("TYPESAFE_API_KEY").expect("TYPESAFE_API_KEY");
-        let message = TriageInput {
-            id: 1,
-            thread_id: None,
-            sender: "Adam Watson <a.watson@recruiter.example>".into(),
-            subject: "Full Stack Java Contract | Leeds | £525/day".into(),
-            snippet: String::new(),
-            body: Some("From: Adam\nTo: me@example.com\nDate: x\nSubject: y\n\nHi, are you available for a quick call on Tuesday about this contract role? Please reply with your CV.".into()),
-            received_at: "2026-09-20T10:00:00Z".into(),
-        };
-        let client = reqwest::Client::new();
-        let answers = ask_jev(&client, &Endpoints::Production.jev(), &key, jev_state(&message, &["me@example.com".into()])).await.unwrap();
-        println!("{answers:?}");
-        assert_eq!(answers.category, "jobs");
-        assert!(answers.needs_reply > 0.5);
-    }
-
-    /// One loopback server for both sorting hosts: Jev's path gets an
-    /// unsure classification (so the summary step runs), anything else a
-    /// 400. Returns the port and the paths it was asked for.
+    /// A loopback server that answers every request with a 400. Returns the
+    /// port and the paths it was asked for.
     async fn sorting_fixture() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        sorting_fixture_with(|_| {}).await
-    }
-
-    /// The fixture, calling `on_request` with each path before it answers.
-    async fn sorting_fixture_with(on_request: impl Fn(&str) + Send + 'static) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1616,17 +1135,9 @@ mod tests {
                     request.extend_from_slice(&buf[..n]);
                 }
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                seen.lock().unwrap().push(path.clone());
-                on_request(&path);
-                let (status, body) = if path == "/v1/systemone" {
-                    (200, json!({"model": "jev-test", "answers": {
-                        "category": {"choice": "work", "confidence": 0.3},
-                        "needs_reply": {"noul": 0.2}, "action_required": {"noul": 0.2}, "has_date": {"noul": 0.1},
-                        "importance": {"score": 0.4}}}).to_string())
-                } else {
-                    (400, "{}".to_string())
-                };
-                let reply = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                seen.lock().unwrap().push(path);
+                let body = "{}";
+                let reply = format!("HTTP/1.1 400 Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = stream.write_all(reply.as_bytes()).await;
                 let _ = stream.shutdown().await;
             }
@@ -1634,40 +1145,8 @@ mod tests {
         (port, paths)
     }
 
-    /// Sorting with an OpenAI key whose saved model the registry disabled:
-    /// Jev classifies, the summary step sends nothing to OpenAI, no other
-    /// AI answers in its place, the run records the disabled message and
-    /// the message stays untriaged.
     fn ann(id: i64) -> TriageInput {
         TriageInput { id, thread_id: None, sender: "Ann <ann@example.com>".into(), subject: "Quarterly figures".into(), snippet: String::new(), body: Some("Please see the figures.".into()), received_at: "2026-09-20T10:00:00Z".into() }
-    }
-
-    fn typesafe_and_openai() -> TriageKeys {
-        TriageKeys { typesafe: Some("ts-test-not-real".into()), openai: Some("sk-test-not-sent".into()), openai_model: "gpt-5.6-luna".into(), assistant: None }
-    }
-
-    /// TypeSafe and the OpenAI summary follow the registry's terms for each
-    /// message (review B, I-4): a copy that tightens one stops what goes to it.
-    #[tokio::test]
-    async fn typesafe_and_the_openai_summary_follow_a_tightened_registry() {
-        use crate::ai::registry::DataTerms;
-        let db = crate::db::test_database();
-        let (port, paths) = sorting_fixture().await;
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
-        let owners = ["me@example.com".to_string()];
-        {
-            let _registry = crate::ai::registry::test_override::with(|r| r.providers.iter_mut().find(|p| p.id == "typesafe").unwrap().data_terms = DataTerms::Unknown);
-            let outcome = triage_one(&db, &client, Endpoints::Loopback(port), &typesafe_and_openai(), &owners, "en", ann(7)).await;
-            assert!(paths.lock().unwrap().is_empty(), "nothing sent: {:?}", paths.lock().unwrap());
-            assert!(outcome.error.as_deref().is_some_and(|e| e.starts_with("Gmail and Calendar content is not sent to ")), "{:?}", outcome.error);
-            assert!(!outcome.triaged);
-        }
-        let _registry = crate::ai::registry::test_override::with(|r| r.providers.iter_mut().find(|p| p.id == "openai").unwrap().data_terms = DataTerms::NeedsBillingConfirmation);
-        let outcome = triage_one(&db, &client, Endpoints::Loopback(port), &typesafe_and_openai(), &owners, "en", ann(8)).await;
-        assert_eq!(paths.lock().unwrap().as_slice(), ["/v1/systemone"], "Jev classified; nothing went to OpenAI");
-        let Err(crate::ai::mail_policy::Blocked::NeedsConsent(request)) = crate::ai::mail_policy::may_send_to(&db, "openai") else { panic!("OpenAI needs consent now") };
-        assert_eq!(outcome.error, Some(request.to_error()));
-        assert!(!outcome.summarized);
     }
 
     /// A router whose chosen AI is an Ollama cloud model reached through the
@@ -1702,24 +1181,17 @@ mod tests {
         router
     }
 
-    /// The chosen AI is asked about again before each message, on both of
-    /// its paths: classifying with the summary in one call, and the summary
-    /// after Jev classified (review B, I-3). Asked here, about a model that
-    /// may not receive mail, it stops both before anything is sent.
+    /// The chosen AI is asked about again before each message (review B,
+    /// I-3). Asked here, about a model that may not receive mail, it stops
+    /// the message before anything is sent.
     #[tokio::test]
     async fn the_chosen_ai_is_asked_about_before_each_message_it_would_get() {
         let db = crate::db::test_database();
         let (port, paths) = sorting_fixture().await;
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
         let owners = ["me@example.com".to_string()];
-        let chosen_only = TriageKeys { typesafe: None, openai: None, openai_model: String::new(), assistant: Some(local_ai_saved(&db, port)) };
-        let outcome = triage_one(&db, &client, Endpoints::Loopback(port), &chosen_only, &owners, "en", ann(9)).await;
+        let chosen_only = TriageKeys { assistant: Some(local_ai_saved(&db, port)) };
+        let outcome = triage_one(&db, &chosen_only, &owners, "en", ann(9)).await;
         assert!(paths.lock().unwrap().is_empty(), "nothing sent: {:?}", paths.lock().unwrap());
-        assert!(outcome.error.as_deref().is_some_and(|e| e.starts_with("Gmail and Calendar content is not sent to ")), "{:?}", outcome.error);
-
-        let with_jev = TriageKeys { typesafe: Some("ts-test-not-real".into()), ..chosen_only };
-        let outcome = triage_one(&db, &client, Endpoints::Loopback(port), &with_jev, &owners, "en", ann(10)).await;
-        assert_eq!(paths.lock().unwrap().as_slice(), ["/v1/systemone"], "Jev classified; the summary was not asked of the chosen AI");
         assert!(outcome.error.as_deref().is_some_and(|e| e.starts_with("Gmail and Calendar content is not sent to ")), "{:?}", outcome.error);
     }
 
@@ -1740,9 +1212,9 @@ mod tests {
         let _offered = crate::ai::jarvis_proxy::tests::offer(&server.base);
         let mut router = crate::ai::AiRouter::new("").without_keys();
         router.load_from_db(&db);
-        let keys = TriageKeys { typesafe: None, openai: None, openai_model: String::new(), assistant: Some(router) };
+        let keys = TriageKeys { assistant: Some(router) };
 
-        let run = run_on(&db, keys, "en", Endpoints::Loopback(0)).await.unwrap();
+        let run = run(&db, keys, "en").await.unwrap();
         let sent = server.seen().len();
         assert!((1..=4).contains(&sent), "{sent} requests for 12 emails");
         assert_eq!((run.triaged, run.failed, run.remaining), (0, 12, 12));
@@ -1758,8 +1230,8 @@ mod tests {
     /// router the run built when it began, not a choice saved since (review
     /// B, r4-m1). Gemini is chosen and agreed to and a run begins; the user
     /// then chooses Claude and withdraws Gemini. The run would still send to
-    /// Gemini, so its messages stop, on both of the chosen AI's paths. The
-    /// router holds no key: a message let through would fail on this Mac.
+    /// Gemini, so its messages stop. The router holds no key: a message let
+    /// through would fail on this Mac.
     #[tokio::test]
     async fn a_run_judges_the_ai_it_sends_on_not_one_chosen_since() {
         use crate::ai::mail_policy::test_support::{agree_to_gemini, use_ai};
@@ -1773,108 +1245,10 @@ mod tests {
         crate::ai::consent::revoke(&db, &crate::ai::consent::Subject { provider: "gemini".into(), base_url: String::new() }).unwrap();
         assert_eq!(crate::ai::mail_policy::check(&db), Ok(()), "the choice saved now, Claude, may receive mail");
 
-        let (port, paths) = sorting_fixture().await;
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
         let owners = ["me@example.com".to_string()];
-        let chosen_only = TriageKeys { typesafe: None, openai: None, openai_model: String::new(), assistant: Some(router) };
-        let outcome = triage_one(&db, &client, Endpoints::Loopback(port), &chosen_only, &owners, "en", ann(11)).await;
+        let chosen_only = TriageKeys { assistant: Some(router) };
+        let outcome = triage_one(&db, &chosen_only, &owners, "en", ann(11)).await;
         assert!(asks_consent_for_gemini(&outcome.error), "{:?}", outcome.error);
-        assert!(paths.lock().unwrap().is_empty(), "{:?}", paths.lock().unwrap());
-
-        let with_jev = TriageKeys { typesafe: Some("ts-test-not-real".into()), ..chosen_only };
-        let outcome = triage_one(&db, &client, Endpoints::Loopback(port), &with_jev, &owners, "en", ann(12)).await;
-        assert_eq!(paths.lock().unwrap().as_slice(), ["/v1/systemone"], "Jev classified; the summary was not asked of Gemini");
-        assert!(asks_consent_for_gemini(&outcome.error), "{:?}", outcome.error);
-    }
-
-    /// The OpenAI summary's gate is asked only with an OpenAI key (review
-    /// A, N-4). With none, OpenAI's tightened terms raise no notice for a
-    /// service the user does not use, and the summary goes to the chosen AI
-    /// as before (Claude here, with no key, so it fails on this Mac). With
-    /// a key the summary is refused with OpenAI's consent card, as before.
-    /// Nothing reaches OpenAI either way.
-    #[tokio::test]
-    async fn the_openai_summary_asks_the_gate_only_with_an_openai_key() {
-        use crate::ai::mail_policy::test_support::use_ai;
-        use crate::ai::registry::DataTerms;
-        let db = crate::db::test_database();
-        use_ai(&db, "claude", None);
-        let _registry = crate::ai::registry::test_override::with(|r| r.providers.iter_mut().find(|p| p.id == "openai").unwrap().data_terms = DataTerms::NeedsBillingConfirmation);
-        let mut router = crate::ai::AiRouter::new("").without_keys();
-        router.load_from_db(&db);
-        let (port, paths) = sorting_fixture().await;
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
-        let owners = ["me@example.com".to_string()];
-        let asks_openai = |line: &String| line.contains("openai's terms");
-
-        let no_openai_key = TriageKeys { typesafe: Some("ts-test-not-real".into()), openai: None, openai_model: "gpt-5.6-luna".into(), assistant: Some(router) };
-        let mut outcome = None;
-        let logged = crate::test_log::capture(|| async { outcome = Some(triage_one(&db, &client, Endpoints::Loopback(port), &no_openai_key, &owners, "en", ann(21)).await) }).await;
-        assert!(!logged.iter().any(asks_openai), "no OpenAI notice: {logged:?}");
-        let error = outcome.unwrap().error.unwrap_or_default();
-        assert!(error.contains("Claude") && !error.contains("openai"), "the summary was asked of the chosen AI: {error}");
-        assert_eq!(std::mem::take(&mut *paths.lock().unwrap()), ["/v1/systemone"]);
-
-        let with_key = TriageKeys { openai: Some("sk-test-not-sent".into()), ..no_openai_key };
-        let outcome = triage_one(&db, &client, Endpoints::Loopback(port), &with_key, &owners, "en", ann(22)).await;
-        let Err(crate::ai::mail_policy::Blocked::NeedsConsent(request)) = crate::ai::mail_policy::may_send_to(&db, "openai") else { panic!("OpenAI needs consent") };
-        assert_eq!(outcome.error, Some(request.to_error()));
-        assert_eq!(paths.lock().unwrap().as_slice(), ["/v1/systemone"], "nothing reached OpenAI");
-    }
-
-    /// A consent withdrawn while a sort run is going stops the messages not
-    /// sent yet (review B, I-3): the gate is asked again before each one.
-    /// Ann's two emails are sorted one after the other (one sender's mail
-    /// goes in order); the consent is withdrawn when the first reaches OpenAI.
-    #[tokio::test]
-    async fn withdrawing_consent_during_a_sort_run_stops_the_next_message() {
-        use crate::ai::registry::DataTerms;
-        let db = std::sync::Arc::new(crate::db::test_database());
-        crate::mail::store::upsert_account(&db, "a", "me@example.com", true).unwrap();
-        db.conn.lock().unwrap().execute_batch("INSERT INTO mail_messages(id,account_id,provider_id,sender,subject,body,received_at) VALUES
-            (1,'a','p1','Ann <ann@example.com>','Quarterly figures','Please see the figures.','2026-09-20T10:00:00Z'),
-            (2,'a','p2','Ann <ann@example.com>','Quarterly figures again','Please see the new figures.','2026-09-20T11:00:00Z');").unwrap();
-        let _registry = crate::ai::registry::test_override::with(|r| r.providers.iter_mut().find(|p| p.id == "openai").unwrap().data_terms = DataTerms::NeedsBillingConfirmation);
-        let openai = crate::ai::consent::Subject { provider: "openai".into(), base_url: String::new() };
-        crate::ai::consent::give(&db, &openai, DataTerms::NeedsBillingConfirmation).unwrap();
-        let withdraw = (db.clone(), openai.clone());
-        let (port, paths) = sorting_fixture_with(move |path| {
-            if path == "/v1/responses" {
-                crate::ai::consent::revoke(&withdraw.0, &withdraw.1).unwrap();
-            }
-        })
-        .await;
-        run_on(&db, typesafe_and_openai(), "en", Endpoints::Loopback(port)).await.unwrap();
-        let asked = paths.lock().unwrap().clone();
-        let second = asked.iter().rposition(|p| p == "/v1/systemone").unwrap();
-        assert_eq!(asked.iter().filter(|p| *p == "/v1/systemone").count(), 2, "{asked:?}");
-        assert!(asked[..second].iter().any(|p| p == "/v1/responses"), "the first email reached OpenAI: {asked:?}");
-        assert!(!asked[second..].iter().any(|p| p == "/v1/responses"), "the second did not: {asked:?}");
-    }
-
-    #[tokio::test]
-    async fn sorting_on_a_disabled_openai_model_sends_nothing_and_records_why() {
-        let db = crate::db::test_database();
-        let (port, paths) = sorting_fixture().await;
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
-        let message = TriageInput { id: 7, thread_id: None, sender: "Ann <ann@example.com>".into(), subject: "Quarterly figures".into(), snippet: String::new(), body: Some("Please see the figures.".into()), received_at: "2026-09-20T10:00:00Z".into() };
-        let keys = |model: &str| TriageKeys { typesafe: Some("ts-test-not-real".into()), openai: Some("sk-test-not-sent".into()), openai_model: model.into(), assistant: None };
-
-        // The fixture is reached as it should be: with the model active, the
-        // summary request goes to the loopback "OpenAI" (which refuses it).
-        let active = triage_one(&db, &client, Endpoints::Loopback(port), &keys("gpt-5.6-luna"), &["me@example.com".into()], "en", message.clone()).await;
-        let asked = std::mem::take(&mut *paths.lock().unwrap());
-        assert!(asked.len() >= 2 && asked[0] == "/v1/systemone" && asked[1..].iter().all(|p| p == "/v1/responses"), "{asked:?} {:?}", active.error);
-
-        let _registry = crate::ai::registry::test_override::with(|r| {
-            let entry = r.models.iter_mut().find(|m| m.id == "gpt-5.6-luna").unwrap();
-            entry.status = crate::ai::registry::Status::Disabled;
-            entry.replacement = Some("gpt-6-luna".into());
-        });
-        let outcome = triage_one(&db, &client, Endpoints::Loopback(port), &keys("gpt-5.6-luna"), &["me@example.com".into()], "en", message).await;
-        let expected = crate::ai::disabled::Disabled { provider: "openai".into(), model: "gpt-5.6-luna".into(), replacement: Some("gpt-6-luna".into()) }.message(crate::ai::bedrock::UiLanguage::En);
-        assert_eq!(outcome.error.as_deref(), Some(expected.as_str()));
-        assert_eq!(paths.lock().unwrap().as_slice(), ["/v1/systemone"], "Jev classified; nothing went to OpenAI");
-        assert!(!outcome.triaged && !outcome.summarized, "the message stays untriaged for the next run");
+        assert!(!outcome.triaged);
     }
 }

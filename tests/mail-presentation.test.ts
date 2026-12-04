@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { analysisSource, fileSize, gaveUpText, MAIL_SORT_MAX_TRIES, mailSourceUrl, parseSender, readableBody, revealMailSource } from '../src/lib/mail-presentation.ts';
 import { translate, type MessageKey } from '../src/i18n/catalog.ts';
 
@@ -132,4 +133,12 @@ test('mail that sorting gave up on is reported in both languages, and nothing is
   assert.equal(gaveUpText(2, zh), '有 2 封郵件嘗試整理 3 次仍未成功。');
   assert.equal(translate('en', 'mailSortTryAgain'), 'Try again');
   assert.equal(translate('zh-HK', 'mailSortTryAgain'), '再試一次');
+});
+
+test('an email sorted by an older version still opens, with no TypeSafe label', () => {
+  // Rows sorted before TypeSafe was removed hold decided_by 'jev' or 'luna':
+  // the AI card names a source only for 'ai' and shows nothing for the rest.
+  const card = readFileSync(new URL('../src/components/mail/MailItems.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(card, /Jev|TypeSafe/);
+  assert.match(card, /triage\.decided_by === "ai" && </);
 });

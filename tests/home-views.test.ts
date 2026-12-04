@@ -73,7 +73,7 @@ test('followUpsDue lists overdue then due today, nothing later', () => {
 });
 
 test('filedCount counts sorted mail that does not need attention, or null without triage', () => {
-  const triage = { enabled: true, typesafe_key: true, openai_key: true, chosen_ai: null, untriaged: 4, attention: 3, open_items: 2, categories: [['work', 5], ['promotions', 6]] } as MailTriageStatus;
+  const triage = { enabled: true, openai_key: true, chosen_ai: null, untriaged: 4, attention: 3, open_items: 2, categories: [['work', 5], ['promotions', 6]] } as MailTriageStatus;
   assert.equal(filedCount(triage), 8);
   assert.equal(filedCount(null), null);
   assert.equal(filedCount({ ...triage, categories: [], attention: 0 }), null);

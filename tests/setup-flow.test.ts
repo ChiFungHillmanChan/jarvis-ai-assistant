@@ -44,27 +44,21 @@ const en = (value: string) => value;
 const zh = (_en: string, value: string) => value;
 
 test('the AI sorting consent names who receives the mail', () => {
-  const chosenOnly = { typesafe_key: false, chosen_ai: 'OpenAI' };
+  const chosenOnly = { chosen_ai: 'OpenAI' };
   assert.match(triageConsentText(chosenOnly, en), /sent to OpenAI/);
   assert.doesNotMatch(triageConsentText(chosenOnly, en), /TypeSafe/);
   assert.match(triageConsentText(chosenOnly, zh), /OpenAI/);
-
-  // With a TypeSafe key, Jev classifies every email and the chosen AI writes summaries.
-  const withJev = { typesafe_key: true, chosen_ai: 'Claude' };
-  assert.match(triageConsentText(withJev, en), /TypeSafe Jev/);
-  assert.match(triageConsentText(withJev, en), /go to Claude/);
-  assert.match(triageConsentText(withJev, zh), /TypeSafe Jev.*Claude/);
+  assert.match(triageConsentText({ chosen_ai: 'JARVIS AI' }, en), /sent to JARVIS AI/);
 
   // Ollama runs on this Mac: nothing leaves it.
-  assert.match(triageConsentText({ typesafe_key: false, chosen_ai: 'Ollama' }, en), /does not leave this Mac/);
+  assert.match(triageConsentText({ chosen_ai: 'Ollama' }, en), /does not leave this Mac/);
 });
 
 test('the AI sorting consent is written Chinese, not colloquial Cantonese', () => {
   for (const triage of [
-    { typesafe_key: false, chosen_ai: 'OpenAI' },
-    { typesafe_key: true, chosen_ai: 'Gemini' },
-    { typesafe_key: true, chosen_ai: null },
-    { typesafe_key: false, chosen_ai: 'Ollama' },
+    { chosen_ai: 'OpenAI' },
+    { chosen_ai: 'Gemini' },
+    { chosen_ai: 'Ollama' },
   ]) {
     assert.doesNotMatch(triageConsentText(triage, zh), /[係嘅咗唔啲嚟咁冇]/);
   }

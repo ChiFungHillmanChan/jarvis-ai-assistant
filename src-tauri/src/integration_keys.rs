@@ -19,12 +19,11 @@ pub const KEYCHAIN_MARKER: &str = "__keychain__";
 /// The integration credentials, as (preference key, environment variable).
 /// The preference key doubles as the Keychain account, so there is exactly one
 /// name per credential to keep straight.
-pub const INTEGRATION_KEYS: [(&str, &str); 5] = [
+pub const INTEGRATION_KEYS: [(&str, &str); 4] = [
     ("github_token", "GITHUB_TOKEN"),
     ("notion_api_key", "NOTION_API_KEY"),
     ("obsidian_api_key", "OBSIDIAN_API_KEY"),
     ("minimax_api_key", "MINIMAX_API_KEY"),
-    ("typesafe_api_key", "TYPESAFE_API_KEY"),
 ];
 
 fn env_var_for(key: &str) -> Option<&'static str> {
@@ -646,7 +645,6 @@ mod tests {
                 "notion_api_key",
                 "obsidian_api_key",
                 "minimax_api_key",
-                "typesafe_api_key",
             ]
         );
     }

@@ -96,7 +96,7 @@ export async function setApiKey(provider: string, value: string): Promise<void> 
   return invoke("set_api_key", { provider, value });
 }
 // Deleting a saved key is its own form of set_api_key: a blank value is
-// refused unless `remove` is set. Works for gemini, claude, openai and typesafe.
+// refused unless `remove` is set. Works for gemini, claude and openai.
 export async function removeApiKey(provider: string): Promise<void> {
   return invoke("set_api_key", { provider, value: "", remove: true });
 }

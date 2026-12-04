@@ -442,12 +442,11 @@ pub(crate) const REQUIRED_DEFAULTS: &[(&str, &str)] = &[
     ("premium", "bedrock"),
     ("mail_analysis", "openai"),
     ("mail_sort", "openai"),
-    ("mail_sort", "typesafe"),
     ("stt", "gemini"),
     ("stt", "whisper"),
     ("tts", "minimax"),
 ];
-pub(crate) const REQUIRED_PROVIDERS: &[&str] = &["openai", "claude", "gemini", "bedrock", "ollama", "ollama_cloud", "typesafe", "minimax", "whisper"];
+pub(crate) const REQUIRED_PROVIDERS: &[&str] = &["openai", "claude", "gemini", "bedrock", "ollama", "ollama_cloud", "minimax", "whisper"];
 
 impl Registry {
     /// Parse and check a registry. The error says what is wrong without

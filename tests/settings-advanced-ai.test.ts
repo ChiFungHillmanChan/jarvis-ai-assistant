@@ -166,15 +166,13 @@ test('SecretField takes its own Remove confirm, and keeps the old one when none 
   assert.match(field, /message: removeConfirm \?\? text\('Remove this key from Keychain\?', '要從鑰匙圈移除此密鑰嗎？'\)/);
 });
 
-test('every key, TypeSafe included, has one field and a Remove through set_api_key', () => {
+test('every key has one field and a Remove through set_api_key, and there is no TypeSafe key', () => {
   const commands = source('src/lib/commands.ts');
   assert.match(commands, /export async function removeApiKey\(provider: string\)[\s\S]*?invoke\("set_api_key", \{ provider, value: "", remove: true \}\)/);
   const cloud = source(ADV + 'CloudProviders.tsx');
-  for (const id of ['gemini', 'claude', 'openai', 'typesafe']) assert.match(cloud, new RegExp(`'${id}'`));
+  for (const id of ['gemini', 'claude', 'openai']) assert.match(cloud, new RegExp(`'${id}'`));
   assert.match(cloud, /removeApiKey\(/);
-  // TypeSafe's saved state comes from the mail workspace, which never returns the key.
-  assert.match(cloud, /triage\.typesafe_key/);
-  assert.doesNotMatch(cloud, /getPreference\('typesafe_api_key'\)/);
+  assert.doesNotMatch(cloud, /typesafe/i);
 });
 
 test('AWS uses the shared regions, and its Remove says when it fails', () => {
@@ -268,7 +266,7 @@ test('a key Remove that worked says so even when the saved-key status cannot be 
 // Review fix 4: 密鑰, as Your AI and LocalMailSetup say.
 test('the Advanced AI pages and the key rows say 密鑰', () => {
   for (const file of ALL) assert.doesNotMatch(source(file), /金鑰/, file);
-  for (const id of ['key-gemini', 'key-claude', 'key-openai', 'key-typesafe']) {
+  for (const id of ['key-gemini', 'key-claude', 'key-openai']) {
     const r = ROWS.find(x => x.id === id)!;
     assert.match(JSON.stringify(r), /密鑰/, id);
     assert.doesNotMatch(JSON.stringify(r), /金鑰/, id);

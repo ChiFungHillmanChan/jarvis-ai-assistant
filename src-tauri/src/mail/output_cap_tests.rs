@@ -153,8 +153,8 @@ async fn mail_analysis_with_the_chosen_ai_asks_for_the_registry_cap() {
     assert_eq!(seen[0].1["options"]["num_predict"], json!(ANALYSIS_CAP));
 }
 
-/// mail/triage.rs: AI sorting with the AI chosen in setup (no TypeSafe or
-/// OpenAI key), through the public run.
+/// mail/triage.rs: AI sorting with the AI chosen in setup, through the
+/// public run.
 #[tokio::test]
 async fn ai_sorting_with_the_chosen_ai_asks_for_the_registry_cap() {
     let _registry = registry_with_caps();
@@ -180,7 +180,7 @@ async fn ai_sorting_with_the_chosen_ai_asks_for_the_registry_cap() {
              INSERT INTO provider_chain(position, provider_type, endpoint_id, model_id, enabled, base_url) VALUES (0, 'local', 'loopback', 'fixture-model', 1, NULL);"
         ))
         .unwrap();
-    let keys = super::triage::TriageKeys { typesafe: None, openai: None, openai_model: String::new(), assistant: Some(chosen_local_ai(port)) };
+    let keys = super::triage::TriageKeys { assistant: Some(chosen_local_ai(port)) };
     let run = tokio::time::timeout(Duration::from_secs(10), super::triage::run(&db, keys, "en")).await.expect("the loopback reply arrives");
     assert!(run.is_ok(), "{:?}", run.err());
     let seen = seen.lock().unwrap();
