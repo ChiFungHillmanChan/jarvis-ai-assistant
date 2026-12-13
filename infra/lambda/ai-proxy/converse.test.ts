@@ -33,6 +33,7 @@ function fakeDeps(over: Record<string, any> = {}, limitsOver: Record<string, any
     loadGrants: async () => { calls.trialReads++; return []; },
     reserveTrial: async (...args: any[]) => { calls.reserved.push(args); return true; },
     createTrial: async (item: any) => { calls.trials.push(item); return true; },
+    trialEligible: async (username: string) => { calls.eligible = [...(calls.eligible ?? []), username]; return true; },
     periodUsed: async () => 1_000_000,
     // No override: every test below that does not set one is the behaviour of a user who is not on the test allowlist.
     loadOverride: async () => null,
@@ -80,7 +81,7 @@ function fakeSink(over: Record<string, any> = {}) {
   return { out, sink };
 }
 
-const caller = { userId: 'u1', appVersion: '0.6.0' };
+const caller = { userId: 'u1', username: 'google_123', appVersion: '0.6.0' };
 const NO_TRIALS = { ...DEFAULT_CONFIG, autoTrialCreditMicros: 0 };
 /** The automatic trial as the server writes it, created on 1 November. */
 const TRIAL = { userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-11-01T00:00:00.000Z', validUntil: '2026-12-01T00:00:00.000Z', createdAt: '2026-11-01T00:00:00.000Z', createdBy: 'auto-trial' };
@@ -656,6 +657,21 @@ test('a signed-in user with no grant gets the automatic trial on their first req
   assert.equal(out.status, 200);
   assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 } });
   assert.equal(calls.meter[0].periodKey, 'gauto-trial');
+});
+
+test('an account that is not eligible (not on the waitlist) gets no trial: 402 not_entitled, no counter, no row, no model call', async () => {
+  const { deps, calls } = fakeDeps({ ...NEW_USER, trialEligible: async (username: string) => { calls.eligible = [username]; return false; } }); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled' }]);
+  assert.deepEqual(calls.eligible, ['google_123'], 'asked with the Cognito username, the key AdminGetUser needs');
+  assert.deepEqual([calls.trialReads, calls.reserved.length, calls.trials.length, calls.opened.length], [1, 0, 0, 0]);
+});
+
+test('eligibility is never asked for a user who already has a grant', async () => {
+  const { deps, calls } = fakeDeps(); const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink);
+  assert.equal(out.status, 200);
+  assert.equal(calls.eligible, undefined);
 });
 
 test('a user who already has the trial is served from it without another write', async () => {

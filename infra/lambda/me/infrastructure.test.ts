@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { paymentTemplate } from '../../test-support/payment-template.cjs';
-import { appStackIds, meFunctionEnvironment } from '../../test-support/app-stacks.cjs';
+import { appStackIds, meFunctionEnvironment, proxyFunctionEnvironment } from '../../test-support/app-stacks.cjs';
 
 const ofType = (template: any, type: string): any[] =>
   Object.values(template.Resources).filter((r: any) => r.Type === type);
@@ -150,4 +150,23 @@ test('every env runs the AI proxy, and with it the automatic trial', () => {
     assert.ok(appStackIds(env).includes(`Jarvis-${env}-AiProxy`), env);
     assert.equal(meFunctionEnvironment(env).AI_AUTO_TRIAL, 'on', env);
   }
+});
+
+test('only prod limits the automatic trial to the website\'s waitlist, in /me and in the proxy alike', () => {
+  for (const env of ['sandbox', 'dev']) {
+    assert.equal(meFunctionEnvironment(env).WAITLIST_TABLE, undefined, env);
+    assert.equal(proxyFunctionEnvironment(env).WAITLIST_TABLE, undefined, env);
+  }
+  assert.equal(meFunctionEnvironment('prod').WAITLIST_TABLE, 'jarvis-website-beta-production');
+  assert.equal(proxyFunctionEnvironment('prod').WAITLIST_TABLE, 'jarvis-website-beta-production');
+});
+
+test('with a waitlist table, the me function may only read one item of it', () => {
+  const template = paymentTemplate({}, { aiAutoTrial: true, waitlistTableName: 'fixture-waitlist' });
+  assert.equal(meFunction(template).Properties.Environment.Variables.WAITLIST_TABLE, 'fixture-waitlist');
+  assert.deepEqual(meStatements(template, 'fixture-waitlist').map((st: any) => [st.Effect, st.Action]), [['Allow', 'dynamodb:GetItem']]);
+  // Without one, /me has no access to it.
+  const plain = paymentTemplate({}, { aiAutoTrial: true });
+  assert.equal(meFunction(plain).Properties.Environment.Variables.WAITLIST_TABLE, undefined);
+  assert.deepEqual(meStatements(plain, 'waitlist'), []);
 });

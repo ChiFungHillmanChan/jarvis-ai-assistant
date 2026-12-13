@@ -26,6 +26,8 @@ export interface PaymentStackProps extends cdk.StackProps {
   aiTables: AiTables;
   /** True only where the AI proxy runs: /me then gives a signed-in user with no grant their one automatic trial. */
   aiAutoTrial?: boolean;
+  /** The website's waitlist table: when set, /me gives an automatic trial only to an account on it (lambda/ai-proxy/waitlist.ts). */
+  waitlistTableName?: string;
   /** Where the top-up alarms are sent. Without it the alarms exist but email nobody. */
   billingAlertEmail?: string;
 }
@@ -253,6 +255,14 @@ export class PaymentStack extends cdk.Stack {
         conditions: { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['#auto-trial-day'] } },
       }));
       props.aiTables.grants.encryptionKey?.grant(meFn, 'kms:Encrypt', 'kms:GenerateDataKey*');
+      if (props.waitlistTableName) {
+        // One GetItem on the website's waitlist table (AWS owned key: no KMS grant). AdminGetUser is granted below.
+        meFn.addEnvironment('WAITLIST_TABLE', props.waitlistTableName);
+        meFn.addToRolePolicy(new iam.PolicyStatement({
+          actions: ['dynamodb:GetItem'],
+          resources: [`arn:aws:dynamodb:${this.region}:${this.account}:table/${props.waitlistTableName}`],
+        }));
+      }
     }
     props.aiTables.period.grantReadData(meFn);
     props.aiTables.config.grantReadData(meFn);

@@ -205,8 +205,9 @@ console.log = (line: string) => { logged.push(JSON.parse(line)); };
  * A grants table with DynamoDB's conditional behaviour: a second put of the same key is refused, and a day's
  * counter row takes a user once and refuses a new user when it is full.
  */
-function fakeGrants(rows: any[] = [], days: Record<string, Set<string>> = {}) {
+function fakeGrants(rows: any[] = [], days: Record<string, Set<string>> = {}, eligibleUsers: ((userId: string) => boolean) = () => true) {
   const calls = { reload: 0, reserve: 0, create: 0 };
+  const asked: string[] = [];
   const ioFor = (userId: string) => ({
     reload: async () => { calls.reload++; await null; return rows.filter(r => r.userId === userId).map(r => ({ ...r })); },
     reserve: async (day: string, max: number) => {
@@ -224,8 +225,9 @@ function fakeGrants(rows: any[] = [], days: Record<string, Set<string>> = {}) {
       rows.push({ ...item });
       return true;
     },
+    eligible: async () => { asked.push(userId); await null; return eligibleUsers(userId); },
   });
-  return { rows, days, calls, io: ioFor('u1'), ioFor };
+  return { rows, days, calls, asked, io: ioFor('u1'), ioFor };
 }
 const stored = (over = {}) => ({ userId: 'u1', ...grant(over) });
 
@@ -454,4 +456,38 @@ test('creating a trial and refusing one for the daily limit each log one usage-o
   await ensureTrial('user-id-1', undefined, [], one, now, t.ioFor('user-id-1'));
   await ensureTrial('user-id-1', undefined, [stored({ userId: 'user-id-1' })], one, now, t.ioFor('user-id-1'));
   assert.deepEqual(logged, []);
+});
+
+// ---- eligibility (prod: on the website's waitlist) ----
+
+test('an account that is not eligible gets no trial, takes none of the day\'s places, and is logged without its id', async () => {
+  const t = fakeGrants([], {}, user => user !== 'outsider');
+  logged.length = 0;
+  assert.deepEqual(await ensureTrial('outsider', undefined, [], LIMIT_2, now, t.ioFor('outsider')), []);
+  assert.deepEqual(t.calls, { reload: 1, reserve: 0, create: 0 });
+  assert.deepEqual(t.days, {});
+  assert.deepEqual(logged, [{ event: 'auto_trial_refused', reason: 'not_eligible', userHash: userHash('outsider'), hkDay: '2026-11-15' }]);
+  assert.equal(denial(resolvePlan(undefined, [], LIMIT_2, now), 0, false), 'not_entitled');
+  // The day's two places are still there for eligible accounts.
+  for (const user of ['u1', 'u2']) assert.equal((await ensureTrial(user, undefined, [], LIMIT_2, now, t.ioFor(user))).length, 1, user);
+});
+
+test('eligibility is asked only for a user with no grant row of any kind, after the consistent re-read', async () => {
+  const t = fakeGrants([stored({ grantId: 'founder' })]);
+  // The first read missed the founder's grant: the re-read finds it, so eligibility is never asked.
+  assert.equal((await ensureTrial('u1', undefined, [], TRIALS_ON, now, t.io)).length, 1);
+  assert.deepEqual(t.asked, []);
+  // A user who already has a grant is not even re-read.
+  assert.equal((await ensureTrial('u1', undefined, [grant()], TRIALS_ON, now, t.io)).length, 1);
+  assert.deepEqual(t.asked, []);
+  // Trials off: nothing is asked either.
+  assert.deepEqual(await ensureTrial('u1', undefined, [], DEFAULT_CONFIG, now, fakeGrants().io), []);
+});
+
+test('an eligible account that is refused for one request can still get its trial on a later one', async () => {
+  let open = false;
+  const t = fakeGrants([], {}, () => open);
+  assert.deepEqual(await ensureTrial('u1', undefined, [], TRIALS_ON, now, t.io), []);
+  open = true;
+  assert.equal((await ensureTrial('u1', undefined, [], TRIALS_ON, now, t.io)).length, 1);
 });

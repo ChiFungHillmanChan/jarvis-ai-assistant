@@ -6,7 +6,7 @@ import { loadTs } from '../../test-support/load-ts.cjs';
 // The handler builds its token verifier and deps when it loads, so stub them first. No AWS call is made.
 const { CognitoJwtVerifier } = createRequire(import.meta.url)('aws-jwt-verify');
 const jwtErrors = createRequire(import.meta.url)('aws-jwt-verify/error');
-let verifyImpl: () => Promise<{ sub: string }> = async () => ({ sub: 'u1' });
+let verifyImpl: () => Promise<{ sub: string; username?: string }> = async () => ({ sub: 'u1', username: 'google_123' });
 CognitoJwtVerifier.create = () => ({ verify: () => verifyImpl() });
 const responses: { status: number; body: string }[] = [];
 let failWrites = false;
@@ -54,7 +54,19 @@ test('the proxy keeps only an app version that /me would also accept', async () 
   for (const [header, expected] of cases) {
     callers.length = 0;
     await handler(event(header), {});
-    assert.deepEqual(callers, [{ userId: 'u1', appVersion: expected }], String(header));
+    assert.deepEqual(callers, [{ userId: 'u1', username: 'google_123', appVersion: expected }], String(header));
+  }
+});
+
+test('the caller carries the token\'s Cognito username (the AdminGetUser key for the waitlist check), empty when absent', async () => {
+  const verify = verifyImpl;
+  verifyImpl = async () => ({ sub: 'u1' });
+  try {
+    callers.length = 0;
+    await handler(event('0.6.0'), {});
+    assert.deepEqual(callers, [{ userId: 'u1', username: '', appVersion: '0.6.0' }]);
+  } finally {
+    verifyImpl = verify;
   }
 });
 

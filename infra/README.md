@@ -375,6 +375,7 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 ### 自動試用的規則（伺服器端）
 
 - 條件：已登入、從未有任何授權（已撤銷及已過期的也算有）、沒有被停用、沒有全域暫停，而且自動試用沒有關閉。
+- **prod 只給 waitlist 上的帳戶（2026-12-13 創辦人決定）。** prod 的 `/me` 及代理設有環境變數 `WAITLIST_TABLE`（網站的 waitlist 表 `jarvis-website-beta-production`，不由 CDK 管理，`bin/jarvis.ts` 只在 prod 設定）。符合上面所有條件的用戶，伺服器先以 `AdminGetUser` 讀出帳戶電郵，去除前後空白並轉為小寫（與網站寫入的格式相同），再讀一次 waitlist 表；表內沒有該電郵時不建立試用、不佔用當日名額，用戶得到 402 `not_entitled`，可以照常申請使用權，由創辦人批准。讀取失敗時同樣不建立試用，下一個請求會再檢查；日誌只記錄 `waitlist_check_failed` 及錯誤名稱，不記錄電郵。sandbox 及 dev 沒有設定 `WAITLIST_TABLE`，任何帳戶都符合資格。
 - 授權列的 `grantId` 固定是 `auto-trial`，以「列不存在才寫入」的條件寫入，所以每名用戶一生只會成功一次；同時到達的請求只會建立一筆。列內記有 `createdBy: "auto-trial"`。
 - 額度、有效期及每日名額在設定列（見下文「JARVIS AI 營運」）的 `autoTrialCreditMicros`（預設 0，即關閉；最多 20000000）、`autoTrialDays`（預設 30，最多 366）及 `autoTrialMaxPerDay`（預設 5，最多 1000）。`autoTrialCreditMicros` 或 `autoTrialMaxPerDay` 設為 0 即關閉自動試用。
 - 預設值只在**設定列不存在**時使用。設定列一旦存在，必須三個欄位齊備才有自動試用；缺少任何一個，自動試用即視為關閉（其他服務照常）。任何一個欄位超出範圍時，整個設定列無效，等同全域暫停。
@@ -981,7 +982,7 @@ node scripts/grant.ts revoke <user-id-或電郵> <grantId> --env prod           
 
 `--env` 預設是 `sandbox`，批准 prod 用戶時必須加 `--env prod`。`--usd` 是已收費美元（最多 100），`--days` 最多 366；兩者都沒有預設值，每次都要寫明。授權是硬性上限：用完或到期後回 402，不會收費。已有授權的用戶再獲授權時，以最新建立的一筆為準。申請時間在 `/me` 的 `accessRequestedAt` 回報給 App，批准後不會自動清除；`pending` 以有沒有有效授權判斷，所以已批准的用戶不會再列出，授權到期後如曾申請則會再列出。
 
-**重新開啟自動試用。** 依上面三個步驟，在第 2 步的指令前加 `TRIALS=on TRIAL_CREDIT=<微美元整數>`；關閉則加 `TRIALS=off`。寫入後最遲約 30 秒生效。開啟時任何能登入的人都可以得到試用（每日最多 `autoTrialMaxPerDay` 人），所以只在確實要公開送出時使用。
+**重新開啟自動試用。** 依上面三個步驟，在第 2 步的指令前加 `TRIALS=on TRIAL_CREDIT=<微美元整數>`；關閉則加 `TRIALS=off`。寫入後最遲約 30 秒生效。開啟時任何能登入的人都可以得到試用（每日最多 `autoTrialMaxPerDay` 人），所以只在確實要公開送出時使用。prod 例外：只有電郵在網站 waitlist 上的帳戶會得到試用（見上文「自動試用的規則」）。
 
 **GuardDuty 與 IAM Access Analyzer 不在 CDK 內，須用 CLI 在 `ap-southeast-1` 與 `ap-northeast-1` 各啟用一次**（每個 region 各自獨立；GuardDuty 未啟用時，finding 警報規則不會收到任何事件）：
 

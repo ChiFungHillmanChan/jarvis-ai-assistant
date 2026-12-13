@@ -50,6 +50,10 @@ new ObservabilityStack(app, `Jarvis-${env}-Observability`, {
   syncBucketName: data.syncBucketName,
 });
 
+// prod's automatic trial goes only to accounts on the website's waitlist (founder decision 2026-12-13). The table
+// belongs to the website (jarvis-official-website) and is not managed by CDK. Other envs have no waitlist check.
+const waitlistTableName = env === 'prod' ? 'jarvis-website-beta-production' : undefined;
+
 const payment = new PaymentStack(app, `Jarvis-${env}-Payment`, {
   ...stackProps,
   envName: env,
@@ -59,6 +63,7 @@ const payment = new PaymentStack(app, `Jarvis-${env}-Payment`, {
   // Only lets /me write an automatic trial. Trials stay off until a stored config row turns them on
   // (autoTrialCreditMicros is 0 in the shipped config), so this alone gives no one free credit.
   aiAutoTrial: true,
+  waitlistTableName,
   aiTables: data.aiTables,
   billingAlertEmail: ctx.billingAlertEmail,
 });
@@ -83,4 +88,4 @@ if (env !== 'sandbox') {
 }
 
 // Each env has its own Bedrock budget and kill switch (lib/ai-proxy-stack.ts); `--context bedrockBudgetUsd=<US$>` sets the budget.
-new AiProxyStack(app, `Jarvis-${env}-AiProxy`, { ...stackProps, envName: env, kmsKey: auth.dataKey, userPool: auth.userPool, userPoolClient: auth.userPoolClient, userMetaTable: data.userMetaTable, aiTables: data.aiTables, billingAlertEmail: ctx.billingAlertEmail });
+new AiProxyStack(app, `Jarvis-${env}-AiProxy`, { ...stackProps, envName: env, kmsKey: auth.dataKey, userPool: auth.userPool, userPoolClient: auth.userPoolClient, userMetaTable: data.userMetaTable, aiTables: data.aiTables, billingAlertEmail: ctx.billingAlertEmail, waitlistTableName });

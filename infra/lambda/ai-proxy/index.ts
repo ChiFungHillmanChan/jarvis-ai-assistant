@@ -43,8 +43,12 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
     const authorization: unknown = event.headers?.authorization;
     const token = typeof authorization === 'string' && authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
     let userId = '';
+    let username = '';
     try {
-      userId = (await verifier.verify(token)).sub;
+      const payload = await verifier.verify(token);
+      userId = payload.sub;
+      // Cognito's username: the key for AdminGetUser (for a Google sign-in it is not the sub).
+      username = typeof payload.username === 'string' ? payload.username : '';
     } catch (error) {
       // Signing keys that cannot be fetched are our upstream failing, not a bad token: the client may retry.
       // FetchError also covers NonRetryableFetchError. Every other failure (signature, expiry, client, token_use, unknown kid) is a 401.
@@ -81,7 +85,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       },
       end,
     };
-    await converse(deps, { userId, appVersion }, raw, sink);
+    await converse(deps, { userId, username, appVersion }, raw, sink);
   } catch {
     if (!out) fail(500, { error: 'upstream_error' });
   } finally {
