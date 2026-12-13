@@ -110,6 +110,8 @@ export interface Deps {
   createTrial(item: GrantItem): Promise<boolean>;
   /** Takes one of the Hong Kong day's automatic trials for the user; false when the day's limit is reached. */
   reserveTrial(userId: string, day: string, max: number): Promise<boolean>;
+  /** True when the account (its Cognito username) may get an automatic trial: see waitlist.ts. Never throws. */
+  trialEligible(username: string): Promise<boolean>;
   periodUsed(userId: string, periodKey: string): Promise<number>;
   /**
    * The user's model override (a direct-provider model id, founder-only test), or null for everyone not listed.
@@ -133,7 +135,7 @@ function codeForOpenError(error: unknown): ErrorCode {
   return 'upstream_error';
 }
 
-export async function converse(deps: Deps, caller: { userId: string; appVersion: string | null }, raw: string, sink: Sink): Promise<void> {
+export async function converse(deps: Deps, caller: { userId: string; username: string; appVersion: string | null }, raw: string, sink: Sink): Promise<void> {
   const startedAt = deps.now().getTime();
   const entry: RequestLog = {
     userHash: userHash(caller.userId), workload: null, modelId: null, status: 'ok', code: null,
@@ -189,6 +191,7 @@ export async function converse(deps: Deps, caller: { userId: string; appVersion:
       reload: () => deps.loadGrants(caller.userId),
       reserve: (day, max) => deps.reserveTrial(caller.userId, day, max),
       create: deps.createTrial,
+      eligible: () => deps.trialEligible(caller.username),
     });
     const plan = resolvePlan(meta, grants, config, now);
     const used = plan.periodKey ? await deps.periodUsed(caller.userId, plan.periodKey) : 0;

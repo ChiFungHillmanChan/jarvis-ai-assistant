@@ -38,6 +38,9 @@ let periodReads: any[] = [];
 let periodRow: any = { billedMicros: 1234 };
 // The user-meta row: free unless a test writes the billing fields as the webhook does.
 let metaRow: any = { userId: 'u1', tier: 'free' };
+// The website's waitlist table (only read when WAITLIST_TABLE is set), and every read made of it.
+let waitlistEmails = new Set<string>();
+let waitlistReads: any[] = [];
 const conditionFailed = () => Object.assign(new Error('exists'), { name: 'ConditionalCheckFailedException' });
 const fakeDdb = {
   async send(command: any) {
@@ -68,6 +71,10 @@ const fakeDdb = {
       grantReads.push(command.input);
       return { Items: grantRows.map(r => ({ ...r })) };
     }
+    if (table === 'waitlist') {
+      waitlistReads.push(command.input);
+      return { Item: waitlistEmails.has(command.input.Key.email) ? { email: command.input.Key.email } : undefined };
+    }
     if (table === 'period') { periodReads.push(command.input); return { Item: periodRow }; }
     if (table === 'config') return { Item: configRow };
     if (table === 'credits') {
@@ -85,6 +92,7 @@ function reset(rows: any[] = [G1], autoTrial = false) {
   dayUsers = {}; dayUpdates = []; racingRow = null; configRow = autoTrial ? TRIALS_ON_ROW : undefined;
   creditRows = []; creditReads = []; periodReads = []; periodRow = { billedMicros: 1234 };
   metaRow = { userId: 'u1', tier: 'free' };
+  waitlistEmails = new Set(); waitlistReads = []; delete process.env.WAITLIST_TABLE;
   if (autoTrial) process.env.AI_AUTO_TRIAL = 'on'; else delete process.env.AI_AUTO_TRIAL;
 }
 DynamoDBDocumentClient.from = () => fakeDdb;
@@ -399,4 +407,51 @@ test('a failing credit read leaves jarvisAi null and the rest of /me as it was',
   assert.equal(body.jarvisAi, null);
   assert.equal(body.tier, 'free');
   assert.ok(log.mock.calls.some(call => call.arguments[0] === JSON.stringify({ event: 'me_ai_unavailable' })));
+});
+
+// ---- prod: automatic trials only for accounts on the website's waitlist (2026-12-13) ----
+
+test('with a waitlist table set, an account whose email is not on it gets no automatic trial and is not counted', async () => {
+  reset([], true);
+  process.env.WAITLIST_TABLE = 'waitlist';
+  const body = await me();
+  assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state], [false, 'none']);
+  assert.deepEqual(grantPuts, []);
+  assert.deepEqual(dayUpdates, [], 'not counted towards the day: the day\'s places stay for waitlist accounts');
+  assert.deepEqual(waitlistReads, [{ TableName: 'waitlist', Key: { email: 'a@example.com' }, ProjectionExpression: 'email' }]);
+});
+
+test('with a waitlist table set, an account on the waitlist gets its automatic trial, the email matched as the website stores it', async () => {
+  reset([], true);
+  process.env.WAITLIST_TABLE = 'waitlist';
+  waitlistEmails.add('a@example.com');
+  const send = CognitoIdentityProviderClient.prototype.send;
+  // The website stores the email trimmed and lowercased; Cognito may hold it in another case.
+  CognitoIdentityProviderClient.prototype.send = async () => ({ UserAttributes: [{ Name: 'email', Value: ' A@Example.COM ' }] });
+  try {
+    const body = await me();
+    assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state, body.jarvisAi.capMicros], [true, 'grant_trial', 1_000_000]);
+    assert.equal(grantPuts.length, 1);
+    assert.equal(grantPuts[0].Item.grantId, 'auto-trial');
+  } finally {
+    CognitoIdentityProviderClient.prototype.send = send;
+  }
+});
+
+test('with a waitlist table set, a user who already has a grant is served without any waitlist read', async () => {
+  reset([G1], true);
+  process.env.WAITLIST_TABLE = 'waitlist';
+  assert.equal((await me()).jarvisAi.entitled, true);
+  assert.deepEqual(waitlistReads, []);
+});
+
+test('a failed waitlist read gives no trial, keeps /me up, and the next /me asks again', async () => {
+  reset([], true);
+  process.env.WAITLIST_TABLE = 'waitlist';
+  waitlistEmails.add('a@example.com');
+  failing.add('waitlist');
+  const body = await me();
+  assert.deepEqual([body.jarvisAi.entitled, grantPuts.length, dayUpdates.length], [false, 0, 0]);
+  failing.delete('waitlist');
+  assert.equal((await me()).jarvisAi.entitled, true);
 });

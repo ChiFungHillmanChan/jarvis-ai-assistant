@@ -67,6 +67,14 @@ exports.meFunctionEnvironment = function meFunctionEnvironment(envName) {
   });
 };
 
+/** Environment variables of the AI proxy function as bin/jarvis.ts wires it for one env. */
+exports.proxyFunctionEnvironment = function proxyFunctionEnvironment(envName) {
+  return withApp(envName, (app) => {
+    const fn = app.node.findChild(`Jarvis-${envName}-AiProxy`).node.findChild('AiProxyFn');
+    return cdk.Stack.of(fn).resolve(fn.node.defaultChild.environment).variables;
+  });
+};
+
 /** Where the top-up alarms of one env are emailed, as bin/jarvis.ts wires the Payment stack. */
 exports.creditAlertEndpoints = function creditAlertEndpoints(envName) {
   return withApp(envName, (app) => app.node.findChild(`Jarvis-${envName}-Payment`).node.findChild('CreditAlertTopic').node.findAll()

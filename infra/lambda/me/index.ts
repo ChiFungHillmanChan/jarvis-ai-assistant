@@ -11,6 +11,7 @@ import { creditDb } from '../ai-proxy/credit-db';
 import { loadState, readNotices } from '../ai-proxy/credit-store';
 import { jarvisAiWithCredit, MAX_NOTICES_SHOWN, usagePeriodKey } from '../ai-proxy/credit-view';
 import type { JarvisAiWithCredit } from '../ai-proxy/credit-view';
+import { onWaitlist } from '../ai-proxy/waitlist';
 
 const cognito = new CognitoIdentityProviderClient({});
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -60,6 +61,10 @@ const createTrial = (item: GrantItem): Promise<boolean> =>
 const reserveTrial = (userId: string, day: string, max: number): Promise<boolean> =>
   conditional(() => ddb.send(new UpdateCommand(autoTrialSlotUpdate(process.env.AI_GRANTS_TABLE!, userId, day, max))));
 
+/** True when the website's waitlist table holds this (normalised) email. Reads the key only. */
+const onWaitlistTable = async (key: string): Promise<boolean> =>
+  (await ddb.send(new GetCommand({ TableName: process.env.WAITLIST_TABLE!, Key: { email: key }, ProjectionExpression: 'email' }))).Item !== undefined;
+
 /** Record that the user was seen. The write may create the user-meta row; meBody treats a row with no tier as free. */
 async function touch(sub: string, headers: Record<string, string | undefined>, now: Date): Promise<void> {
   const { appVersion, mailboxCount } = clientInfo(headers);
@@ -104,7 +109,10 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
     const { config } = effectiveConfig(configRow.Item);
     // Only where the stack runs the AI proxy: elsewhere a trial would run out before anyone could use it.
     const grants = process.env.AI_AUTO_TRIAL === 'on'
-      ? await ensureTrial(sub, row.Item, stored, config, now, { reload: () => grantsFor(sub, true), reserve: (day, max) => reserveTrial(sub, day, max), create: createTrial })
+      ? await ensureTrial(sub, row.Item, stored, config, now, {
+        reload: () => grantsFor(sub, true), reserve: (day, max) => reserveTrial(sub, day, max), create: createTrial,
+        eligible: () => onWaitlist(process.env.WAITLIST_TABLE, { email: async () => email, has: onWaitlistTable }),
+      })
       : stored;
     // The period key comes only from resolvePlan, so /me and the proxy always count the same month.
     const plan = resolvePlan(row.Item, grants, config, now);

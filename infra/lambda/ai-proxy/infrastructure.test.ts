@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { synthStack } from '../../test-support/stack-template.cjs';
 
-const proxy = () => synthStack('lib/ai-proxy-stack.ts', 'AiProxyStack', (base: any, cdk: any) => ({
+const proxy = (extra: Record<string, unknown> = {}) => synthStack('lib/ai-proxy-stack.ts', 'AiProxyStack', (base: any, cdk: any) => ({
+  ...extra,
   envName: 'sandbox',
   billingAlertEmail: 'alerts@example.test',
   kmsKey: cdk.aws_kms.Key.fromKeyArn(base, 'Key', 'arn:aws:kms:ap-southeast-1:111111111111:key/fixture'),
@@ -230,4 +231,22 @@ test('the proxy role keeps its data key permissions', () => {
   for (const s of kms) {
     assert.deepEqual(asList(s.Action).sort(), ['kms:Decrypt', 'kms:DescribeKey', 'kms:Encrypt', 'kms:GenerateDataKey*', 'kms:ReEncrypt*']);
   }
+});
+
+test('with a waitlist table, the proxy may read one item of it and look up the caller\'s email, nothing more', () => {
+  const template = proxy({ waitlistTableName: 'fixture-waitlist' });
+  const fn = ofType(template, 'AWS::Lambda::Function').find((f: any) => f.Properties.FunctionName === 'jarvis-sandbox-ai-proxy');
+  assert.equal(fn.Properties.Environment.Variables.WAITLIST_TABLE, 'fixture-waitlist');
+  const onWaitlist = allowStatements(template).filter((st: any) => JSON.stringify(st.Resource).includes('fixture-waitlist'));
+  assert.deepEqual(onWaitlist.map((st: any) => st.Action), ['dynamodb:GetItem']);
+  const cognito = allowStatements(template).filter((st: any) => JSON.stringify(st.Action).includes('cognito-idp:'));
+  assert.deepEqual(cognito.map((st: any) => st.Action), ['cognito-idp:AdminGetUser']);
+  assert.ok(JSON.stringify(cognito[0].Resource).includes('userpool/ap-southeast-1_fixture'));
+});
+
+test('without a waitlist table, the proxy has no Cognito or waitlist access', () => {
+  const template = proxy();
+  const fn = ofType(template, 'AWS::Lambda::Function').find((f: any) => f.Properties.FunctionName === 'jarvis-sandbox-ai-proxy');
+  assert.equal(fn.Properties.Environment.Variables.WAITLIST_TABLE, undefined);
+  assert.deepEqual(allowStatements(template).filter((st: any) => JSON.stringify(st.Action).includes('cognito-idp:')), []);
 });

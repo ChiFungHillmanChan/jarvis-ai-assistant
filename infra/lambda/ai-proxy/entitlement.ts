@@ -168,14 +168,17 @@ export interface TrialIo {
   reserve(day: string, max: number): Promise<boolean>;
   /** Writes the trial row; false when the conditional write found the row already there. */
   create(item: GrantItem): Promise<boolean>;
+  /** True when this account may get an automatic trial at all (waitlist.ts: on the waitlist where one is configured). Never throws. */
+  eligible(): Promise<boolean>;
 }
 
 /**
  * Gives a signed-in user who has no grant of any kind (none ever, revoked and expired ones included) their one
  * automatic trial, and returns the grants to resolve the plan from. Nothing is written while trials are off,
  * the service is paused (which includes an invalid config row), the user is suspended, or a subscription
- * already gives them access. At most config.autoTrialMaxPerDay trials are created per Hong Kong day: past that
- * a new user gets none that day and stays not entitled.
+ * already gives them access, or the account is not eligible (not on the waitlist): such a user is not counted
+ * towards the day and can still be approved by hand. At most config.autoTrialMaxPerDay trials are created per
+ * Hong Kong day: past that a new user gets none that day and stays not entitled.
  */
 export async function ensureTrial(userId: string, meta: Record<string, unknown> | undefined, grants: Grant[], config: AiConfig, now: Date, io: TrialIo): Promise<Grant[]> {
   // Only for a user who has no access at all: a suspended user gets nothing, and a subscriber keeps their allowance.
@@ -185,8 +188,12 @@ export async function ensureTrial(userId: string, meta: Record<string, unknown> 
   // The first read may be eventually consistent: a grant written a moment ago must not be missed.
   const fresh = await io.reload();
   if (fresh.length > 0) return fresh;
-  // Only now, with no grant row of any kind, does the user count towards the day's limit.
   const day = hkDay(now);
+  if (!(await io.eligible())) {
+    writeTrialLog({ event: 'auto_trial_refused', reason: 'not_eligible', userHash: userHash(userId), hkDay: day });
+    return fresh;
+  }
+  // Only now, with no grant row of any kind and an eligible account, does the user count towards the day's limit.
   if (!(await io.reserve(day, config.autoTrialMaxPerDay))) {
     writeTrialLog({ event: 'auto_trial_refused', reason: 'daily_limit', userHash: userHash(userId), hkDay: day });
     return fresh;

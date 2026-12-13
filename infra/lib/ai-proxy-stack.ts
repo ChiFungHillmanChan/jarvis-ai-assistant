@@ -24,6 +24,11 @@ export interface AiProxyStackProps extends cdk.StackProps {
   userMetaTable: ddb.ITable;
   aiTables: AiTables;
   billingAlertEmail: string;
+  /**
+   * The website's waitlist table (not managed here). When set, an automatic trial goes only to an account whose
+   * email has a row in it (lambda/ai-proxy/waitlist.ts); unset, every account stays eligible.
+   */
+  waitlistTableName?: string;
 }
 
 /**
@@ -133,6 +138,17 @@ export class AiProxyStack extends cdk.Stack {
     allow(limitsTable, 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem');
     // Plain table grants carry no key permissions, so the data key keeps the same actions the table read/write grants gave it.
     props.kmsKey.grant(proxyFn, 'kms:Decrypt', 'kms:DescribeKey', 'kms:Encrypt', 'kms:GenerateDataKey*', 'kms:ReEncrypt*');
+
+    if (props.waitlistTableName) {
+      // The automatic trial's waitlist check: the account's email from Cognito (the access token does not carry
+      // it), then one GetItem on the website's waitlist table. The table uses the AWS owned key: no KMS grant.
+      proxyFn.addEnvironment('WAITLIST_TABLE', props.waitlistTableName);
+      this.proxyRole.addToPolicy(new iam.PolicyStatement({ actions: ['cognito-idp:AdminGetUser'], resources: [props.userPool.userPoolArn] }));
+      this.proxyRole.addToPolicy(new iam.PolicyStatement({
+        actions: ['dynamodb:GetItem'],
+        resources: [`arn:aws:dynamodb:${this.region}:${this.account}:table/${props.waitlistTableName}`],
+      }));
+    }
 
     // Bedrock is called only in the regions and models of the catalog, never '*'. Direct-provider entries
     // (Anthropic, OpenAI) are not Bedrock models and get no Bedrock permission.

@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { BedrockRuntimeClient, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
+import { AdminGetUserCommand, CognitoIdentityProviderClient } from '@aws-sdk/client-cognito-identity-provider';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import OpenAI from 'openai';
@@ -17,6 +18,7 @@ import type { Grant, GrantItem } from './entitlement';
 import { writeDailyAlarmMetric, writeGlobalCeilingMetric, writeLog } from './log';
 import { cachedOverrides, OVERRIDES_KEY } from './overrides';
 import { anthropicRequest, fromAnthropic, fromOpenAi, openAiRequest } from './providers';
+import { onWaitlist } from './waitlist';
 
 /** A leased in-flight slot outlives the 300 s Lambda timeout, so an expired lease can never still be running. */
 export const LEASE_SECONDS = 360;
@@ -248,6 +250,7 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
   const alarmEnv = env.ENV ?? 'unknown';
   const credits = creditStore(ddb, env.AI_CREDITS_TABLE!, alarmEnv);
   const usageTables = { usage: usageTable, period: periodTable };
+  const cognito = new CognitoIdentityProviderClient({});
 
   const bedrock = new Map<string, BedrockRuntimeClient>();
   let configWarned = false;
@@ -285,6 +288,12 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
     loadGrants: userId => queryGrants(send, grantsTable, userId, true),
     createTrial: item => putTrial(send, grantsTable, item),
     reserveTrial: (userId, day, max) => reserveTrialSlot(send, grantsTable, userId, day, max),
+    // Asked only for a signed-in user with no grant row of any kind, just before an automatic trial would be written.
+    trialEligible: username => onWaitlist(env.WAITLIST_TABLE, {
+      email: async () => (await cognito.send(new AdminGetUserCommand({ UserPoolId: env.USER_POOL_ID!, Username: username })))
+        .UserAttributes?.find(a => a.Name === 'email')?.Value ?? null,
+      has: async key => (await ddb.send(new GetCommand({ TableName: env.WAITLIST_TABLE!, Key: { email: key }, ProjectionExpression: 'email' }))).Item !== undefined,
+    }),
     async periodUsed(userId, periodKey) {
       const out = await ddb.send(new GetCommand({ TableName: periodTable, Key: { userId, periodKey } }));
       return (out.Item?.billedMicros as number | undefined) ?? 0;
