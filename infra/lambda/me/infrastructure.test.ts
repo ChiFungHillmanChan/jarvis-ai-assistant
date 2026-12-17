@@ -152,13 +152,11 @@ test('every env runs the AI proxy, and with it the automatic trial', () => {
   }
 });
 
-test('only prod limits the automatic trial to the website\'s waitlist, in /me and in the proxy alike', () => {
-  for (const env of ['sandbox', 'dev']) {
+test('no env limits the automatic trial to the website\'s waitlist, in /me or in the proxy', () => {
+  for (const env of ['sandbox', 'dev', 'prod']) {
     assert.equal(meFunctionEnvironment(env).WAITLIST_TABLE, undefined, env);
     assert.equal(proxyFunctionEnvironment(env).WAITLIST_TABLE, undefined, env);
   }
-  assert.equal(meFunctionEnvironment('prod').WAITLIST_TABLE, 'jarvis-website-beta-production');
-  assert.equal(proxyFunctionEnvironment('prod').WAITLIST_TABLE, 'jarvis-website-beta-production');
 });
 
 test('with a waitlist table, the me function may only read one item of it', () => {

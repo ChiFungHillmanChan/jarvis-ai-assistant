@@ -1,8 +1,9 @@
 /**
- * Automatic trials go only to accounts whose email is on the website's waitlist (founder decision 2026-12-13).
+ * Optional limit: automatic trials only for accounts whose email is on the website's waitlist. prod used it from
+ * 2026-12-13 to 2026-12-17; no env sets it now, because it refused new users' first message.
  * The waitlist is the website's own table: one row per email, written trimmed and lowercased
- * (jarvis-official-website lib/validation/waitlistSchema.ts). Where no table is configured (sandbox, dev),
- * every account stays eligible, as before.
+ * (jarvis-official-website lib/validation/waitlistSchema.ts). Where no table is configured, every account is
+ * eligible.
  */
 
 /** The waitlist table's key for an account email, normalised the way the website writes it. */
