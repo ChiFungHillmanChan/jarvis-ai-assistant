@@ -5,6 +5,7 @@ pub mod auth;
 pub mod commands;
 pub mod chat_session;
 pub mod db;
+pub mod diagnostics;
 pub mod integration_keys;
 pub mod integrations;
 pub mod mail;
@@ -42,7 +43,9 @@ pub fn run() {
         }
         dotenvy::dotenv().ok();
     }
-    env_logger::init();
+    // The terminal log as before, and with it the log file on this Mac and
+    // the record of panics: a packaged .app has no terminal.
+    diagnostics::start();
 
     let builder = tauri::Builder::default();
     // Open at login. Registered only in the build that uses it: the released
@@ -360,7 +363,7 @@ pub fn run() {
                 });
             }
 
-            log::info!("JARVIS started successfully");
+            log::info!(target: diagnostics::LIFECYCLE, "JARVIS started successfully");
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -583,6 +586,7 @@ pub fn run() {
             // A click on the Dock icon, or opening JARVIS again while it runs.
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { has_visible_windows, .. } => bring_window_back(app, has_visible_windows),
+            tauri::RunEvent::Exit => log::info!(target: diagnostics::LIFECYCLE, "JARVIS exited"),
             _ => {}
         });
 }

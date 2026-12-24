@@ -174,10 +174,10 @@ pub async fn google_connect(
     let sync_db = db.inner().clone();
     tauri::async_runtime::spawn(async move {
         if let Err(e) = crate::scheduler::jobs::run_email_sync(&sync_db, &sync_auth).await {
-            log::warn!("First email sync after Google connect failed: {}", e);
+            log::warn!("First email sync after Google connect failed: {}", crate::diagnostics::error_kind(&e));
         }
         if let Err(e) = crate::scheduler::jobs::run_calendar_sync(&sync_db, &sync_auth).await {
-            log::warn!("First calendar sync after Google connect failed: {}", e);
+            log::warn!("First calendar sync after Google connect failed: {}", crate::diagnostics::error_kind(&e));
         }
     });
     if !auth.calendar_granted() {
@@ -321,7 +321,7 @@ pub async fn google_connect_gmail(
     let sync_db = db.inner().clone();
     tauri::async_runtime::spawn(async move {
         if let Err(e) = crate::scheduler::jobs::run_email_sync(&sync_db, &sync_auth).await {
-            log::warn!("First email sync after connecting Gmail failed: {}", e);
+            log::warn!("First email sync after connecting Gmail failed: {}", crate::diagnostics::error_kind(&e));
         }
     });
     Ok("Gmail connected".to_string())

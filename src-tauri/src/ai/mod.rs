@@ -568,6 +568,7 @@ where
     emit("chat-provider", json!({"provider": &label, "status": "trying"}));
     let mut resent = false;
     loop {
+        let started = std::time::Instant::now();
         match send(row.clone()).await {
             Ok(response) => {
                 emit("chat-provider", json!({"provider": &label, "status": "active"}));
@@ -588,7 +589,7 @@ where
                 return Ok(response);
             }
             Err(error) => {
-                log::warn!("{}", failure::log_line(&label, &error));
+                log::warn!("{} ({}, {} ms)", failure::log_line(&label, &error), row.provider_type, started.elapsed().as_millis());
                 let code = failure::code_of(&error);
                 let resent_inside = resends_inside(&row) && matches!(code, failure::Code::RateLimited | failure::Code::ServerError);
                 // JARVIS AI bills a reply that says nothing: sent again, it
@@ -1514,7 +1515,7 @@ mod tests {
         let body = r#"Gemini API error 400 Bad Request: {"error":{"message":"MAIL-CANARY Kenny owes","status":"INVALID_ARGUMENT"}}"#;
         let logged = crate::test_log::capture(|| async { run_fake(chosen, None, &chain, cost::Feature::Chat, &SideEffectLedger::new(), vec![Err(body)]).await }).await;
         let label = "Gemini 3.7 Flash (Google Gemini)";
-        assert!(logged.contains(&failure::log_line(label, body)), "{logged:?}");
+        assert!(logged.iter().any(|line| line.starts_with(&format!("{} (gemini, ", failure::log_line(label, body))) && line.ends_with(" ms)")), "{logged:?}");
         assert!(!logged.iter().any(|line| line.contains("CANARY")), "{logged:?}");
     }
 

@@ -83,7 +83,7 @@ impl Scheduler {
             // left every other job unregistered and the app running with no
             // scheduler at all. Park the offending row and keep going.
             if let Err(err) = this.register(job_id, &name, &schedule, &action_type).await {
-                log::error!("Cron job {} ('{}') could not be scheduled: {}", job_id, name, err);
+                log::error!("Cron job {} ({}) could not be scheduled: {}", job_id, action_type, err);
                 this.park_unschedulable(job_id, &err);
             }
         }
