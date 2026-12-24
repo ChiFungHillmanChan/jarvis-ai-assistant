@@ -91,6 +91,7 @@ export function googleSignInError(error: unknown, text: (en: string, zh: string)
   if (reason.startsWith('Failed to open browser')) return text('JARVIS could not open your browser for the Google sign-in. Check that this Mac has a default browser, then try again.', 'JARVIS 未能開啟瀏覽器以登入 Google。請確認此 Mac 已設定預設瀏覽器，然後重試。');
   if (reason.startsWith('Google sign-in is not configured')) return text('Google sign-in is not set up in this build of JARVIS. Please contact support.', '此版本的 JARVIS 尚未設定 Google 登入，請聯絡支援。');
   if (reason.startsWith('Google did not respond within 30 seconds')) return text('Google did not respond within 30 seconds, so the sign-in was not completed. Check your network connection and try again.', 'Google 在 30 秒內沒有回應，登入未能完成。請檢查網絡連線後重試。');
-  if (reason.startsWith('Signed in to Google, but the credential could not be saved')) return text('You are signed in to Google, but the sign-in could not be saved to your Keychain, so you will have to sign in again the next time JARVIS opens. Check Keychain access, then connect again.', '已登入 Google，但未能將登入憑證儲存至鑰匙圈，下次開啟 JARVIS 時需要重新登入。請檢查鑰匙圈存取權限後再次連接。');
+  // The backend words this one in the interface language (credential_not_saved in commands/google_auth.rs).
+  if (reason.startsWith('Signed in to Google, but the credential could not be saved') || reason.startsWith('已登入 Google，但未能將憑證儲存至鑰匙圈')) return text('You are signed in to Google, but the sign-in could not be saved to your Keychain, so you will have to sign in again the next time JARVIS opens. Check Keychain access, then connect again.', '已登入 Google，但未能將登入憑證儲存至鑰匙圈，下次開啟 JARVIS 時需要重新登入。請檢查鑰匙圈存取權限後再次連接。');
   return text(`Google sign-in ran into a problem: ${reason}`, `Google 登入出現問題：${reason}`);
 }

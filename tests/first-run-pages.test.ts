@@ -6,7 +6,7 @@ import './tsx.ts';
 import { createElement, useEffect, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
-import type { MailAccount, MailItem } from '../src/lib/mail.ts';
+import type { MailAccount, MailItem, MailTriageStatus } from '../src/lib/mail.ts';
 import type { CalendarEventView } from '../src/lib/types.ts';
 import { dayKey } from '../src/lib/calendar-layout.ts';
 import { GOOGLE_REVOKED } from '../src/lib/google-reconnect.ts';
@@ -113,9 +113,12 @@ function press(button: Element) {
 // ---- Home, after the setup guide ----
 
 const idle = { state: 'idle', phase: 'idle', status: '', tool: null, clearTool() {}, tts: { current: 0 }, mic: { current: 0 } };
+/** The tabs open in the workspace Home is shown in. */
+let openViews: string[] = [];
+const Tabs = () => { openViews = useWorkspace().state.tabs.map(tab => tab.view); return null; };
 /** Home as the app mounts it, with what this Mac holds answered at once. */
 function home(commands: Record<string, unknown>) {
-  const page = createElement(ChatProvider, null, createElement(AutomationOverview, { activity: idle, onVoice() {}, listening: false, voiceState: 'Idle' } as never));
+  const page = createElement(ChatProvider, null, createElement(Tabs), createElement(AutomationOverview, { activity: idle, onVoice() {}, listening: false, voiceState: 'Idle' } as never));
   return show(page, { get_cron_jobs: [], get_tasks: [], mail_list_items: [reply], get_todays_events: [], get_daily_briefing: null, get_conversations: [], current_ai: ai, ...commands });
 }
 const loaded = (page: ReturnType<typeof show>) => until(() => sent('google_accounts').length > 0 && !page.text().includes('Loading your calendar'), 'Home has read what this Mac holds');
@@ -175,6 +178,78 @@ test('Home still asks to connect when nothing is connected, and to reconnect whe
   assert.ok(refused.text().includes('Google no longer accepts this connection.'));
   await loaded(refused);
   refused.close();
+});
+
+// What Home says when there is nothing to list, in Focus and in Overview.
+const NOTHING = /Nothing needs you today|No emails need a reply|今天沒有需要你處理的事項|沒有需要回覆的郵件/;
+const LOCALES = ['en', 'zh-HK'] as const;
+/** Home with one mailbox from the Mail page, nothing to list, and this much of its mail sorted. */
+function quietHome(view: 'focus' | 'overview', locale: string, triage: Partial<MailTriageStatus>, over: Partial<MailAccount> = {}) {
+  const mailbox = box({ last_synced: '2026-12-24 08:00:00', ...over });
+  const workspace = mailWorkspace([mailbox]);
+  return home({
+    get_settings: { values: { ui_locale: locale, home_view: view } }, mail_list_items: [], google_accounts: google('not_connected', [mailbox]),
+    mail_workspace: { ...workspace, triage: { ...workspace.triage, attention: 0, open_items: 0, ...triage } },
+  });
+}
+
+test('Home does not say that nothing needs the user while none of the mail has been sorted', async () => {
+  const states: [string, Partial<MailTriageStatus>, Partial<MailAccount>?][] = [
+    ['sorting is off', { enabled: false, untriaged: 50 }],
+    ['sorting is on and has not run', { enabled: true, untriaged: 50 }],
+    ['sorting gave up on all of it', { enabled: true, given_up: 2 }],
+    ['the first sync has not finished', { enabled: true }, { last_synced: null, message_count: 0 }],
+  ];
+  try {
+    for (const [state, triage, over] of states) for (const locale of LOCALES) for (const view of ['focus', 'overview'] as const) {
+      const page = quietHome(view, locale, triage, over);
+      await until(() => page.text().includes(locale === 'en' ? 'Your mail has not been sorted yet' : '你的郵件尚未整理'), `${state}, ${view}, ${locale}: Home says so`);
+      assert.doesNotMatch(page.text(), NOTHING, `${state}, ${view}, ${locale}`);
+      assert.ok(page.canClick(locale === 'en' ? 'See all mail' : '查看所有郵件'), `${state}, ${view}, ${locale}: with the way to Mail`);
+      page.close();
+    }
+  } finally { void setUiLocale('en'); }
+});
+
+test('with only part of the mail sorted, Home says that some of it is not', async () => {
+  try {
+    for (const locale of LOCALES) for (const view of ['focus', 'overview'] as const) {
+      const page = quietHome(view, locale, { untriaged: 3, categories: [['work', 40]] });
+      await until(() => page.text().includes(locale === 'en' ? 'Some of your mail has not been sorted yet' : '部分郵件尚未整理'), `${view}, ${locale}`);
+      assert.doesNotMatch(page.text(), NOTHING, `${view}, ${locale}`);
+      page.close();
+    }
+  } finally { void setUiLocale('en'); }
+});
+
+test('with all of the mail sorted and nothing in it for the user, Home still says so', async () => {
+  const said = { focus: { en: 'Nothing needs you today', 'zh-HK': '今天沒有需要你處理的事項' }, overview: { en: 'No emails need a reply.', 'zh-HK': '沒有需要回覆的郵件。' } };
+  try {
+    for (const locale of LOCALES) for (const view of ['focus', 'overview'] as const) {
+      const page = quietHome(view, locale, { categories: [['work', 10], ['promotions', 2]] });
+      // Home draws the calendar and the mail it read together: before that the sentence proves nothing.
+      await until(() => page.text().includes(said[view][locale]) && !/Loading your calendar|正在載入日曆/.test(page.text()), `${view}, ${locale}`);
+      assert.doesNotMatch(page.text(), /not been sorted yet|尚未整理/, `${view}, ${locale}`);
+      page.close();
+    }
+    // A mailbox with no mail in it has nothing to sort.
+    const empty = quietHome('focus', 'en', {}, { message_count: 0 });
+    await until(() => empty.text().includes('Nothing needs you today') && !empty.text().includes('Loading your calendar'), 'an empty mailbox');
+    assert.doesNotMatch(empty.text(), /not been sorted yet/);
+    empty.close();
+  } finally { void setUiLocale('en'); }
+});
+
+test('See all mail opens Mail from both views while the mail is not sorted', async () => {
+  for (const view of ['focus', 'overview'] as const) {
+    openViews = [];
+    const page = quietHome(view, 'en', { enabled: false, untriaged: 50 });
+    await until(() => page.text().includes('Your mail has not been sorted yet'), `${view}: the sentence is on screen`);
+    assert.ok(!openViews.includes('email'), 'Mail is not open yet');
+    page.click('See all mail');
+    await until(() => openViews.includes('email'), `${view}: Mail is opened`);
+    page.close();
+  }
 });
 
 // ---- The mail setup guide, step 2: Gmail ----
