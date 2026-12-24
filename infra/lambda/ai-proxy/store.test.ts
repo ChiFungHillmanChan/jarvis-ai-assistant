@@ -469,6 +469,22 @@ test('a stored config row that fails validation pauses the service and is logged
   assert.equal(lines().length, 3);
 });
 
+test('the spend alarms as wired write the four metrics of namespace Jarvis/AiProxy for this env, one line each', (t) => {
+  const { deps } = wired(t);
+  const log = t.mock.method(console, 'log', () => {});
+  deps.dailyAlarm('abc123');
+  deps.globalLevelAlarm('GlobalDailyHalfReached');
+  deps.globalLevelAlarm('GlobalDaily80Reached');
+  deps.globalCeilingAlarm();
+  const lines = log.mock.calls.map(call => JSON.parse(call.arguments[0]));
+  assert.deepEqual(lines.map(line => line._aws.CloudWatchMetrics), ['UserDailyHighSpend', 'GlobalDailyHalfReached', 'GlobalDaily80Reached', 'GlobalDailyCeilingReached'].map(
+    Name => [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name, Unit: 'Count' }] }]));
+  assert.deepEqual(lines.map(line => line.Env), ['test', 'test', 'test', 'test']);
+  assert.deepEqual(lines.map(line => [line.UserDailyHighSpend, line.GlobalDailyHalfReached, line.GlobalDaily80Reached, line.GlobalDailyCeilingReached]), [
+    [1, undefined, undefined, undefined], [undefined, 1, undefined, undefined], [undefined, undefined, 1, undefined], [undefined, undefined, undefined, 1],
+  ]);
+});
+
 test('the proxy reads its own env ceiling when no config row is stored', async (t) => {
   for (const [env, cap] of [['prod', 20_000_000], ['dev', 5_000_000], ['sandbox', 10_000_000]] as [string, number][]) {
     const db = createFakeDynamo({ config: { key: ['config'] } });

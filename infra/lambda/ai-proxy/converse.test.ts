@@ -4,9 +4,9 @@ import { createRequire } from 'node:module';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
 const { DEFAULT_CONFIG, CATALOG } = loadTs('lambda/ai-proxy/config.ts');
-const { converse, ERROR_STATUS, RATE_PER_MINUTE, MAX_IN_FLIGHT, DAILY_ALERT_MICROS, KEEP_ALIVE_MS } = loadTs('lambda/ai-proxy/converse.ts');
+const { converse, ERROR_STATUS, RATE_PER_MINUTE, MAX_IN_FLIGHT, KEEP_ALIVE_MS } = loadTs('lambda/ai-proxy/converse.ts');
 const { EMPTY_STATE } = loadTs('lambda/ai-proxy/credits.ts');
-const { userHash, writeLog, writeEdgeLog, writeTrialLog, writeDailyAlarmMetric, writeGlobalCeilingMetric } = loadTs('lambda/ai-proxy/log.ts');
+const { userHash, writeLog, writeEdgeLog, writeTrialLog, writeDailyAlarmMetric, writeGlobalCeilingMetric, writeGlobalLevelMetric } = loadTs('lambda/ai-proxy/log.ts');
 
 const now = new Date('2026-11-15T04:00:00Z');
 // A monthly grant by default; trial grants are counted over their whole life and are covered separately below.
@@ -25,7 +25,7 @@ const named = (name: string, message = 'x') => Object.assign(new Error(message),
 const BILLED = 1090;
 
 function fakeDeps(over: Record<string, any> = {}, limitsOver: Record<string, any> = {}) {
-  const calls: any = { trialReads: 0, reserved: [], trials: [], opened: [], meter: [], released: 0, logs: [], alarms: [], hit: [], acquire: 0, claim: 0, daily: [], globalReads: [], global: [], ceilingAlarms: [] };
+  const calls: any = { trialReads: 0, reserved: [], trials: [], opened: [], meter: [], released: 0, logs: [], alarms: [], hit: [], acquire: 0, claim: 0, daily: [], globalReads: [], global: [], ceilingAlarms: [], levelAlarms: [] };
   const deps: any = {
     now: () => now,
     loadUser: async () => ({ meta: undefined, grants: [grant()] }),
@@ -62,6 +62,7 @@ function fakeDeps(over: Record<string, any> = {}, limitsOver: Record<string, any
     log: (entry: any) => { calls.logs.push(entry); },
     dailyAlarm: (hash: string) => { calls.alarms.push(hash); },
     globalCeilingAlarm: (...args: any[]) => { calls.ceilingAlarms.push(args); },
+    globalLevelAlarm: (metric: string) => { calls.levelAlarms.push(metric); },
     ...over,
   };
   return { deps, calls };
@@ -95,7 +96,6 @@ test('constants match the spec', () => {
   assert.deepEqual(ERROR_STATUS, { unauthenticated: 401, bad_request: 400, not_entitled: 402, cap_reached: 402, trial_credit_used: 402, suspended: 403, duplicate_request: 409, rate_limited: 429, paused: 503, model_unavailable: 502, upstream_error: 502, settle_balance: 402, insufficient_credit: 402 });
   assert.deepEqual(RATE_PER_MINUTE, { chat: 30, mail_analysis: 30, mail_sort: 150, voice: 30 });
   assert.equal(MAX_IN_FLIGHT, 8);
-  assert.equal(DAILY_ALERT_MICROS, 20_000_000);
 });
 
 test('a granted user streams and is metered from Bedrock usage', async () => {
@@ -514,16 +514,30 @@ test('a Chinese reply without reported usage is estimated from its bytes, not it
   assert.equal(calls.meter[0].inputTokens, Math.ceil(Buffer.byteLength(chinese) / 3));
 });
 
-test('the daily alarm fires only when this request crosses US$20', async () => {
-  const crossing = fakeDeps({}, { addDaily: async () => 20_000_500 });
-  await converse(crossing.deps, caller, body(), fakeSink().sink);
-  assert.deepEqual(crossing.calls.alarms, [userHash('u1')]);
-  const already = fakeDeps({}, { addDaily: async () => 30_000_000 });
-  await converse(already.deps, caller, body(), fakeSink().sink);
-  assert.deepEqual(already.calls.alarms, []);
-  const below = fakeDeps({}, { addDaily: async () => 5_000_000 });
-  await converse(below.deps, caller, body(), fakeSink().sink);
-  assert.deepEqual(below.calls.alarms, []);
+test('the per-user alarm fires only at the request that takes the user\'s day across a quarter of the global daily ceiling', async () => {
+  const QUARTER = DEFAULT_CONFIG.globalDailyCapMicros / 4;
+  assert.equal(QUARTER, 2_500_000, 'US$2.50 with the shipped US$10 ceiling');
+  const cases: [string, Record<string, any>, number, string[]][] = [
+    ['crossed by this request', {}, QUARTER + 500, [userHash('u1')]],
+    ['reached exactly by this request', {}, QUARTER, [userHash('u1')]],
+    ['one micro short', {}, QUARTER - 1, []],
+    ['already at the level before this request', {}, QUARTER + BILLED, []],
+    ['far above', {}, 30_000_000, []],
+    // The level follows the config row: with the prod ceiling of US$20 it is US$5, and the old fixed US$20 is no level at all.
+    ['a row with a US$20 ceiling: below US$5', { loadConfig: async () => ({ ...DEFAULT_CONFIG, globalDailyCapMicros: 20_000_000 }) }, 4_999_999, []],
+    ['a row with a US$20 ceiling: US$5 crossed', { loadConfig: async () => ({ ...DEFAULT_CONFIG, globalDailyCapMicros: 20_000_000 }) }, 5_000_000, [userHash('u1')]],
+    ['a row with a US$20 ceiling: US$20 crossed', { loadConfig: async () => ({ ...DEFAULT_CONFIG, globalDailyCapMicros: 20_000_000 }) }, 20_000_500, []],
+    // A ceiling that does not divide by four: the level is a quarter of it all the same.
+    ['an odd ceiling: below', { loadConfig: async () => ({ ...DEFAULT_CONFIG, globalDailyCapMicros: 4_002 }) }, 1_000, []],
+    ['an odd ceiling: crossed', { loadConfig: async () => ({ ...DEFAULT_CONFIG, globalDailyCapMicros: 4_002 }) }, 1_001, [userHash('u1')]],
+  ];
+  for (const [label, over, total, fired] of cases) {
+    const { deps, calls } = fakeDeps(over, { addDaily: async (...args: any[]) => { calls.daily.push(args[1]); return total; } });
+    await converse(deps, caller, body(), fakeSink().sink);
+    assert.deepEqual(calls.daily, [BILLED], label);
+    assert.deepEqual(calls.alarms, fired, label);
+    assert.deepEqual([calls.levelAlarms, calls.ceilingAlarms], [[], []], 'the global alarms are separate');
+  }
 });
 
 test('a meter failure is retried once and flagged, never thrown', async () => {
@@ -602,8 +616,42 @@ test('the global ceiling alarm fires once, only when this request crosses the ce
     assert.deepEqual(calls.global, [BILLED], String(total));
     assert.deepEqual(calls.ceilingAlarms, fired, String(total));
     assert.deepEqual(calls.alarms, [], 'the per-user alarm is separate');
+    assert.deepEqual(calls.levelAlarms, [], 'and the half and 80% levels were passed by earlier requests');
   }
 });
+
+test('half and 80% of the global daily ceiling are each reported once, by the request that takes the day\'s total across that level', async () => {
+  const HALF = CAP / 2; const EIGHTY = CAP * 4 / 5;
+  assert.deepEqual([HALF, EIGHTY], [5_000_000, 8_000_000], 'US$5 and US$8 with the shipped US$10 ceiling');
+  const ROW = { loadConfig: async () => ({ ...DEFAULT_CONFIG, globalDailyCapMicros: 20_000_000 }) };
+  const SMALL = { loadConfig: async () => ({ ...DEFAULT_CONFIG, globalDailyCapMicros: 1_000 }) };
+  const cases: [string, Record<string, any>, number, string[], number][] = [
+    // [label, config, the day's total after this request, the level metrics written, ceiling metrics written]
+    ['below half', {}, HALF - 1, [], 0],
+    ['half reached exactly', {}, HALF, ['GlobalDailyHalfReached'], 0],
+    ['half crossed', {}, HALF + 100, ['GlobalDailyHalfReached'], 0],
+    ['half was passed by an earlier request', {}, HALF + BILLED, [], 0],
+    ['between the two', {}, EIGHTY - 1, [], 0],
+    ['80% reached exactly', {}, EIGHTY, ['GlobalDaily80Reached'], 0],
+    ['80% crossed', {}, EIGHTY + BILLED - 1, ['GlobalDaily80Reached'], 0],
+    ['80% was passed by an earlier request', {}, EIGHTY + BILLED, [], 0],
+    ['the ceiling alone', {}, CAP, [], 1],
+    // The levels follow the config row.
+    ['a US$20 ceiling: US$5 is no level', ROW, 5_000_000, [], 0],
+    ['a US$20 ceiling: half is US$10', ROW, 10_000_000, ['GlobalDailyHalfReached'], 0],
+    ['a US$20 ceiling: 80% is US$16', ROW, 16_000_000, ['GlobalDaily80Reached'], 0],
+    // One charge that passes every level at once reports each of them, once.
+    ['a ceiling smaller than one charge', SMALL, BILLED, ['GlobalDailyHalfReached', 'GlobalDaily80Reached'], 1],
+  ];
+  for (const [label, over, total, levels, ceilings] of cases) {
+    const { deps, calls } = fakeDeps(over, { addGlobalDaily: async (billed: number) => { calls.global.push(billed); return total; } });
+    await converse(deps, caller, body(), fakeSink().sink);
+    assert.deepEqual(calls.global, [BILLED], label);
+    assert.deepEqual(calls.levelAlarms, levels, label);
+    assert.equal(calls.ceilingAlarms.length, ceilings, label);
+  }
+});
+
 
 test('a failing global total read fails closed: 503 paused and no Bedrock call', async () => {
   const { deps, calls } = fakeDeps({}, { globalDaily: async () => { throw new Error('ddb down'); } }); const { out, sink } = fakeSink();
@@ -700,11 +748,13 @@ test('the log module emits only closed shapes', (t) => {
 
   writeDailyAlarmMetric('abc123', 'prod');
   const emf = JSON.parse(log.mock.calls[1].arguments[0]);
-  assert.deepEqual(emf._aws.CloudWatchMetrics, [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name: 'UserDailyBilledOver20', Unit: 'Count' }] }]);
+  assert.deepEqual(emf._aws.CloudWatchMetrics, [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name: 'UserDailyHighSpend', Unit: 'Count' }] }]);
   assert.equal(typeof emf._aws.Timestamp, 'number');
   assert.equal(emf.Env, 'prod');
-  assert.equal(emf.UserDailyBilledOver20, 1);
+  assert.equal(emf.UserDailyHighSpend, 1);
   assert.equal(emf.userHash, 'abc123');
+  // The metric it replaces is written nowhere.
+  assert.deepEqual(Object.keys(emf).sort(), ['Env', 'UserDailyHighSpend', '_aws', 'userHash']);
 
   writeTrialLog({ event: 'auto_trial_created', userHash: 'abc123', hkDay: '2026-11-15' });
   writeTrialLog({ event: 'auto_trial_refused', reason: 'daily_limit', userHash: 'abc123', hkDay: '2026-11-15' });
@@ -721,6 +771,16 @@ test('the log module emits only closed shapes', (t) => {
   assert.deepEqual(Object.keys(ceiling).sort(), ['Env', 'GlobalDailyCeilingReached', '_aws']);
   assert.equal(ceiling.Env, 'sandbox');
   assert.equal(ceiling.GlobalDailyCeilingReached, 1);
+
+  // The two earlier levels of the same total: the same shape under their own metric names.
+  for (const name of ['GlobalDailyHalfReached', 'GlobalDaily80Reached']) {
+    writeGlobalLevelMetric(name, 'prod');
+    const level = JSON.parse(log.mock.calls.at(-1)!.arguments[0]);
+    assert.deepEqual(level._aws.CloudWatchMetrics, [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name: name, Unit: 'Count' }] }]);
+    assert.equal(typeof level._aws.Timestamp, 'number');
+    assert.deepEqual(Object.keys(level).sort(), ['Env', name, '_aws'].sort());
+    assert.deepEqual([level.Env, level[name]], ['prod', 1]);
+  }
 
   // The optional keys of the request line are written when they apply.
   const optional = { ...entry, detail: 'deadline', fallbackFrom: 'gpt-6-luna', fallbackReason: '401' };

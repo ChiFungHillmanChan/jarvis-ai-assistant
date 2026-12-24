@@ -6,7 +6,7 @@ import type { CreditState, Reservation, ReserveRequest, Split } from './credits'
 import { autoTrialGrant, ensureTrial, noAccess, resolvePlan } from './entitlement';
 import type { Grant, GrantItem } from './entitlement';
 import { userHash } from './log';
-import type { RequestLog } from './log';
+import type { GlobalLevelMetric, RequestLog } from './log';
 import { billedMicros, costMicros, estimateUsage, maxBilledMicros } from './pricing';
 import type { Usage } from './pricing';
 import { parseRequest } from './request';
@@ -26,7 +26,6 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
 
 export const RATE_PER_MINUTE: Record<Workload, number> = { chat: 30, mail_analysis: 30, mail_sort: 150, voice: 30 };
 export const MAX_IN_FLIGHT = 8;
-export const DAILY_ALERT_MICROS = 20_000_000;
 /** An open stream that has written nothing for this long gets an SSE comment line, so clients and proxies do not time out on silence. */
 export const KEEP_ALIVE_MS = 15_000;
 
@@ -124,6 +123,7 @@ export interface Deps {
   credits: CreditDeps;
   log(entry: RequestLog): void;
   dailyAlarm(userHash: string): void;
+  globalLevelAlarm(metric: GlobalLevelMetric): void;
   globalCeilingAlarm(): void;
 }
 
@@ -391,15 +391,19 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
             try { await deps.meter(record); } catch { entry.meterFailed = true; }
           }
         }
-        // The alarm is best effort: a failing counter must not fail a request that was already served.
+        // The alarms are best effort: a failing counter must not fail a request that was already served.
+        const cap = config.globalDailyCapMicros;
+        /** True when this request's charge took a day's total from below `level` to it or past it: once per day per level. */
+        const crossed = (total: number, level: number) => total >= level && total - billed < level;
         try {
-          const dailyTotal = await limits.addDaily(caller.userId, billed, now);
-          if (dailyTotal >= DAILY_ALERT_MICROS && dailyTotal - billed < DAILY_ALERT_MICROS) deps.dailyAlarm(entry.userHash);
+          // One user spending a quarter of what the whole service may spend in a day is worth a look, whatever the ceiling is.
+          if (crossed(await limits.addDaily(caller.userId, billed, now), cap / 4)) deps.dailyAlarm(entry.userHash);
         } catch { /* best effort */ }
         try {
           const total = await limits.addGlobalDaily(billed, now);
-          const cap = config.globalDailyCapMicros;
-          if (total >= cap && total - billed < cap) deps.globalCeilingAlarm();
+          if (crossed(total, cap / 2)) deps.globalLevelAlarm('GlobalDailyHalfReached');
+          if (crossed(total, cap * 4 / 5)) deps.globalLevelAlarm('GlobalDaily80Reached');
+          if (crossed(total, cap)) deps.globalCeilingAlarm();
         } catch { /* best effort */ }
         entry.inputTokens = tokens.inputTokens;
         entry.outputTokens = tokens.outputTokens;

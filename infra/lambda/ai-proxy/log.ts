@@ -56,16 +56,34 @@ export function writeTrialLog(entry: TrialLog): void {
   console.log(JSON.stringify(entry));
 }
 
-/** CloudWatch Embedded Metric Format line for the per-user daily billed alarm. */
+/**
+ * CloudWatch Embedded Metric Format line for the per-user daily alarm: one user's billed total for the Hong Kong
+ * day crossed a quarter of the global daily ceiling.
+ */
 export function writeDailyAlarmMetric(userHash: string, env: string): void {
   console.log(JSON.stringify({
     _aws: {
       Timestamp: Date.now(),
-      CloudWatchMetrics: [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name: 'UserDailyBilledOver20', Unit: 'Count' }] }],
+      CloudWatchMetrics: [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name: 'UserDailyHighSpend', Unit: 'Count' }] }],
     },
     Env: env,
-    UserDailyBilledOver20: 1,
+    UserDailyHighSpend: 1,
     userHash,
+  }));
+}
+
+/** The two levels of the day's total across all users that are reported before the ceiling: 50% and 80% of it. */
+export type GlobalLevelMetric = 'GlobalDailyHalfReached' | 'GlobalDaily80Reached';
+
+/** EMF line for one of them. Like the ceiling's line below, it carries no user data. */
+export function writeGlobalLevelMetric(metric: GlobalLevelMetric, env: string): void {
+  console.log(JSON.stringify({
+    _aws: {
+      Timestamp: Date.now(),
+      CloudWatchMetrics: [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name: metric, Unit: 'Count' }] }],
+    },
+    Env: env,
+    [metric]: 1,
   }));
 }
 

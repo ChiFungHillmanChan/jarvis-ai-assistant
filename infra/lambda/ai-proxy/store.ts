@@ -15,7 +15,7 @@ import type { TransactItem } from './credit-store';
 import type { KnownCost, Split } from './credits';
 import { autoTrialPut, autoTrialSlotUpdate } from './entitlement';
 import type { Grant, GrantItem } from './entitlement';
-import { writeDailyAlarmMetric, writeGlobalCeilingMetric, writeLog } from './log';
+import { writeDailyAlarmMetric, writeGlobalCeilingMetric, writeGlobalLevelMetric, writeLog } from './log';
 import { cachedOverrides, OVERRIDES_KEY } from './overrides';
 import { anthropicRequest, fromAnthropic, fromOpenAi, openAiRequest } from './providers';
 import { onWaitlist } from './waitlist';
@@ -435,6 +435,7 @@ export function createDeps(env: Record<string, string | undefined>, sleep = (ms:
     },
     log: writeLog,
     dailyAlarm: userHash => writeDailyAlarmMetric(userHash, alarmEnv),
+    globalLevelAlarm: metric => writeGlobalLevelMetric(metric, alarmEnv),
     globalCeilingAlarm: () => writeGlobalCeilingMetric(alarmEnv),
   };
 }
