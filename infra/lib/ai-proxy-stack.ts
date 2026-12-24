@@ -74,6 +74,8 @@ export class AiProxyStack extends cdk.Stack {
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: isProd },
       timeToLiveAttribute: 'expiresAt',
       removalPolicy: isProd ? cdk.RemovalPolicy.RETAIN : cdk.RemovalPolicy.DESTROY,
+      // In prod DynamoDB itself refuses to delete the table, as for the tables of the Data stack.
+      deletionProtection: isProd,
     });
 
     this.proxyRole = new iam.Role(this, 'AiProxyRole', {
