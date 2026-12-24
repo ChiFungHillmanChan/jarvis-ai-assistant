@@ -549,7 +549,7 @@ fn weekdays() -> Vec<Rule> {
     let in_named_week = |pattern: String| {
         Rule::new(Kind::Other, &en(&pattern), |found| {
             let weeks = step(found.group("which")).into();
-            one(weekday(found.group("day")).and_then(|day| in_week(found.today, weeks, day)).map(shown))
+            weekday(found.group("day")).map_or(Reading::Silent, |day| day_of_a_week(found.today, weeks, day))
         })
     };
     vec![
@@ -588,7 +588,20 @@ fn weekday_of_a_week(found: &Found) -> Reading {
             either((week(1).map(shown), &of_next_week), (coming(found.today, day).map(shown), &format!("the nearest {}", weekday_name(day))))
         }
         2 if after_a_verb(found) => either((week(1).map(shown), &of_next_week), (week(2).map(shown), &format!("the {} of the week after next", weekday_name(day)))),
-        _ => one(week(weeks).map(shown)),
+        _ => day_of_a_week(found.today, weeks, day),
+    }
+}
+
+/// `day` of the week `weeks` after this one. A week starts on Monday for some
+/// people and on Sunday for others: both days, where that changes the day of
+/// next week or of this one.
+fn day_of_a_week(today: NaiveDate, weeks: i64, day: Weekday) -> Reading {
+    let name = weekday_name(day);
+    let week = |weeks| in_week(today, weeks, day).map(shown);
+    match (weeks, day == Weekday::Sun, today.weekday() == Weekday::Sun) {
+        (1, true, false) => either((week(1), &format!("the {name} of next week")), (week(0), &format!("the nearest {name}"))),
+        (0, false, true) => either((week(1), &format!("the coming {name}")), (week(0), &format!("the {name} that has passed"))),
+        _ => one(week(weeks)),
     }
 }
 
@@ -928,7 +941,8 @@ mod tests {
         }
     }
 
-    /// Class C in Chinese, every prefix with every week word and day.
+    /// Class C in Chinese, every prefix with every week word and day. The
+    /// days that change with the first day of the week have their own tests.
     #[test]
     fn a_chinese_weekday_in_a_named_week_is_one_date() {
         const PREFIXES: &[(i64, &[&str])] = &[
@@ -943,6 +957,10 @@ mod tests {
                 for prefix in *prefixes {
                     for week in ["星期", "禮拜", "週", "周"] {
                         for (day, name) in ["一", "二", "三", "四", "五", "六", "日", "天"].into_iter().enumerate() {
+                            let (on_a_sunday, sunday) = (today.weekday() == Weekday::Sun, day >= 6);
+                            if (*weeks == 1 && sunday && !on_a_sunday) || (*weeks == 0 && !sunday && on_a_sunday) {
+                                continue;
+                            }
                             let phrase = format!("{prefix}{week}{name}");
                             let expected = monday_of(today) + TimeDelta::days(weeks * 7 + (day as i64).min(6));
                             assert_eq!(lines(today, &phrase), [format!("{phrase} = {}", shown(expected))], "{phrase} on {today}");
@@ -972,12 +990,71 @@ mod tests {
         ]);
         check(date(2026, 12, 28), &[
             ("coming Monday", &["coming Monday = 2027-01-04 (Monday)"]),
-            ("Sunday next week", &["Sunday next week = 2027-01-10 (Sunday)"]),
+            ("Saturday next week", &["Saturday next week = 2027-01-09 (Saturday)"]),
         ]);
         check(date(2026, 12, 27), &[
             ("coming Sunday", &["coming Sunday = 2027-01-03 (Sunday)"]),
             ("Monday next week", &["Monday next week = 2026-12-28 (Monday)"]),
-            ("Monday this week", &["Monday this week = 2026-12-21 (Monday)"]),
+            ("Monday last week", &["Monday last week = 2026-12-14 (Monday)"]),
+        ]);
+    }
+
+    /// Whether a week starts on Monday or on Sunday decides which Sunday is
+    /// next week's, and people in Hong Kong do both.
+    #[test]
+    fn the_sunday_of_next_week_has_two_readings_until_it_is_sunday() {
+        let mut phrases: Vec<String> = ["Sunday next week", "Sunday of next week", "next week Sunday", "next week on Sunday", "next week on Sun"].map(str::to_string).to_vec();
+        for prefix in ["下", "下個"] {
+            for week in ["星期", "禮拜", "週", "周"] {
+                phrases.extend(["日", "天"].map(|day| format!("{prefix}{week}{day}")));
+            }
+        }
+        for phrase in &phrases {
+            assert_eq!(lines(thursday(), phrase), [format!("{phrase} = 2027-01-03 (Sunday) if the user means the Sunday of next week; 2026-12-27 (Sunday) if the user means the nearest Sunday")]);
+            assert_eq!(lines(date(2026, 12, 28), phrase), [format!("{phrase} = 2027-01-10 (Sunday) if the user means the Sunday of next week; 2027-01-03 (Sunday) if the user means the nearest Sunday")]);
+            assert_eq!(lines(date(2026, 12, 27), phrase), [format!("{phrase} = 2027-01-03 (Sunday)")], "the same Sunday either way");
+        }
+        check(thursday(), &[
+            ("on Sun next week", &["Sun next week = 2027-01-03 (Sunday) if the user means the Sunday of next week; 2026-12-27 (Sunday) if the user means the nearest Sunday"]),
+            ("下星期六", &["下星期六 = 2027-01-02 (Saturday)"]),
+            ("Saturday next week", &["Saturday next week = 2027-01-02 (Saturday)"]),
+            ("今個星期日", &["今個星期日 = 2026-12-27 (Sunday)"]),
+            ("Sunday this week", &["Sunday this week = 2026-12-27 (Sunday)"]),
+            ("上星期日", &["上星期日 = 2026-12-20 (Sunday)"]),
+            ("Sunday last week", &["Sunday last week = 2026-12-20 (Sunday)"]),
+            ("下下星期日", &["下下星期日 = 2027-01-10 (Sunday)"]),
+        ]);
+        check(date(2026, 12, 27), &[("on Sun next week", &["Sun next week = 2027-01-03 (Sunday)"])]);
+    }
+
+    /// On a Sunday, "this week" is the week that ends today or the one that
+    /// begins today.
+    #[test]
+    fn a_day_of_this_week_has_two_readings_on_a_sunday() {
+        let sunday = date(2026, 12, 27);
+        let mut phrases: Vec<String> = ["Wednesday this week", "Wednesday of this week"].map(str::to_string).to_vec();
+        for prefix in ["今個", "呢個", "這個", "這", "今", "本"] {
+            phrases.extend(["星期", "禮拜", "週", "周"].map(|week| format!("{prefix}{week}三")));
+        }
+        for phrase in &phrases {
+            assert_eq!(lines(sunday, phrase), [format!("{phrase} = 2026-12-30 (Wednesday) if the user means the coming Wednesday; 2026-12-23 (Wednesday) if the user means the Wednesday that has passed")]);
+            assert_eq!(lines(thursday(), phrase), [format!("{phrase} = 2026-12-23 (Wednesday)")]);
+        }
+        check(sunday, &[
+            ("on Wed this week", &["Wed this week = 2026-12-30 (Wednesday) if the user means the coming Wednesday; 2026-12-23 (Wednesday) if the user means the Wednesday that has passed"]),
+            ("今個星期一", &["今個星期一 = 2026-12-28 (Monday) if the user means the coming Monday; 2026-12-21 (Monday) if the user means the Monday that has passed"]),
+            ("今個星期六", &["今個星期六 = 2027-01-02 (Saturday) if the user means the coming Saturday; 2026-12-26 (Saturday) if the user means the Saturday that has passed"]),
+            ("今個星期日", &["今個星期日 = 2026-12-27 (Sunday)"]),
+            ("Sunday this week", &["Sunday this week = 2026-12-27 (Sunday)"]),
+            ("下星期三", &["下星期三 = 2026-12-30 (Wednesday)"]),
+            ("Wednesday next week", &["Wednesday next week = 2026-12-30 (Wednesday)"]),
+            ("next Wednesday", &["next Wednesday = 2026-12-30 (Wednesday)"]),
+            ("上星期三", &["上星期三 = 2026-12-16 (Wednesday)"]),
+            ("Wednesday last week", &["Wednesday last week = 2026-12-16 (Wednesday)"]),
+        ]);
+        check(thursday(), &[
+            ("on Wed this week", &["Wed this week = 2026-12-23 (Wednesday)"]),
+            ("今個星期六", &["今個星期六 = 2026-12-26 (Saturday)"]),
         ]);
     }
 
