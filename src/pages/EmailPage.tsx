@@ -183,8 +183,8 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
     return run(text("AI sorting", "AI 整理"), async () => setNotice(await triageNow(3)), true, () => sortWithAi());
   }
   const connectLabel = text("Connect Gmail", "連接 Gmail");
-  // With `target`, reconnect that mailbox: Google opens on its address, and
-  // the mailbox then catches up without another click.
+  // With `target`, reconnect that mailbox: Google opens on its address. A
+  // mailbox just connected or reconnected then syncs without another click.
   function connectAccount(target?: MailAccount) {
     connectCancelled.current = false;
     const done: { account?: MailAccount } = {};
@@ -192,8 +192,7 @@ export default function EmailPage({ onSetup }: { onSetup?: () => void }) {
       try {
         const connected = await mail.mailConnectAccount(target?.id);
         setAccountId(connected.id); setOffset(0);
-        if (target) done.account = connected;
-        else setNotice(text("Connected. Choose Sync to download your mail.", "已連接。請按「同步」下載郵件。"));
+        done.account = connected;
       } catch (e) {
         // Cancelling a sign-in the user abandoned is not a failure.
         if (connectCancelled.current) { setNotice(text("Gmail sign-in cancelled.", "已取消 Gmail 登入。")); return; }
