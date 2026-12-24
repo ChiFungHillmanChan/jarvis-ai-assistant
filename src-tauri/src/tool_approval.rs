@@ -52,6 +52,23 @@ fn pending() -> MutexGuard<'static, HashMap<String, oneshot::Sender<bool>>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// A request for as long as its turn waits for the answer. A turn the user
+/// stops is dropped mid-wait (commands::chat::cancel_chat): the request then
+/// comes off the record and off the screen here. Without this its card
+/// stayed up, and a click on it did nothing.
+struct Waiting<'a, R: tauri::Runtime> {
+    app: &'a tauri::AppHandle<R>,
+    id: &'a str,
+}
+
+impl<R: tauri::Runtime> Drop for Waiting<'_, R> {
+    fn drop(&mut self) {
+        if pending().remove(self.id).is_some() {
+            let _ = tauri::Emitter::emit(self.app, "tool-approval-closed", json!({ "approval_id": self.id }));
+        }
+    }
+}
+
 /// Ask the user to allow one action. True only on an explicit Allow.
 pub async fn confirm(tool: &str, detail: String, status: Option<&str>) -> bool {
     #[cfg(test)]
@@ -62,6 +79,7 @@ pub async fn confirm(tool: &str, detail: String, status: Option<&str>) -> bool {
     let id = uuid::Uuid::new_v4().to_string();
     let (sender, receiver) = oneshot::channel();
     pending().insert(id.clone(), sender);
+    let _waiting = Waiting { app, id: &id };
     let request = json!({
         "approval_id": id,
         "tool_name": tool,
@@ -99,6 +117,33 @@ mod tests {
     async fn without_a_window_nothing_is_approved() {
         // No app handle in unit tests, as for a scheduled job with no window.
         assert!(!confirm("archive_email", "a message".into(), None).await);
+    }
+
+    /// A turn the user stops (commands::chat::cancel_chat) is dropped while
+    /// it waits here. Its request then comes off the record and off the
+    /// screen, as after a timeout: a card left behind would take a click
+    /// that does nothing.
+    #[test]
+    fn a_request_whose_turn_was_dropped_comes_off_the_record_and_the_screen() {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let closed = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = closed.clone();
+        app.listen("tool-approval-closed", move |event| seen.lock().unwrap().push(event.payload().to_string()));
+
+        let (sender, _receiver) = oneshot::channel();
+        pending().insert("req-dropped".into(), sender);
+        drop(Waiting { app: app.handle(), id: "req-dropped" });
+        assert!(resolve_tool_approval("req-dropped".into(), true).is_err(), "nothing is left to answer");
+        assert_eq!(*closed.lock().unwrap(), vec![r#"{"approval_id":"req-dropped"}"#.to_string()]);
+
+        // One the user answered is already off both: nothing more is sent.
+        let (sender, _receiver) = oneshot::channel();
+        pending().insert("req-answered".into(), sender);
+        let waiting = Waiting { app: app.handle(), id: "req-answered" };
+        resolve_tool_approval("req-answered".into(), false).unwrap();
+        drop(waiting);
+        assert_eq!(closed.lock().unwrap().len(), 1);
     }
 
     #[test]
