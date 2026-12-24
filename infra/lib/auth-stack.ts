@@ -4,6 +4,7 @@ import * as kms from 'aws-cdk-lib/aws-kms';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as nodejs from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import * as sm from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
 import * as path from 'path';
@@ -40,6 +41,9 @@ export class AuthStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.seconds(5),
       memorySize: 256,
+      // 30 days, as the privacy policy promises. logRetention and not a logs.LogGroup: the function has run in
+      // production, so its log group exists, and declaring one of the same name fails with "already exists".
+      logRetention: logs.RetentionDays.ONE_MONTH,
       bundling: { minify: true, sourceMap: true },
     });
 

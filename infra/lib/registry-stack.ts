@@ -4,6 +4,7 @@ import * as apigwv2Integ from 'aws-cdk-lib/aws-apigatewayv2-integrations';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as nodejs from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import { Construct } from 'constructs';
 import * as path from 'path';
@@ -92,6 +93,9 @@ export class RegistryStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.seconds(5),
       memorySize: 256,
+      // 30 days, as the privacy policy promises. logRetention and not a logs.LogGroup: the function has run in
+      // production, so its log group exists, and declaring one of the same name fails with "already exists".
+      logRetention: logs.RetentionDays.ONE_MONTH,
       environment: { REGISTRY_BUCKET: bucket.bucketName },
       bundling: { minify: true, sourceMap: true },
     });

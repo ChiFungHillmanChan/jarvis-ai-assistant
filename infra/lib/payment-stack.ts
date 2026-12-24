@@ -9,6 +9,7 @@ import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as nodejs from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import * as sm from 'aws-cdk-lib/aws-secretsmanager';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as snsSubs from 'aws-cdk-lib/aws-sns-subscriptions';
@@ -116,6 +117,12 @@ export class PaymentStack extends cdk.Stack {
       throw new Error(`trialDays must be a whole number from 1 to 730, got "${trialDays}"`);
     }
 
+    // Logs are kept 30 days, as the privacy policy promises. Every function of this stack sets logRetention and not
+    // a logs.LogGroup: the functions have run in production, so their log groups exist, and declaring a group of
+    // the same name fails the deployment with "already exists". logRetention is a custom resource that sets the
+    // retention on the existing group, and creates the group where it is missing.
+    const logRetention = logs.RetentionDays.ONE_MONTH;
+
     const webhookFn = new nodejs.NodejsFunction(this, 'StripeWebhookFn', {
       functionName: `jarvis-${props.envName}-stripe-webhook`,
       runtime: lambda.Runtime.NODEJS_24_X,
@@ -123,6 +130,7 @@ export class PaymentStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.seconds(10),
       memorySize: 256,
+      logRetention,
       environment: {
         STRIPE_SECRET_NAME: stripeSecrets.secretName,
         USER_META_TABLE: props.userMetaTable.tableName,
@@ -149,6 +157,7 @@ export class PaymentStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.seconds(10),
       memorySize: 256,
+      logRetention,
       environment: {
         STRIPE_SECRET_NAME: stripeSecrets.secretName,
         USER_META_TABLE: props.userMetaTable.tableName,
@@ -172,6 +181,7 @@ export class PaymentStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.seconds(10),
       memorySize: 256,
+      logRetention,
       environment: {
         STRIPE_SECRET_NAME: stripeSecrets.secretName,
         USER_META_TABLE: props.userMetaTable.tableName,
@@ -198,6 +208,7 @@ export class PaymentStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.seconds(10),
       memorySize: 256,
+      logRetention,
       environment: {
         STRIPE_SECRET_NAME: stripeSecrets.secretName,
         USER_META_TABLE: props.userMetaTable.tableName,
@@ -230,6 +241,7 @@ export class PaymentStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.seconds(5),
       memorySize: 256,
+      logRetention,
       environment: {
         USER_META_TABLE: props.userMetaTable.tableName,
         USER_POOL_ID: props.userPool.userPoolId,
@@ -277,6 +289,7 @@ export class PaymentStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.seconds(5),
       memorySize: 256,
+      logRetention,
       environment: {
         AI_USAGE_TABLE: usage.tableName,
         AI_CREDITS_TABLE: credits.tableName,
@@ -300,6 +313,7 @@ export class PaymentStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.minutes(5),
       memorySize: 256,
+      logRetention,
       environment: {
         AI_CREDITS_TABLE: credits.tableName,
         AI_USAGE_TABLE: usage.tableName,
@@ -369,6 +383,7 @@ export class PaymentStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.seconds(5),
       memorySize: 256,
+      logRetention,
       environment: {
         USER_META_TABLE: props.userMetaTable.tableName,
         ENV_NAME: props.envName,
