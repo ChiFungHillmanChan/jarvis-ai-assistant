@@ -13,7 +13,7 @@ import { useWorkspace } from './WorkspaceContext';
 import { useChatContext } from '../hooks/ChatContext';
 import { useSettingsDialog } from '../settings/SettingsContext';
 import { useUiLocale } from '../i18n';
-import { focusItems, focusTotal, homeState, homeView, type HomeView } from './home/home-logic';
+import { focusItems, focusTotal, hasGoogleSource, homeState, homeView, type HomeView } from './home/home-logic';
 import { draftReplyPrompt, filedCount, focusInputs, openReplies, overviewFollowUps } from './home/home-items';
 import HomeHeader from './home/HomeHeader';
 import BriefingLine from './home/BriefingLine';
@@ -23,8 +23,9 @@ import OverviewView from './home/OverviewView';
 import HomeSetupCard from './home/HomeSetupCard';
 import './home/home.css';
 
-interface HomeData { jobs: CronJobView[]; tasks: Task[]; items: MailItem[]; events: CalendarEventView[] | null; triage: MailTriageStatus | null; google: GoogleAccounts | null; googleRead: boolean; aiReady: boolean | null }
-const EMPTY: HomeData = { jobs: [], tasks: [], items: [], events: null, triage: null, google: null, googleRead: false, aiReady: null };
+// `mailbox`: whether a mailbox is connected in Mail, the main account's own included (google.others leaves that one out).
+interface HomeData { jobs: CronJobView[]; tasks: Task[]; items: MailItem[]; events: CalendarEventView[] | null; triage: MailTriageStatus | null; mailbox: boolean; google: GoogleAccounts | null; googleRead: boolean; aiReady: boolean | null }
+const EMPTY: HomeData = { jobs: [], tasks: [], items: [], events: null, triage: null, mailbox: false, google: null, googleRead: false, aiReady: null };
 
 /** The home page: loads what both views show, then renders the chosen one. */
 export default function AutomationOverview({ activity, onVoice, listening, voiceState }: { activity: AssistantActivity; onVoice: () => void; listening: boolean; voiceState: VoiceState }) {
@@ -49,7 +50,8 @@ export default function AutomationOverview({ activity, onVoice, listening, voice
       const ok = <T,>(r: PromiseSettledResult<T>) => r.status === 'fulfilled' ? r.value : undefined;
       setData(prev => ({
         jobs: ok(jobs) ?? prev.jobs, tasks: ok(tasks) ?? prev.tasks, items: ok(items) ?? prev.items, events: ok(events) ?? prev.events,
-        triage: ok(mail)?.triage ?? prev.triage, google: ok(google) ?? prev.google, googleRead: prev.googleRead || google.status === 'fulfilled',
+        triage: ok(mail)?.triage ?? prev.triage, mailbox: ok(mail)?.accounts.some(a => a.connected) ?? prev.mailbox,
+        google: ok(google) ?? prev.google, googleRead: prev.googleRead || google.status === 'fulfilled',
         aiReady: ai.status === 'fulfilled' ? !!ai.value : prev.aiReady,
       }));
       setFailed([jobs, tasks, items, events].some(r => r.status === 'rejected'));
@@ -120,7 +122,8 @@ export default function AutomationOverview({ activity, onVoice, listening, voice
   const now = new Date();
   const today = localDate(now);
   // An unread reading counts as ready: a failed check never shows a wrong setup card.
-  const state = homeState({ googleConnected: !data.googleRead || data.google?.main.state === 'connected', aiReady: data.aiReady ?? true });
+  // A mailbox the setup guide connected counts as Google here (hasGoogleSource): Home shows its results.
+  const state = homeState({ googleConnected: !data.googleRead || (!!data.google && hasGoogleSource(data.google)), aiReady: data.aiReady ?? true });
   const ready = state === 'ready';
   const inputs = useMemo(() => focusInputs(data.tasks, data.items, today, now), [data.tasks, data.items, today]);
   const items = focusItems(inputs, today);
@@ -138,7 +141,7 @@ export default function AutomationOverview({ activity, onVoice, listening, voice
     {view === 'focus'
       ? <FocusView items={items} total={total} tasks={taskMap} mail={mailMap} events={data.events} filed={filedCount(data.triage)} setup={setup} askBar={askBar}
           onChanged={() => void load()} onDraftReply={item => startTask(draftReplyPrompt(item, text))} onOpenEmail={openEmail} onReviewMail={() => open('email')} />
-      : <OverviewView replies={openReplies(data.items, now)} gmail={data.google?.main.gmail ?? true} followUps={overviewFollowUps(data.tasks, data.items, today, now)} events={data.events} jobs={data.jobs}
+      : <OverviewView replies={openReplies(data.items, now)} gmail={data.mailbox || (data.google?.main.gmail ?? true)} followUps={overviewFollowUps(data.tasks, data.items, today, now)} events={data.events} jobs={data.jobs}
           setup={setup} askBar={askBar} open={open} onSeeFollowUps={seeFollowUps} onConnectGmail={() => openSettings('connections')}
           onDraftReply={item => startTask(draftReplyPrompt(item, text))} onChanged={() => void load()} />}
   </div>;

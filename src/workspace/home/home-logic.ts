@@ -16,6 +16,18 @@ export function homeState(i: { googleConnected: boolean; aiReady: boolean }): Ho
   return i.aiReady ? 'ready' : 'needs-ai';
 }
 
+/**
+ * Whether Home has a Google source to show. The Assistant's own account is
+ * one. A mailbox connected in Mail is another while that account was never
+ * connected: the setup guide connects only the mailbox, and Home's mail
+ * results come from it. An account Google refuses still asks to be
+ * reconnected, whatever else is connected.
+ */
+export function hasGoogleSource(google: { main: { state: string }; others: { connected: boolean }[] }): boolean {
+  if (google.main.state !== 'not_connected') return google.main.state === 'connected';
+  return google.others.some(account => account.connected);
+}
+
 export interface FocusItem { kind: 'follow-up' | 'reply' | 'task'; id: number; title: string; due: string | null; overdue: boolean }
 
 const FOCUS_MAX = 3;

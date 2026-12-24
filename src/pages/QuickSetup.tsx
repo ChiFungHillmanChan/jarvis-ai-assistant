@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useUiLocale } from '../i18n';
 import ChooseAi from '../components/ChooseAi';
 import GoogleConnectSteps from '../components/GoogleConnectSteps';
@@ -6,6 +6,7 @@ import WindowControls from '../components/WindowControls';
 import { currentAi } from '../lib/ai-choice';
 import { googleAccounts, googleCancelConnect, googleConnect, markOnboardingComplete, type GoogleAccounts } from '../lib/commands';
 import { reconnectErrorText } from '../lib/google-reconnect';
+import { googleSignInError } from '../lib/setup';
 import '../styles/setup.css';
 
 /**
@@ -23,6 +24,8 @@ export default function QuickSetup({ onDone, onMailSetup }: { onDone: () => void
   const [connecting, setConnecting] = useState(false);
   const [finishing, setFinishing] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const cancelled = useRef(false);
 
   const refreshGoogle = () => googleAccounts().then(accounts => setGoogle(accounts.main)).catch(() => setGoogle(null));
   useEffect(() => {
@@ -35,18 +38,24 @@ export default function QuickSetup({ onDone, onMailSetup }: { onDone: () => void
   const busy = aiBusy || connecting || finishing;
 
   async function connect() {
-    setConnecting(true); setError('');
+    setConnecting(true); setError(''); setNotice(''); cancelled.current = false;
     try { await googleConnect(false); }
-    // A reconnect that ended on another account changed nothing; say which account it is for.
-    catch (e) { setError(reconnectErrorText(e, google?.email ?? '', text) ?? String(e)); }
+    catch (e) {
+      // Cancelling a sign-in the user abandoned is not a failure.
+      if (cancelled.current) setNotice(text('Google sign-in cancelled.', '已取消 Google 登入。'));
+      // A reconnect that ended on another account changed nothing; say which account it is for.
+      else setError(reconnectErrorText(e, google?.email ?? '', text) ?? googleSignInError(e, text));
+    }
     finally { await refreshGoogle(); setConnecting(false); }
   }
+  // Closing the browser tab tells JARVIS nothing; this stops the wait.
+  const cancel = () => { cancelled.current = true; void googleCancelConnect().catch(() => {}); };
   async function finish() {
     setFinishing(true); setError('');
     try { await markOnboardingComplete(); onDone(); }
     catch { setError(text('Could not save your progress. Please try again.', '未能儲存導引進度，請重試。')); setFinishing(false); }
   }
-  const go = (next: number) => { setError(''); setStep(next); };
+  const go = (next: number) => { setError(''); setNotice(''); setStep(next); };
 
   return <div className="setup-screen">
     <header className="setup-titlebar" data-tauri-drag-region><WindowControls /><span data-tauri-drag-region>JARVIS</span></header>
@@ -70,7 +79,7 @@ export default function QuickSetup({ onDone, onMailSetup }: { onDone: () => void
             {connected && <p className="setup-error" role="alert">{text('Calendar access was not allowed, so JARVIS cannot see your calendar. Choose Allow Calendar and tick the calendar box on Google\'s page.', '未授權日曆，JARVIS 無法讀取你的日曆。請按「允許日曆」，並在 Google 頁面剔選日曆方格。')}</p>}
             <div className="setup-actions">
               <button type="button" className="setup-primary" disabled={busy} onClick={() => void connect()}>{connecting ? text('Waiting for Google…', '正在等候 Google…') : connected ? text('Allow Calendar', '允許日曆') : text('Connect Google', '連接 Google')}</button>
-              {connecting && <button type="button" onClick={() => void googleCancelConnect().catch(() => {})}>{text('Cancel', '取消')}</button>}
+              {connecting && <button type="button" onClick={cancel}>{text('Cancel', '取消')}</button>}
             </div>
             {connecting && <p className="setup-hint">{text('Finish in your browser. JARVIS comes back to the front when Google is done.', '請在瀏覽器完成。Google 完成後，JARVIS 會自動回到前景。')}</p>}
           </>}
@@ -86,6 +95,7 @@ export default function QuickSetup({ onDone, onMailSetup }: { onDone: () => void
         <p className="setup-hint">{text('JARVIS changes your calendar only when you ask, and asks you to approve before it cancels an event. Mail can be added later in Settings.', 'JARVIS 只會在你要求時更改日曆，取消活動前會請你批准。電郵功能之後可在「設定」加入。')}</p>
       </>}
       {error && <p className="setup-error" role="alert">{error}</p>}
+      {notice && <p className="setup-notice" role="status">{notice}</p>}
       <footer className="setup-footer">
         <button type="button" disabled={step === 1 || busy} onClick={() => go(step - 1)}>{text('Back', '上一步')}</button>
         {step === 1 && <button type="button" className={aiReady ? 'setup-primary' : undefined} disabled={busy} onClick={() => go(2)}>{aiReady ? text('Continue', '繼續') : text('Skip for now', '暫時略過')}</button>}

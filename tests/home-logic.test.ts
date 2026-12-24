@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { briefingSummary, focusItems, focusTotal, homeState, homeView } from '../src/workspace/home/home-logic.ts';
+import { briefingSummary, focusItems, focusTotal, hasGoogleSource, homeState, homeView } from '../src/workspace/home/home-logic.ts';
 import type { FocusItem } from '../src/workspace/home/home-logic.ts';
 import type { DailyBrief } from '../src/lib/types.ts';
 
@@ -27,6 +27,16 @@ test('homeState puts Google before AI', () => {
   assert.equal(homeState({ googleConnected: false, aiReady: true }), 'needs-google');
   assert.equal(homeState({ googleConnected: true, aiReady: false }), 'needs-ai');
   assert.equal(homeState({ googleConnected: true, aiReady: true }), 'ready');
+});
+
+test('a mailbox connected in Mail is a Google source for Home, unless the main account asks to be reconnected', () => {
+  const google = (state: string, mailboxes: boolean[]) => ({ main: { state }, others: mailboxes.map(connected => ({ connected })) });
+  assert.equal(hasGoogleSource(google('connected', [])), true);
+  assert.equal(hasGoogleSource(google('not_connected', [])), false, 'nothing connected: Home asks to connect');
+  assert.equal(hasGoogleSource(google('not_connected', [true])), true, 'the setup guide connected a mailbox and nothing else');
+  assert.equal(hasGoogleSource(google('not_connected', [false, true])), true);
+  assert.equal(hasGoogleSource(google('not_connected', [false])), false, 'a disconnected mailbox has nothing new to show');
+  assert.equal(hasGoogleSource(google('reconnect', [true])), false, 'Google refused the main account: Home keeps offering Reconnect');
 });
 
 test('focusItems: overdue follow-ups, then replies, then tasks, max 3', () => {
