@@ -609,8 +609,61 @@ pub fn run() {
             commands::storage::set_retention_policy,
             commands::erase::delete_all_data,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running JARVIS");
+        .build(tauri::generate_context!())
+        .expect("error while running JARVIS")
+        .run(|app, event| match event {
+            // A click on the Dock icon, or opening JARVIS again while it runs.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { has_visible_windows, .. } => bring_window_back(app, has_visible_windows),
+            _ => {}
+        });
+}
+
+/// What a click on the Dock icon, or opening JARVIS again while it runs, does
+/// to the main window.
+#[derive(Debug, PartialEq)]
+enum Reopen {
+    /// The window is on screen: macOS brings the app forward by itself.
+    Nothing,
+    /// Closed or minimised: show it and give it the keyboard.
+    Show,
+    /// Wallpaper mode: bring the wallpaper up for interaction, as the menu bar
+    /// icon does.
+    Raise,
+    /// Wallpaper mode with the window hidden: show it, then bring it up.
+    ShowAndRaise,
+}
+
+/// macOS counts a hidden window and a minimised one alike as not visible.
+fn reopen(has_visible_windows: bool, wallpaper_on: bool) -> Reopen {
+    match (has_visible_windows, wallpaper_on) {
+        (true, false) => Reopen::Nothing,
+        (false, false) => Reopen::Show,
+        (true, true) => Reopen::Raise,
+        (false, true) => Reopen::ShowAndRaise,
+    }
+}
+
+/// The close button only hides the window (`on_window_event` in `run`), so
+/// this is what brings it back.
+fn bring_window_back(app: &tauri::AppHandle, has_visible_windows: bool) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    let step = reopen(has_visible_windows, wallpaper::is_active());
+    if matches!(step, Reopen::Show | Reopen::ShowAndRaise) {
+        let _ = window.unminimize();
+        let _ = window.show();
+    }
+    match step {
+        Reopen::Nothing => {}
+        Reopen::Show => {
+            let _ = window.set_focus();
+        }
+        Reopen::Raise | Reopen::ShowAndRaise => {
+            if let Err(e) = wallpaper::raise_for_interaction(app) {
+                log::warn!("Failed to raise wallpaper from the Dock: {}", e);
+            }
+        }
+    }
 }
 
 /// Escape a message for use inside an AppleScript string literal. A literal
@@ -751,5 +804,30 @@ mod tests {
         for command in ["commands::update::update_check", "commands::update::update_download", "commands::update::update_install"] {
             assert!(handler_block.contains(command), "{command} must be registered in generate_handler!");
         }
+    }
+
+    /// The body of `run`, without the rest of the file: these tests quote the
+    /// lines they look for, and must not find them in themselves.
+    fn run_body() -> &'static str {
+        include_str!("lib.rs").split_once("pub fn run() {").expect("run exists").1.split_once("\n}\n").expect("run ends").0
+    }
+
+    /// The close button hides the window and JARVIS keeps running, so a click
+    /// on the Dock icon has to bring the window back. `Builder::run` installs
+    /// an event callback that does nothing: the click reached no code, and the
+    /// window stayed hidden until the user found the menu bar icon.
+    #[test]
+    fn a_dock_click_brings_the_window_back() {
+        let run = run_body();
+        assert!(!run.contains(".run(tauri::generate_context!())"), "Builder::run drops every run event, the Dock click included");
+        assert!(
+            run.contains("tauri::RunEvent::Reopen { has_visible_windows, .. } => bring_window_back(app, has_visible_windows),"),
+            "the Dock click must reach bring_window_back"
+        );
+
+        assert_eq!(reopen(false, false), Reopen::Show, "closed or minimised");
+        assert_eq!(reopen(true, false), Reopen::Nothing, "already on screen: macOS brings the app forward");
+        assert_eq!(reopen(true, true), Reopen::Raise, "wallpaper mode: as the menu bar icon does");
+        assert_eq!(reopen(false, true), Reopen::ShowAndRaise);
     }
 }
