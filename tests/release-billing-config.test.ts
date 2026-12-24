@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { validateAccountsReleaseConfig, validateBillingReleaseConfig } from '../scripts/release-billing-config.mjs';
+import { PRODUCTION_ACCOUNT_SETTINGS, accountsProductionCheck, validateAccountsReleaseConfig, validateBillingReleaseConfig } from '../scripts/release-billing-config.mjs';
 
 const configured = {
   JARVIS_PAYMENT_API: 'https://payments.example.test',
@@ -58,6 +58,83 @@ test('an accounts build needs the three account settings and the JARVIS AI addre
     assert.deepEqual(validateAccountsReleaseConfig({ ...accounts, JARVIS_AI_PROXY_URL: value }), ['JARVIS_AI_PROXY_URL'], JSON.stringify(value));
   }
   assert.deepEqual(validateBillingReleaseConfig(accounts), [], 'the billing check does not ask for it');
+});
+
+// What an accounts release must carry, and nothing else: the pinned
+// production values.
+const production: Record<string, string> = { ...PRODUCTION_ACCOUNT_SETTINGS };
+// The sandbox stack (infra/README.md). The dev .env holds its account API.
+const sandbox = {
+  JARVIS_PAYMENT_API: 'https://k2jn2wsgee.execute-api.ap-southeast-1.amazonaws.com',
+  JARVIS_COGNITO_DOMAIN: 'https://jarvis-automation-sandbox.auth.ap-southeast-1.amazoncognito.com',
+  JARVIS_COGNITO_CLIENT_ID: '2j4trnm470spp8a4sjbm5h5q3e',
+};
+const notProduction = (env: Record<string, string>) => accountsProductionCheck(env).filter(row => !row.production).map(row => row.name);
+
+test('the pinned production settings are well-formed and are the hosts the released app carries', () => {
+  assert.deepEqual(validateAccountsReleaseConfig(production), []);
+  assert.deepEqual(accountsProductionCheck(production), [
+    { name: 'JARVIS_COGNITO_DOMAIN', host: 'jarvis-automation-prod.auth.ap-southeast-1.amazoncognito.com', production: true },
+    { name: 'JARVIS_COGNITO_CLIENT_ID', host: null, production: true },
+    { name: 'JARVIS_PAYMENT_API', host: 'gx4fhoppmc.execute-api.ap-southeast-1.amazonaws.com', production: true },
+    { name: 'JARVIS_AI_PROXY_URL', host: 'hozjowagkjiibt3lmnzqpsnq2e0sukjo.lambda-url.ap-southeast-1.on.aws', production: true },
+  ]);
+});
+
+test('one wrong line is enough: a sandbox, dev or mistyped value is named and the rest pass', () => {
+  // The dev .env holds the sandbox account API. With the other three settings
+  // on production, that one line sent every user to the wrong account server.
+  assert.deepEqual(notProduction({ ...production, JARVIS_PAYMENT_API: sandbox.JARVIS_PAYMENT_API }), ['JARVIS_PAYMENT_API']);
+  assert.deepEqual(notProduction({ ...production, ...sandbox }), ['JARVIS_COGNITO_DOMAIN', 'JARVIS_COGNITO_CLIENT_ID', 'JARVIS_PAYMENT_API']);
+  assert.deepEqual(notProduction(accounts), Object.keys(production), 'well-formed is not production');
+  assert.deepEqual(notProduction({}), Object.keys(production));
+  // The production host with anything else is not the production value either.
+  for (const [name, value] of [
+    ['JARVIS_PAYMENT_API', `${production.JARVIS_PAYMENT_API}/v1`],
+    ['JARVIS_PAYMENT_API', `${production.JARVIS_PAYMENT_API}:8443`],
+    ['JARVIS_PAYMENT_API', production.JARVIS_PAYMENT_API.replace('https://', 'http://')],
+    ['JARVIS_COGNITO_DOMAIN', `${production.JARVIS_COGNITO_DOMAIN}/login`],
+    ['JARVIS_COGNITO_CLIENT_ID', `${production.JARVIS_COGNITO_CLIENT_ID} `],
+    ['JARVIS_AI_PROXY_URL', production.JARVIS_AI_PROXY_URL.replace('.lambda-url.', '.lambda-url-dev.')],
+    ['JARVIS_AI_PROXY_URL', production.JARVIS_AI_PROXY_URL.toUpperCase()],
+  ]) assert.deepEqual(notProduction({ ...production, [name]: value }), [name], `${name}: ${value}`);
+});
+
+test('production values are accepted in the forms the app reads them', () => {
+  // The stack output for the JARVIS AI address ends with a slash, and the
+  // sign-in domain may be given as a bare host.
+  assert.deepEqual(notProduction({
+    ...production,
+    JARVIS_AI_PROXY_URL: `${production.JARVIS_AI_PROXY_URL}/`,
+    JARVIS_PAYMENT_API: `${production.JARVIS_PAYMENT_API}/`,
+    JARVIS_COGNITO_DOMAIN: production.JARVIS_COGNITO_DOMAIN.replace('https://', ''),
+  }), []);
+});
+
+test('a model registry address is checked only when the build would carry one', () => {
+  for (const unset of [{}, { JARVIS_REGISTRY_URL: '' }, { JARVIS_REGISTRY_URL: '  ' }]) {
+    assert.equal(accountsProductionCheck({ ...production, ...unset }).length, 4);
+  }
+  const registry = `${production.JARVIS_PAYMENT_API}/v1/registry`;
+  assert.deepEqual(accountsProductionCheck({ ...production, JARVIS_REGISTRY_URL: registry }).at(-1), {
+    name: 'JARVIS_REGISTRY_URL', host: 'gx4fhoppmc.execute-api.ap-southeast-1.amazonaws.com', production: true,
+  });
+  for (const other of [`${sandbox.JARVIS_PAYMENT_API}/v1/registry`, `${registry}/`, `${registry}?v=1`, 'not a url']) {
+    assert.deepEqual(notProduction({ ...production, JARVIS_REGISTRY_URL: other }), ['JARVIS_REGISTRY_URL'], other);
+  }
+});
+
+test('the production check gives host names only: no path, query, credential or id', () => {
+  const rows = accountsProductionCheck({
+    JARVIS_PAYMENT_API: 'https://user:secret-password@api.example.com/prod-stage?token=secret-query#secret-fragment',
+    JARVIS_COGNITO_DOMAIN: 'auth.example.com/private-path',
+    JARVIS_COGNITO_CLIENT_ID: 'client123secret',
+    JARVIS_AI_PROXY_URL: 'https://ai.example.com/private-path/',
+    JARVIS_REGISTRY_URL: 'https://registry.example.com/v1/registry?key=secret-query',
+  });
+  assert.deepEqual(rows.map(row => row.host), ['auth.example.com', null, 'api.example.com', 'ai.example.com', 'registry.example.com']);
+  assert.ok(rows.every(row => !row.production));
+  assert.doesNotMatch(JSON.stringify(rows), /secret|private-path|prod-stage|client123/);
 });
 
 /**
@@ -194,16 +271,16 @@ test('the input closing early does not hide a setting or the end of the block', 
 const terminal = { skip: process.platform === 'darwin' ? false : 'needs macOS script(1) for a terminal' };
 
 test('JARVIS_RELEASE_ACCOUNTS=1 builds accounts and JARVIS AI without the paywall, once the operator confirms', terminal, () => {
-  const { done, build, said, out } = releaseModeAtTerminal({ JARVIS_RELEASE_ACCOUNTS: '1' }, accounts, 'all users');
+  const { done, build, said, out } = releaseModeAtTerminal({ JARVIS_RELEASE_ACCOUNTS: '1' }, production, 'all users');
   assert.ok(done, out);
-  assert.deepEqual(build, { ...accounts, JARVIS_ACCOUNTS_ONLY: '1' }, 'the script itself sets the accounts-only flag');
+  assert.deepEqual(build, { ...production, JARVIS_ACCOUNTS_ONLY: '1' }, 'the script itself sets the accounts-only flag');
   assert.match(said, /Accounts build/);
   assert.match(out, /ALL existing users will receive it through auto-update/);
 });
 
 test('an accounts release is not built on any other answer', terminal, () => {
   for (const typed of ['', 'yes', 'ALL USERS']) {
-    const { done, said, out } = releaseModeAtTerminal({ JARVIS_RELEASE_ACCOUNTS: '1' }, accounts, typed);
+    const { done, said, out } = releaseModeAtTerminal({ JARVIS_RELEASE_ACCOUNTS: '1' }, production, typed);
     assert.ok(!done, `${JSON.stringify(typed)}: ${out}`);
     assert.equal(said, '');
     // Nowhere in the output, whatever shares a line with what: no mode was
@@ -213,18 +290,92 @@ test('an accounts release is not built on any other answer', terminal, () => {
   }
 });
 
-test('an accounts release cannot run unattended: it says who gets it and which hosts, then stops', () => {
-  const held = { JARVIS_PAYMENT_API: 'https://api.example.com/prod-stage', JARVIS_COGNITO_DOMAIN: 'auth.example.com', JARVIS_COGNITO_CLIENT_ID: 'client123secret', JARVIS_AI_PROXY_URL: 'https://ai.example.com/private-path/' };
-  const run = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1' }, held);
+test('an accounts release cannot run unattended: it says which hosts it checked and who gets it, then stops', () => {
+  const run = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1' }, production);
   assert.equal(run.status, 1);
   assert.equal(run.said, '', 'no build was announced');
+  assert.match(run.out, /JARVIS_COGNITO_DOMAIN +jarvis-automation-prod\.auth\.ap-southeast-1\.amazoncognito\.com {2}正式環境\n/);
+  assert.match(run.out, /JARVIS_PAYMENT_API +gx4fhoppmc\.execute-api\.ap-southeast-1\.amazonaws\.com {2}正式環境\n/);
+  assert.match(run.out, /JARVIS_AI_PROXY_URL +hozjowagkjiibt3lmnzqpsnq2e0sukjo\.lambda-url\.ap-southeast-1\.on\.aws {2}正式環境\n/);
   assert.match(run.out, /ALL existing users will receive it through auto-update/);
-  assert.match(run.out, /account sign-in {2}auth\.example\.com\n/);
-  assert.match(run.out, /account API {6}api\.example\.com\n/);
-  assert.match(run.out, /JARVIS AI {8}ai\.example\.com\n/);
   assert.match(run.out, /No terminal is attached, so this cannot be confirmed\. Nothing was built\./);
-  // Host names only: no path, no client id.
-  assert.doesNotMatch(run.out + run.err, /prod-stage|private-path|client123secret/);
+  // Host names only: the client id is checked and never shown.
+  assert.match(run.out, /JARVIS_COGNITO_CLIENT_ID +（識別碼，不顯示） {2}正式環境\n/);
+  assert.ok(!(run.out + run.err).includes(production.JARVIS_COGNITO_CLIENT_ID));
+});
+
+test('an accounts release pointed anywhere but production is refused before anything is asked or built', () => {
+  // The case that went unnoticed: the dev .env keeps the sandbox account API
+  // while the other three settings are production.
+  const oneLine = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1' }, { ...production, JARVIS_PAYMENT_API: sandbox.JARVIS_PAYMENT_API });
+  assert.equal(oneLine.status, 1);
+  assert.equal(oneLine.said, '', 'no build was announced');
+  assert.match(oneLine.out, /JARVIS_PAYMENT_API +k2jn2wsgee\.execute-api\.ap-southeast-1\.amazonaws\.com {2}不是正式環境\n/);
+  assert.match(oneLine.out, /JARVIS_COGNITO_DOMAIN +jarvis-automation-prod\.auth\.ap-southeast-1\.amazoncognito\.com {2}正式環境\n/);
+  assert.match(oneLine.err, /不是正式環境的值：JARVIS_PAYMENT_API。/);
+  assert.doesNotMatch(oneLine.out, /all users|No terminal/, 'it stops before the confirmation');
+
+  // Hosts only, also when refusing: no path, no query, no client id.
+  const held = { JARVIS_PAYMENT_API: 'https://api.example.com/prod-stage', JARVIS_COGNITO_DOMAIN: 'auth.example.com', JARVIS_COGNITO_CLIENT_ID: 'client123secret', JARVIS_AI_PROXY_URL: 'https://ai.example.com/private-path/' };
+  const elsewhere = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1' }, held);
+  assert.equal(elsewhere.status, 1);
+  assert.equal(elsewhere.said, '');
+  for (const host of ['auth.example.com', 'api.example.com', 'ai.example.com']) assert.ok(elsewhere.out.includes(`${host}  不是正式環境\n`), host);
+  assert.match(elsewhere.err, /JARVIS_COGNITO_DOMAIN, JARVIS_COGNITO_CLIENT_ID, JARVIS_PAYMENT_API, JARVIS_AI_PROXY_URL/);
+  assert.doesNotMatch(elsewhere.out + elsewhere.err, /prod-stage|private-path|client123secret/);
+
+  // A registry address is compiled in as well, so it is held to the same rule.
+  const registry = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1' }, { ...production, JARVIS_REGISTRY_URL: 'https://dev.example.com/v1/registry?key=secret-query' });
+  assert.equal(registry.status, 1);
+  assert.match(registry.out, /JARVIS_REGISTRY_URL +dev\.example\.com {2}不是正式環境\n/);
+  assert.doesNotMatch(registry.out + registry.err, /secret-query/);
+});
+
+test('typing the confirmation does not get a non-production accounts build past the check', terminal, () => {
+  const { done, said, out } = releaseModeAtTerminal({ JARVIS_RELEASE_ACCOUNTS: '1' }, { ...production, JARVIS_PAYMENT_API: sandbox.JARVIS_PAYMENT_API }, 'all users');
+  assert.ok(!done, out);
+  assert.equal(said, '');
+  assert.doesNotMatch(out, /==> |BLOCK-DONE/);
+  assert.match(out, /不是正式環境的值：JARVIS_PAYMENT_API。/);
+});
+
+test('a non-interactive accounts release asks nothing: the confirmation is given with the command, in the same words', () => {
+  const flags = { JARVIS_RELEASE_ACCOUNTS: '1', JARVIS_RELEASE_NONINTERACTIVE: '1' };
+  const confirmed = releaseMode({ ...flags, JARVIS_RELEASE_CONFIRM: 'all users' }, production);
+  assert.equal(confirmed.status, 0, confirmed.out + confirmed.err);
+  assert.deepEqual(confirmed.build, { ...production, JARVIS_ACCOUNTS_ONLY: '1' });
+  assert.match(confirmed.said, /Accounts build/);
+  assert.match(confirmed.out, /ALL existing users will receive it through auto-update/);
+  assert.doesNotMatch(confirmed.out, /Type 'all users'|No terminal/, 'nothing is asked, and no terminal is needed');
+
+  for (const given of [undefined, '', 'yes', 'ALL USERS', '1']) {
+    const run = releaseMode(given === undefined ? flags : { ...flags, JARVIS_RELEASE_CONFIRM: given }, production);
+    assert.equal(run.status, 1, JSON.stringify(given));
+    assert.equal(run.said, '', 'no build was announced');
+    assert.match(run.out, /Not confirmed: a non-interactive accounts release needs JARVIS_RELEASE_CONFIRM='all users'\. Nothing was built\./);
+  }
+});
+
+test('a non-interactive accounts release does not wait at a terminal either', terminal, () => {
+  const { done, said, out } = releaseModeAtTerminal({ JARVIS_RELEASE_ACCOUNTS: '1', JARVIS_RELEASE_NONINTERACTIVE: '1', JARVIS_RELEASE_CONFIRM: 'all users' }, production, '');
+  assert.ok(done, out);
+  assert.match(said, /Accounts build/);
+  assert.doesNotMatch(plain(out), /Type 'all users'/);
+});
+
+test('the confirmation given with the command counts only in a non-interactive release', () => {
+  // Without the mode the words still have to be typed at a terminal.
+  const run = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1', JARVIS_RELEASE_CONFIRM: 'all users' }, production);
+  assert.equal(run.status, 1);
+  assert.equal(run.said, '');
+  assert.match(run.out, /No terminal is attached, so this cannot be confirmed\. Nothing was built\./);
+});
+
+test('a non-interactive accounts release is held to the production check like any other', () => {
+  const run = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1', JARVIS_RELEASE_NONINTERACTIVE: '1', JARVIS_RELEASE_CONFIRM: 'all users' }, { ...production, JARVIS_PAYMENT_API: sandbox.JARVIS_PAYMENT_API });
+  assert.equal(run.status, 1);
+  assert.equal(run.said, '', 'no build was announced');
+  assert.match(run.err, /不是正式環境的值：JARVIS_PAYMENT_API。/);
 });
 
 test('the free and billing releases ask for no confirmation', () => {

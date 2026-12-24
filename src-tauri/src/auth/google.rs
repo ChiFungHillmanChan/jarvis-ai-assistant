@@ -563,7 +563,7 @@ impl GoogleAuth {
             // callers must tell apart from a network failure.
             oauth2::RequestTokenError::ServerResponse(response) => {
                 if response.error().to_string() == "invalid_grant" {
-                    self.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.grant_refused();
                 }
                 format!("Token refresh failed: {}", response.error())
             }
@@ -579,6 +579,14 @@ impl GoogleAuth {
         }
         log::info!("Google access token refreshed");
         Ok(())
+    }
+
+    /// Google answered a refresh with `invalid_grant`. The cached access token
+    /// went with the grant, however long its clock still has to run: handed
+    /// out again, it would make the account look connected until then.
+    fn grant_refused(&self) {
+        self.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+        *self.access_token_expiry.lock().unwrap() = None;
     }
 
     pub fn get_access_token(&self) -> Option<String> {
@@ -650,12 +658,11 @@ impl GoogleAuth {
         auth
     }
 
-    /// As after Google answered a refresh with `invalid_grant`: the access
-    /// token is spent and the grant is known to be refused.
+    /// As after Google answered a refresh with `invalid_grant`, whatever the
+    /// clock says about the access token cached before it.
     #[cfg(test)]
     pub(crate) fn refuse_for_tests(&self) {
-        self.store_access_token("spent".to_string(), Some(std::time::Duration::from_secs(0)));
-        self.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.grant_refused();
     }
 
     /// Linked, but Google no longer honours the grant: only a new sign-in
@@ -1016,6 +1023,26 @@ mod tests {
 
         auth.store_access_token("fresh".to_string(), Some(std::time::Duration::from_secs(3600)));
         assert!(!auth.needs_reconnect(), "a live token is still usable");
+    }
+
+    /// The bug: Google withdrew the connection while the cached token still
+    /// had time on the clock. A 401 led to a refresh Google refused, and the
+    /// old token was still handed out for up to an hour, so nothing asked for
+    /// the new sign-in the user had just been told to make.
+    #[tokio::test]
+    async fn a_token_from_a_refused_grant_is_not_handed_out_until_the_clock_runs_out() {
+        let auth = GoogleAuth::signed_in_for_tests(&[]);
+        assert_eq!(auth.ensure_access_token().await, Ok("test-token".to_string()));
+        assert!(!auth.needs_reconnect());
+
+        auth.grant_refused();
+        assert_eq!(auth.ensure_access_token().await, Err(REVOKED.to_string()));
+        assert!(auth.needs_reconnect());
+
+        // Signing in again puts it right.
+        auth.adopt(&GoogleAuth::signed_in_for_tests(&[]));
+        assert_eq!(auth.ensure_access_token().await, Ok("test-token".to_string()));
+        assert!(!auth.needs_reconnect());
     }
 
     /// The refresh that finds the grant refused reports it as every later

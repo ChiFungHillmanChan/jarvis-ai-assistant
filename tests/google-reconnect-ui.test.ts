@@ -283,14 +283,18 @@ test('a mailbox whose sync Google refuses gets Reconnect in the alert as well', 
   page.close();
 });
 
-test('the Mail page generic connect still names no mailbox and does not sync by itself', async () => {
+test('the Mail page generic connect still names no mailbox, and the new mailbox syncs by itself', async () => {
   const page = show(createElement(EmailPage), { mail_workspace: mailWorkspace([box({ connected: true })]), mail_list_messages: { messages: [], total: 0, has_more: false } });
   await until(() => page.has('Connect Gmail account'), 'the generic button is there');
   page.click('Connect Gmail account');
   await until(() => sent('mail_connect_account').length === 1, 'the sign-in starts');
   assert.deepEqual(sentArgs('mail_connect_account'), [{ accountId: undefined }], 'Google shows its chooser');
   sent('mail_connect_account')[0].resolve(box({ id: 'box-2', email: 'new@example.com', connected: true, calendar: true }));
-  await until(() => page.text().includes('Connected. Choose Sync to download your mail.'), 'as before');
-  assert.equal(sent('mail_sync_account').length, 0);
+  // A new mailbox is empty until its first sync: it starts here, not at the next press of Sync.
+  await until(() => sent('mail_sync_account').length === 1, 'the first sync starts without another click');
+  assert.deepEqual(sentArgs('mail_sync_account'), [{ accountId: 'box-2', older: false }], 'the mailbox just connected, recent mail first');
+  sent('mail_sync_account')[0].resolve({ saved: 7, has_more: false, warning: null });
+  await until(() => page.text().includes('Saved 7 new emails.'), 'and says what it saved');
+  assert.ok(!page.text().includes('Choose Sync'), 'nothing is left for the user to press');
   page.close();
 });

@@ -2,10 +2,13 @@
 //! tool registry: reading a mail group never implicitly activates cloud AI.
 use crate::{
     aws::credentials::AwsCredsRepo,
+    commands::google_auth::with_main_token,
     db::Database,
     mail::{
         analysis,
+        in_ui_language,
         models::*,
+        say,
         store,
         sync::{self, MailSyncState},
         triage,
@@ -14,17 +17,27 @@ use crate::{
 use std::sync::Arc;
 use tauri::State;
 
+/// A mail command's result, its error in the interface language: the store
+/// and the analysis write their sentences in Chinese (mail::wording).
+fn worded<T>(db: &Database, result: Result<T, String>) -> Result<T, String> {
+    result.map_err(|error| in_ui_language(db, error))
+}
+
 // `async` runs these on a worker thread. A plain command runs on the main
 // thread, and the queries take long enough on a large mailbox to stall the window.
 #[tauri::command(async)]
 pub fn mail_workspace(db: State<Arc<Database>>, account_id: Option<String>) -> Result<MailWorkspace, String> {
-    let mut accounts = store::list_accounts(&db)?;
-    crate::mail::additional::mark_extra(&db, &mut accounts)?;
+    worded(&db, workspace(&db, account_id))
+}
+
+fn workspace(db: &Database, account_id: Option<String>) -> Result<MailWorkspace, String> {
+    let mut accounts = store::list_accounts(db)?;
+    crate::mail::additional::mark_extra(db, &mut accounts)?;
     Ok(MailWorkspace {
         accounts,
-        groups: store::list_groups(&db)?,
-        settings: store::settings(&db)?,
-        triage: store::triage_status(&db, account_id.as_deref().filter(|id| !id.is_empty()), openai_key().is_ok(), chosen_ai(&db).map(|ai| ai.label))?,
+        groups: store::list_groups(db)?,
+        settings: store::settings(db)?,
+        triage: store::triage_status(db, account_id.as_deref().filter(|id| !id.is_empty()), openai_key().is_ok(), chosen_ai(db).map(|ai| ai.label))?,
     })
 }
 
@@ -42,7 +55,7 @@ pub async fn mail_triage_run(
     db: State<'_, Arc<Database>>,
     language: Option<String>,
 ) -> Result<MailTriageRun, String> {
-    triage_untriaged(&db, language.as_deref()).await
+    worded(&db, triage_untriaged(&db, language.as_deref()).await)
 }
 
 /// Manual and background triage run one at a time: two runs would pick the
@@ -82,7 +95,7 @@ pub(crate) fn triage_ready(db: &Database) -> bool {
 
 pub(crate) async fn triage_untriaged(db: &Database, language: Option<&str>) -> Result<MailTriageRun, String> {
     if !store::auto_triage_enabled(db)? {
-        return Err("請先在「分析設定」開啟自動整理。".into());
+        return Err(say(db, "Turn on AI sorting in Analysis settings first.", "請先在「分析設定」開啟自動整理。"));
     }
     // The gate is asked once the run's turn has come (review B, I-3): a
     // consent withdrawn while an earlier run held the lock counts. triage_one
@@ -101,19 +114,19 @@ pub(crate) async fn triage_untriaged(db: &Database, language: Option<&str>) -> R
 
 #[tauri::command]
 pub fn mail_set_auto_triage(db: State<Arc<Database>>, enabled: bool) -> Result<(), String> {
-    store::set_auto_triage(&db, enabled)
+    worded(&db, store::set_auto_triage(&db, enabled))
 }
 
 /// "Try again" for mail that sorting gave up on after
 /// store::MAX_PAID_ATTEMPTS paid attempts: the next run picks it again.
 #[tauri::command]
 pub fn mail_retry_failed_triage(db: State<Arc<Database>>) -> Result<usize, String> {
-    store::clear_triage_failures(&db)
+    worded(&db, store::clear_triage_failures(&db))
 }
 
 #[tauri::command]
 pub fn mail_set_attention(db: State<Arc<Database>>, message_id: i64, attention: bool) -> Result<(), String> {
-    store::set_attention(&db, message_id, attention)
+    worded(&db, store::set_attention(&db, message_id, attention))
 }
 
 #[tauri::command]
@@ -122,7 +135,7 @@ pub fn mail_list_items(
     message_id: Option<i64>,
     include_closed: Option<bool>,
 ) -> Result<Vec<MailItem>, String> {
-    store::list_items(&db, message_id, include_closed.unwrap_or(false))
+    worded(&db, store::list_items(&db, message_id, include_closed.unwrap_or(false)))
 }
 
 #[tauri::command]
@@ -132,7 +145,7 @@ pub fn mail_update_item(
     status: String,
     remind_at: Option<String>,
 ) -> Result<MailItem, String> {
-    store::update_item(&db, item_id, &status, remind_at.as_deref().filter(|s| !s.is_empty()))
+    worded(&db, store::update_item(&db, item_id, &status, remind_at.as_deref().filter(|s| !s.is_empty())))
 }
 
 /// Add one extracted item to the user's primary Google Calendar. Runs only
@@ -143,7 +156,7 @@ pub async fn mail_item_to_calendar(
     auth: State<'_, Arc<crate::auth::google::GoogleAuth>>,
     item_id: i64,
 ) -> Result<MailItem, String> {
-    let item = store::get_item(&db, item_id)?;
+    let item = worded(&db, store::get_item(&db, item_id))?;
     if item.calendar_event_id.is_some() {
         return Ok(item);
     }
@@ -151,23 +164,26 @@ pub async fn mail_item_to_calendar(
         .due_date
         .as_deref()
         .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-        .ok_or("此項目沒有日期，未能加入日曆。")?;
+        .ok_or_else(|| say(&db, "This item has no date, so it cannot be added to the calendar.", "此項目沒有日期，未能加入日曆。"))?;
     let token = auth
         .ensure_access_token()
         .await
-        .map_err(|_| "請先在「連接」頁面連接 Google 日曆，再加入日曆。".to_string())?;
+        .map_err(|_| say(&db, "Connect Google Calendar on the Connections page first, then add this to the calendar.", "請先在「連接」頁面連接 Google 日曆，再加入日曆。"))?;
     let description = format!(
         "由 JARVIS 電郵工作區建立\n郵件：{}\n寄件者：{}\n依據：{}",
         item.subject, item.sender, item.evidence
     );
+    // A token Google invalidated early is refreshed and the event asked for
+    // once more (commands::google_auth::with_main_token).
+    let (title, description) = (&item.title, &description);
     let event_id = match item.due_time.as_deref().and_then(|t| chrono::NaiveTime::parse_from_str(t, "%H:%M").ok()) {
-        None => crate::integrations::calendar::create_all_day_event(&token, &item.title, date, Some(&description)).await,
+        None => with_main_token(&auth, token, |token| async move { crate::integrations::calendar::create_all_day_event(&token, title, date, Some(description)).await }).await,
         Some(start_time) => {
             use chrono::TimeZone;
             let start = chrono::Local
                 .from_local_datetime(&date.and_time(start_time))
                 .earliest()
-                .ok_or("時間無效。")?;
+                .ok_or_else(|| say(&db, "The time is not valid.", "時間無效。"))?;
             let end = item
                 .end_time
                 .as_deref()
@@ -175,14 +191,22 @@ pub async fn mail_item_to_calendar(
                 .and_then(|t| chrono::Local.from_local_datetime(&date.and_time(t)).earliest())
                 .filter(|end| *end > start)
                 .unwrap_or(start + chrono::Duration::hours(1));
-            crate::integrations::calendar::create_event(&token, &item.title, &start.to_rfc3339(), &end.to_rfc3339(), Some(&description), item.location.as_deref(), None)
+            let (start, end) = (start.to_rfc3339(), end.to_rfc3339());
+            let (start, end, location) = (&start, &end, item.location.as_deref());
+            with_main_token(&auth, token, |token| async move { crate::integrations::calendar::create_event(&token, title, start, end, Some(description), location, None).await })
                 .await
                 .map(|created| created.split(" | ").next().unwrap_or("").to_string())
         }
     }
-    .map_err(|e| if e == "UNAUTHORIZED" { "Google 日曆授權已失效，請重新連接。".to_string() } else { "未能加入 Google 日曆，請稍後重試。".to_string() })?;
-    store::set_item_calendar_event(&db, item_id, if event_id.is_empty() { "created" } else { &event_id })?;
-    store::get_item(&db, item_id)
+    .map_err(|e| {
+        if e == crate::auth::google::REVOKED {
+            say(&db, "Google Calendar access is no longer valid. Please reconnect Google.", "Google 日曆授權已失效，請重新連接。")
+        } else {
+            say(&db, "This could not be added to Google Calendar. Please try again later.", "未能加入 Google 日曆，請稍後重試。")
+        }
+    })?;
+    worded(&db, store::set_item_calendar_event(&db, item_id, if event_id.is_empty() { "created" } else { &event_id }))?;
+    worded(&db, store::get_item(&db, item_id))
 }
 /// Connect a Gmail account as a mailbox. With `account_id`, reconnect that
 /// mailbox: Google's page opens on its address, and a sign-in that ends on
@@ -194,7 +218,7 @@ pub async fn mail_connect_account(
     google: State<'_, Arc<crate::auth::google::GoogleAuth>>,
     account_id: Option<String>,
 ) -> Result<MailAccount, String> {
-    sync::connect(&db, &state, &google, account_id.as_deref().filter(|id| !id.is_empty())).await
+    worded(&db, sync::connect(&db, &state, &google, account_id.as_deref().filter(|id| !id.is_empty())).await)
 }
 /// Stop waiting for a mailbox sign-in the user abandoned, such as a closed
 /// browser tab; this also releases the Mail lock the sign-in holds.
@@ -209,7 +233,7 @@ pub async fn mail_disconnect_account(
     google: State<'_, Arc<crate::auth::google::GoogleAuth>>,
     account_id: String,
 ) -> Result<(), String> {
-    sync::disconnect(&db, &state, &google, &account_id).await
+    worded(&db, sync::disconnect(&db, &state, &google, &account_id).await)
 }
 #[tauri::command]
 pub async fn mail_remove_account(
@@ -218,7 +242,7 @@ pub async fn mail_remove_account(
     google: State<'_, Arc<crate::auth::google::GoogleAuth>>,
     account_id: String,
 ) -> Result<(), String> {
-    sync::remove(&db, &state, &google, &account_id).await
+    worded(&db, sync::remove(&db, &state, &google, &account_id).await)
 }
 #[tauri::command]
 pub async fn mail_sync_account(
@@ -227,7 +251,7 @@ pub async fn mail_sync_account(
     account_id: String,
     older: bool,
 ) -> Result<MailSyncResult, String> {
-    sync::sync_account(&db, &state, &account_id, older).await
+    worded(&db, sync::sync_account(&db, &state, &account_id, older).await)
 }
 #[tauri::command(async)]
 pub fn mail_list_messages(
@@ -238,14 +262,14 @@ pub fn mail_list_messages(
     offset: Option<u32>,
     view: Option<String>,
 ) -> Result<MailPage, String> {
-    store::list_messages(
+    worded(&db, store::list_messages(
         &db,
         account_id.as_deref(),
         group_id,
         query.as_deref().unwrap_or(""),
         offset.unwrap_or(0),
         view.as_deref().filter(|v| !v.is_empty()),
-    )
+    ))
 }
 
 #[tauri::command]
@@ -254,11 +278,11 @@ pub async fn mail_restart_sync(
     state: State<'_, MailSyncState>,
     account_id: String,
 ) -> Result<MailSyncResult, String> {
-    sync::restart_sync(&db, &state, &account_id).await
+    worded(&db, sync::restart_sync(&db, &state, &account_id).await)
 }
 #[tauri::command]
 pub fn mail_get_message(db: State<Arc<Database>>, message_id: i64) -> Result<MailMessage, String> {
-    store::get_message(&db, message_id)
+    worded(&db, store::get_message(&db, message_id))
 }
 #[tauri::command]
 pub fn mail_save_group(
@@ -267,11 +291,11 @@ pub fn mail_save_group(
     name: String,
     instructions: String,
 ) -> Result<MailGroup, String> {
-    store::save_group(&db, group_id, &name, &instructions)
+    worded(&db, store::save_group(&db, group_id, &name, &instructions))
 }
 #[tauri::command]
 pub fn mail_delete_group(db: State<Arc<Database>>, group_id: i64) -> Result<(), String> {
-    store::delete_group(&db, group_id)
+    worded(&db, store::delete_group(&db, group_id))
 }
 #[tauri::command]
 pub fn mail_set_group_members(
@@ -280,29 +304,29 @@ pub fn mail_set_group_members(
     message_ids: Vec<i64>,
     add: bool,
 ) -> Result<(), String> {
-    store::set_group_members(&db, group_id, &message_ids, add)
+    worded(&db, store::set_group_members(&db, group_id, &message_ids, add))
 }
 #[tauri::command]
 pub fn mail_list_memories(
     db: State<Arc<Database>>,
     group_id: i64,
 ) -> Result<Vec<MailMemory>, String> {
-    store::list_memories(&db, group_id)
+    worded(&db, store::list_memories(&db, group_id))
 }
 #[tauri::command]
 pub fn mail_save_memory(
     db: State<Arc<Database>>,
     input: MailMemoryInput,
 ) -> Result<MailMemory, String> {
-    store::save_memory(&db, &input)
+    worded(&db, store::save_memory(&db, &input))
 }
 #[tauri::command]
 pub fn mail_delete_memory(db: State<Arc<Database>>, memory_id: i64) -> Result<(), String> {
-    store::delete_memory(&db, memory_id)
+    worded(&db, store::delete_memory(&db, memory_id))
 }
 #[tauri::command]
 pub fn mail_save_settings(db: State<Arc<Database>>, input: MailSettings) -> Result<(), String> {
-    store::save_settings(&db, &input)
+    worded(&db, store::save_settings(&db, &input))
 }
 #[tauri::command]
 pub async fn mail_analyze_group(
@@ -311,23 +335,23 @@ pub async fn mail_analyze_group(
     group_id: i64,
     pick: Option<crate::ai::capability::Pick>,
 ) -> Result<MailAnalysis, String> {
-    let context = store::context(&db, group_id)?;
+    let context = worded(&db, store::context(&db, group_id))?;
     if context.messages.is_empty() {
-        return Err("請先將郵件加入群組，再進行分析。".into());
+        return Err(say(&db, "Add mail to the group first, then run the analysis.", "請先將郵件加入群組，再進行分析。"));
     }
     let creds = if context.settings.processing_mode == "bedrock" {
         Some(
             AwsCredsRepo::new(db.inner().clone())
                 .load()
                 .await
-                .map_err(|_| "未能讀取 AWS 憑證，請先在設定中連接你的 AWS 帳戶。".to_string())?
-                .ok_or("請先在設定中儲存你的 AWS 憑證。")?,
+                .map_err(|_| say(&db, "Your AWS credentials could not be read. Connect your AWS account in Settings first.", "未能讀取 AWS 憑證，請先在設定中連接你的 AWS 帳戶。"))?
+                .ok_or_else(|| say(&db, "Save your AWS credentials in Settings first.", "請先在設定中儲存你的 AWS 憑證。"))?,
         )
     } else {
         None
     };
     let openai_key = if context.settings.processing_mode == "openai" {
-        Some(openai_key()?)
+        Some(openai_key().map_err(|unreadable| say(&db, "The OpenAI API key could not be read. Check it in Settings, or save it again.", &unreadable))?)
     } else {
         None
     };
@@ -339,7 +363,7 @@ pub async fn mail_analyze_group(
     } else {
         None
     };
-    analyze_on(pick, &db, context, creds, openai_key, assistant).await
+    worded(&db, analyze_on(pick, &db, context, creds, openai_key, assistant).await)
 }
 
 /// An analysis, in the scope of the model picked in the error card (P06),
@@ -412,7 +436,7 @@ mod tests {
     async fn connecting_a_mailbox_by_id_is_for_that_mailbox_only() {
         let app = tauri::test::mock_app();
         let db = std::sync::Arc::new(crate::db::test_database());
-        let not_a_mailbox = crate::mail::store::get_account(&db, "no-such-mailbox").unwrap_err();
+        let not_a_mailbox = crate::mail::in_ui_language(&db, crate::mail::store::get_account(&db, "no-such-mailbox").unwrap_err());
         app.manage(db);
         app.manage(crate::mail::sync::MailSyncState::new());
         app.manage(std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty()));
@@ -421,6 +445,22 @@ mod tests {
             .await
             .expect("an unknown mailbox is refused at once; no sign-in may start");
         assert_eq!(result.err(), Some(not_a_mailbox), "refused for the id it was given");
+    }
+
+    /// The bug: the Mail page's errors were Chinese whatever the interface
+    /// language. A group saved without a name, and sorting asked for while
+    /// it is off, are refused in the language of the interface.
+    #[tokio::test]
+    async fn a_mail_command_refuses_in_the_interface_language() {
+        let app = tauri::test::mock_app();
+        app.manage(std::sync::Arc::new(crate::db::test_database()));
+        let unnamed = || super::mail_save_group(app.state(), None, "  ".to_string(), String::new()).unwrap_err();
+        assert_eq!(unnamed(), "This cannot be left empty or be longer than 100 characters.");
+        assert_eq!(super::mail_triage_run(app.state(), None).await.unwrap_err(), "Turn on AI sorting in Analysis settings first.");
+        let db: tauri::State<std::sync::Arc<crate::db::Database>> = app.state();
+        db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
+        assert_eq!(unnamed(), "內容不可留空或超過 100 字。");
+        assert_eq!(super::mail_triage_run(app.state(), None).await.unwrap_err(), "請先在「分析設定」開啟自動整理。");
     }
 
     /// Google's Limited Use rules (DECISIONS, P06 "Google Limited Use",

@@ -1227,7 +1227,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 2048];
-            socket.read(&mut buffer).await.unwrap();
+            let _request_bytes = socket.read(&mut buffer).await.unwrap();
             let _ = seen.send(());
             std::future::pending::<()>().await;
         });
@@ -1262,7 +1262,7 @@ mod tests {
         let (seen, waiting) = tokio::sync::oneshot::channel();
         let first_server = tokio::spawn(async move {
             let (mut socket, _) = first_listener.accept().await.unwrap();
-            socket.read(&mut [0; 2048]).await.unwrap();
+            let _request_bytes = socket.read(&mut [0; 2048]).await.unwrap();
             let _ = seen.send(());
             std::future::pending::<()>().await;
         });
@@ -1324,7 +1324,7 @@ mod tests {
         let (seen, waiting) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            socket.read(&mut [0; 2048]).await.unwrap();
+            let _request_bytes = socket.read(&mut [0; 2048]).await.unwrap();
             let _ = seen.send(());
             std::future::pending::<()>().await;
         });

@@ -217,7 +217,7 @@ const BACKGROUND_TRIAGE_RUNS: usize = 3;
 /// the user turned AI sorting on. Separate from `email_sync`, which fills the
 /// assistant's inbox cache through the main Google connection.
 pub(crate) async fn run_mail_workspace_sync(db: &Arc<Database>) -> Result<String, String> {
-    let Some((saved, problems)) = crate::mail::sync::sync_connected(db).await? else {
+    let Some(crate::mail::sync::BackgroundSync { saved, gave_up, problems, notes }) = crate::mail::sync::sync_connected(db).await? else {
         return Ok("Skipped: a mail operation is in progress".to_string());
     };
     let mut summary = format!("Saved {} new emails", saved);
@@ -242,10 +242,23 @@ pub(crate) async fn run_mail_workspace_sync(db: &Arc<Database>) -> Result<String
         }
         summary.push_str(&format!("; sorted {}", sorted));
     }
+    mail_sync_outcome(summary, saved, gave_up, problems, notes)
+}
+
+/// What a mail workspace run is recorded as. It fails when a mailbox could
+/// not be synced and nothing was saved, and when mail was given up on, which
+/// no later run would report. A note (a download Gmail keeps failing, which
+/// mail::sync retries for days) does not fail it: the mail that could be read
+/// is stored, and there is nothing for the user to fix.
+fn mail_sync_outcome(summary: String, saved: usize, gave_up: bool, mut problems: Vec<String>, notes: Vec<String>) -> Result<String, String> {
+    let failed = !problems.is_empty() && saved == 0;
+    problems.extend(notes);
     if problems.is_empty() {
         Ok(summary)
-    } else if saved == 0 {
+    } else if failed {
         Err(problems.join(" "))
+    } else if gave_up {
+        Err(format!("{}; {}", summary, problems.join(" ")))
     } else {
         Ok(format!("{}; {}", summary, problems.join(" ")))
     }
@@ -259,13 +272,23 @@ pub(crate) async fn run_calendar_sync(db: &Arc<Database>, auth: &Arc<GoogleAuth>
     let time_max = (now + chrono::TimeDelta::days(7)).to_rfc3339();
     let main = sync_main_calendar(db, auth, &time_min, &time_max).await;
     let (others, problems) = crate::mail::additional::sync_calendars(db, &time_min, &time_max).await?;
+    calendar_sync_outcome(main, others, problems)
+}
+
+/// What a calendar run is recorded as: `others` is the number of events
+/// synced from the additional accounts. src/lib/cron-runs.ts puts the lines
+/// that name a skipped main account into the interface language.
+fn calendar_sync_outcome(main: Result<String, String>, others: usize, problems: Vec<String>) -> Result<String, String> {
     let mut summary = match main {
         Ok(summary) => summary,
         Err(e) if others == 0 && problems.is_empty() => return Err(e),
         Err(e) => format!("Main calendar failed: {}", e),
     };
     if others > 0 {
-        summary.push_str(&format!("; {} from other accounts", others));
+        summary = match summary.strip_prefix("Skipped: ") {
+            Some(reason) => format!("Synced {} events from other accounts; main account skipped: {}", others, reason),
+            None => format!("{}; {} from other accounts", summary, others),
+        };
     }
     if !problems.is_empty() {
         summary.push_str(&format!("; {}", problems.join(" ")));
@@ -279,11 +302,24 @@ fn waits_for_an_encrypted_database(action_type: &str) -> bool {
     matches!(action_type, "email_sync" | "mail_workspace_sync" | "calendar_sync") && crate::db::stored_unencrypted()
 }
 
+/// What the calendar job reports for the main account while it is linked
+/// with the Calendar box on Google's page left unticked: a completed run, not
+/// Google's refusal as a failed run on every tick.
+const CALENDAR_NOT_ALLOWED_SKIP: &str = "Skipped: Calendar not allowed";
+
 async fn sync_main_calendar(db: &Arc<Database>, auth: &Arc<GoogleAuth>, time_min: &str, time_max: &str) -> Result<String, String> {
     use calendar::MAIN_ACCOUNT;
     let Some(token) = main_token(auth).await? else {
         return Ok("Skipped: not authenticated".to_string());
     };
+    if !auth.calendar_granted() {
+        // Said once per launch: the job stands down every five minutes.
+        static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::info!("[calendar] the main Google account is linked without the Calendar permission; its calendar is not synced until Calendar is allowed");
+        }
+        return Ok(CALENDAR_NOT_ALLOWED_SKIP.to_string());
+    }
     // Before the additional calendars sync, so a mailbox on the main account
     // is not read a second time.
     crate::mail::additional::remember_main_email(db, &token).await;
@@ -627,7 +663,7 @@ async fn run_proactive_check(db: &Arc<Database>) -> Result<String, String> {
         if crate::mail::store::mark_reminded(db, item.id).is_ok() {
             let title = if zh { "JARVIS 電郵提醒" } else { "JARVIS reminder" };
             if let Err(e) = crate::system::control::send_notification(title, &one_line(&body), true).await {
-                log::warn!("Mail reminder could not post a notification: {}", e);
+                log::warn!("Mail reminder could not post a notification: {}", crate::diagnostics::error_kind(&e));
             }
         }
     }
@@ -649,7 +685,7 @@ async fn run_proactive_check(db: &Arc<Database>) -> Result<String, String> {
         // Stored first, so a notification that fails is not retried every tick.
         for line in alerts_to_notify(previous.as_deref(), &alerts) {
             if let Err(e) = crate::system::control::send_notification("JARVIS", line, true).await {
-                log::warn!("Proactive check could not post a notification: {}", e);
+                log::warn!("Proactive check could not post a notification: {}", crate::diagnostics::error_kind(&e));
             }
         }
         Ok(format!("Alerts: {}", alerts.join("; ")))
@@ -910,6 +946,82 @@ mod tests {
         let calendar_only = Arc::new(GoogleAuth::signed_in_for_tests(&["https://www.googleapis.com/auth/calendar.events"]));
         assert_eq!(run_email_sync(&db, &calendar_only).await, Ok(GMAIL_NOT_CONNECTED_SKIP.to_string()));
         assert_eq!(run_auto_archive(&db, &calendar_only).await, Ok(GMAIL_NOT_CONNECTED_SKIP.to_string()));
+    }
+
+    /// Google's consent screen lists Calendar as a box that starts unticked,
+    /// so an account linked with only its name and address is a supported
+    /// state. The calendar job skips it as a completed run: no Calendar call
+    /// for Google to refuse, and no failed run every five minutes.
+    #[tokio::test]
+    async fn the_calendar_job_skips_quietly_without_the_calendar_grant() {
+        let db = Arc::new(crate::db::test_database());
+        let no_calendar = Arc::new(GoogleAuth::signed_in_for_tests(&[
+            "https://www.googleapis.com/auth/userinfo.profile",
+            "https://www.googleapis.com/auth/userinfo.email",
+        ]));
+        let skipped = sync_main_calendar(&db, &no_calendar, "2026-12-24T00:00:00Z", "2026-12-31T00:00:00Z").await;
+        assert_eq!(skipped, Ok(CALENDAR_NOT_ALLOWED_SKIP.to_string()));
+    }
+
+    /// A notification's text is private (a follow-up's title, a meeting, the
+    /// briefing) and is part of the command that posts it, so what that
+    /// command prints when it fails is not written to the log file.
+    #[test]
+    fn a_notification_that_could_not_be_posted_logs_only_the_kind_of_error() {
+        for (file, source, posts) in [("jobs.rs", include_str!("jobs.rs"), 2), ("scheduled_briefing.rs", include_str!("scheduled_briefing.rs"), 1)] {
+            let shipped = source.split("\nmod tests {").next().unwrap();
+            let lines: Vec<&str> = shipped.lines().filter(|line| line.contains("could not post a notification")).collect();
+            assert_eq!(lines.len(), posts, "{file}");
+            for line in lines {
+                assert!(line.contains("crate::diagnostics::error_kind(&e)"), "{file}: {line}");
+            }
+        }
+    }
+
+    /// The bug: with the main account skipped and three events synced from
+    /// another account, the record began with "Skipped". What was synced comes
+    /// first. The lines are the ones tests/cron-runs.test.ts translates.
+    #[test]
+    fn a_calendar_run_that_synced_other_accounts_does_not_read_as_skipped() {
+        let skipped = || Ok(CALENDAR_NOT_ALLOWED_SKIP.to_string());
+        let problem = || vec!["work@example.com: offline".to_string()];
+        let synced = "Synced 3 events from other accounts; main account skipped: Calendar not allowed";
+        assert_eq!(calendar_sync_outcome(skipped(), 3, Vec::new()), Ok(synced.to_string()));
+        assert_eq!(calendar_sync_outcome(skipped(), 3, problem()), Ok(format!("{synced}; work@example.com: offline")));
+        assert_eq!(calendar_sync_outcome(Ok("Skipped: not authenticated".to_string()), 3, Vec::new()), Ok("Synced 3 events from other accounts; main account skipped: not authenticated".to_string()));
+        // Nothing was synced: skipped is what the run was.
+        assert_eq!(calendar_sync_outcome(skipped(), 0, Vec::new()), skipped());
+        assert_eq!(calendar_sync_outcome(skipped(), 0, problem()), Ok("Skipped: Calendar not allowed; work@example.com: offline".to_string()));
+        // The other records are as they were.
+        assert_eq!(calendar_sync_outcome(Ok("Synced 5 events".into()), 3, Vec::new()), Ok("Synced 5 events; 3 from other accounts".to_string()));
+        assert_eq!(calendar_sync_outcome(Err("offline".into()), 0, Vec::new()), Err("offline".to_string()));
+        assert_eq!(calendar_sync_outcome(Err("offline".into()), 3, Vec::new()), Ok("Main calendar failed: offline; 3 from other accounts".to_string()));
+    }
+
+    /// The bug: one message that Gmail keeps failing to return made every
+    /// run a failed run, with its banner, for the eight days the download is
+    /// retried, although the mailbox was otherwise in sync and there was
+    /// nothing for the user to fix. Such a run completes and says so; a
+    /// mailbox that could not be synced at all still fails the run.
+    #[test]
+    fn a_download_still_being_retried_does_not_fail_the_mail_run() {
+        let summary = || "Saved 0 new emails".to_string();
+        let retrying = || vec!["a@example.com: 1 message(s) could not be downloaded".to_string()];
+        let unreachable = || vec!["b@example.com: Gmail could not be reached".to_string()];
+        assert_eq!(mail_sync_outcome(summary(), 0, false, Vec::new(), Vec::new()), Ok(summary()));
+        assert_eq!(mail_sync_outcome(summary(), 0, false, Vec::new(), retrying()), Ok(format!("{}; {}", summary(), retrying()[0])));
+        assert_eq!(mail_sync_outcome(summary(), 0, false, unreachable(), retrying()), Err(format!("{} {}", unreachable()[0], retrying()[0])));
+        assert_eq!(mail_sync_outcome("Saved 3 new emails".into(), 3, false, unreachable(), Vec::new()), Ok(format!("Saved 3 new emails; {}", unreachable()[0])));
+    }
+
+    /// Mail given up on is skipped from then on, so the run that gives up is
+    /// the only one that can say so. It fails also when it saved other mail:
+    /// the first run after a week away gives up and saves the week's mail.
+    #[test]
+    fn a_mail_run_that_gave_up_on_mail_fails_whatever_else_it_saved() {
+        let skipped = || vec!["a@example.com: 1 message(s) were skipped".to_string()];
+        assert_eq!(mail_sync_outcome("Saved 0 new emails".into(), 0, true, skipped(), Vec::new()), Err(skipped()[0].clone()));
+        assert_eq!(mail_sync_outcome("Saved 3 new emails".into(), 3, true, skipped(), Vec::new()), Err(format!("Saved 3 new emails; {}", skipped()[0])));
     }
 
     /// While the database is not encrypted the jobs that save Gmail or

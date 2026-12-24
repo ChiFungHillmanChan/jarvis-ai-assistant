@@ -254,6 +254,14 @@ impl AudioRouter {
         self.resample_to_16k(raw)
     }
 
+    /// How long a push-to-talk recording may run: what the PTT buffer holds at
+    /// the device's rate (30 seconds at 48 kHz), less a second so the
+    /// recording is ended before new sound starts replacing its beginning.
+    pub fn ptt_limit(&self) -> std::time::Duration {
+        let holds_ms = self.ptt_buf.capacity as u64 * 1000 / u64::from(self.sample_rate.max(1));
+        std::time::Duration::from_millis(holds_ms.saturating_sub(1000))
+    }
+
     /// Read the current PTT buffer without stopping the recording session.
     pub fn peek_ptt(&self) -> Vec<f32> {
         let raw = self.ptt_buf.read_all();
@@ -406,6 +414,31 @@ mod tests {
         router.start_ptt();
         router.stop_ptt();
         assert_eq!(router.mode.load(Ordering::Relaxed), MODE_WAKEWORD);
+    }
+
+    /// A recording that runs past what the PTT buffer holds loses its
+    /// beginning: `read_all` returns only the newest samples. The limit is
+    /// that length at the device's rate, less the second it takes to end the
+    /// recording, so everything recorded up to the limit is still there.
+    #[test]
+    fn a_ptt_recording_is_limited_to_what_its_buffer_holds() {
+        let mut router = AudioRouter::new();
+        for (rate, seconds) in [(48_000, 29), (96_000, 14), (16_000, 89), (24_000, 59)] {
+            router.sample_rate = rate;
+            assert_eq!(router.ptt_limit(), std::time::Duration::from_secs(seconds), "{rate} Hz");
+        }
+        router.sample_rate = 44_100;
+        assert_eq!(router.ptt_limit(), std::time::Duration::from_millis(31_653));
+
+        // At the limit the buffer still holds the recording from its first sample.
+        router.sample_rate = 48_000;
+        router.start_ptt();
+        let recorded = router.ptt_limit().as_secs() as usize * 48_000;
+        router.ptt_buf.write(&vec![0.25; recorded]);
+        router.ptt_buf.write(&[0.5]);
+        let kept = router.ptt_buf.read_all();
+        assert_eq!(kept.len(), recorded + 1);
+        assert_eq!((kept[0], kept[recorded]), (0.25, 0.5), "nothing from the start was replaced");
     }
 
     #[test]

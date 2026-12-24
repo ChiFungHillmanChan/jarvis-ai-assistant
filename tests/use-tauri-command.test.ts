@@ -16,7 +16,12 @@ Object.assign(globalThis, {
 });
 const { useTauriCommand } = await import('../src/hooks/useTauriCommand.ts');
 
-const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+/**
+ * Lets everything a reply sets off finish. React's scheduler runs on
+ * setImmediate in Node, so turns of that queue come after it however busy the
+ * machine is; a pause in milliseconds can be over before React has drawn.
+ */
+async function settle() { for (let turn = 0; turn < 20; turn += 1) await new Promise(resolve => setImmediate(resolve)); }
 
 /** The one read on its way for this command, answered. */
 function answer(command: string, value: unknown) {

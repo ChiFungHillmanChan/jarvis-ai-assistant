@@ -233,7 +233,7 @@ test('the main account is reconnected in one click wherever a page says it died'
   assert.ok(read('src/settings/hooks/useGoogleConnection.ts').includes('reconnectErrorText('));
   // First-run setup explains it as well, and has no Switch account control to point at.
   const setup = read('src/pages/QuickSetup.tsx');
-  assert.ok(setup.includes("reconnectErrorText(e, google?.email ?? '', text) ?? String(e)"));
+  assert.ok(setup.includes("reconnectErrorText(e, google?.email ?? '', text) ?? googleSignInError(e, text)"));
   assert.ok(!/Switch account|切換帳戶/.test(setup));
 });
 

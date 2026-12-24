@@ -25,6 +25,11 @@ pub const LOGOUT_REDIRECT: &str = "https://jarvis-automation.com/";
 /// Error strings the frontend matches on.
 pub const NOT_SIGNED_IN: &str = "not_signed_in";
 pub const SIGN_IN_CANCELLED: &str = "sign_in_cancelled";
+/// Why a sign-in ended with nobody signed in and no cancel, worded by the
+/// frontend in the interface language.
+pub const SIGN_IN_TIMED_OUT: &str = "sign_in_timed_out";
+pub const SIGN_IN_PORTS_BUSY: &str = "sign_in_ports_busy";
+pub const SIGN_IN_BROWSER_FAILED: &str = "sign_in_browser_failed";
 
 const SCOPES: &str = "openid email profile";
 const REFRESH_MARGIN_SECS: i64 = 60;
@@ -675,7 +680,7 @@ impl From<FlowError> for AccountError {
     fn from(e: FlowError) -> Self {
         match e {
             FlowError::Denied(m) => AccountError::Failed(format!("Sign-in did not complete: {m}")),
-            FlowError::TimedOut => AccountError::Failed(SIGN_IN_CANCELLED.to_string()),
+            FlowError::TimedOut => AccountError::Failed(SIGN_IN_TIMED_OUT.to_string()),
             FlowError::Other(m) => AccountError::Failed(m),
         }
     }
@@ -720,6 +725,18 @@ type Browser = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// What a refresh token that could not be read from the Keychain means.
+/// Only "no such item" is nobody signed in. Any other failure (a locked
+/// Keychain, a refused read) is reported as a failure, so a signed-in user
+/// is not told to sign in again.
+fn refresh_token_unread(error: String) -> AccountError {
+    if KeychainStore::is_not_found(&error) {
+        AccountError::NotSignedIn
+    } else {
+        AccountError::Failed(error)
+    }
 }
 
 pub async fn bind_first_free(ports: &[u16]) -> Option<(TcpListener, u16)> {
@@ -1000,8 +1017,7 @@ impl CognitoSession {
         if let Some(token) = self.live_access_token() {
             return Ok(token);
         }
-        let refresh = KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-            .map_err(|_| AccountError::NotSignedIn)?;
+        let refresh = KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(refresh_token_unread)?;
         match self
             .token_request(&[
                 ("grant_type", "refresh_token"),
@@ -1178,15 +1194,14 @@ impl CognitoSession {
         ports: &[u16],
         open: &Browser,
     ) -> Result<TokenSet, FlowError> {
-        let (listener, port) = bind_first_free(ports).await.ok_or_else(|| {
-            FlowError::Other(
-                "Ports 47821-47823 are all in use. Close the app using them and try again.".to_string(),
-            )
-        })?;
+        let (listener, port) = bind_first_free(ports).await.ok_or_else(|| FlowError::Other(SIGN_IN_PORTS_BUSY.to_string()))?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let state = CsrfToken::new_random().secret().clone();
         let url = authorize_url(cfg, port, &state, challenge.as_str(), provider);
-        open(&url).map_err(|e| FlowError::Other(format!("Could not open the browser: {e}")))?;
+        open(&url).map_err(|e| {
+            log::warn!("could not open the browser for the sign-in: {e}");
+            FlowError::Other(SIGN_IN_BROWSER_FAILED.to_string())
+        })?;
         let code = wait_for_code(listener, &state).await?;
         let redirect = redirect_uri(port);
         self.token_request(&[
@@ -1628,6 +1643,19 @@ mod tests {
         assert!(!status.signed_in);
     }
 
+    /// Only a Keychain with no such item means nobody is signed in. A read
+    /// that failed for another reason (a locked Keychain, a refused read)
+    /// is a failure to report: the account is still there, and nobody is
+    /// told to sign in again.
+    #[test]
+    fn a_keychain_read_that_failed_is_not_a_sign_out() {
+        let missing = KeychainStore::get("com.jarvis.test.account.never-saved", KEYCHAIN_ACCOUNT).unwrap_err();
+        assert_eq!(refresh_token_unread(missing), AccountError::NotSignedIn);
+        for failed in ["keychain get: User interaction is not allowed.", "keychain get: The user name or passphrase you entered is not correct.", "utf8: invalid utf-8 sequence of 1 bytes from index 0"] {
+            assert_eq!(refresh_token_unread(failed.to_string()), AccountError::Failed(failed.to_string()), "{failed}");
+        }
+    }
+
     #[tokio::test]
     async fn a_live_access_token_is_served_from_memory() {
         let session = CognitoSession::new(Some(cfg()));
@@ -1811,6 +1839,21 @@ mod tests {
         assert!(!session.cancel_sign_in(), "a finished sign-in is not waiting");
         server.await.unwrap();
         let _ = KeychainStore::delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+    }
+
+    /// Each end of a sign-in the user did not cancel has its own code, which
+    /// the frontend words in the interface language. Before, running out of
+    /// time read as a cancel, so nothing was shown, and the other two were
+    /// English sentences.
+    #[tokio::test]
+    async fn a_sign_in_that_could_not_finish_says_why_by_code() {
+        assert_eq!(AccountError::from(FlowError::TimedOut), AccountError::Failed("sign_in_timed_out".into()));
+
+        let session = CognitoSession::new(Some(cfg()));
+        let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy = held.local_addr().unwrap().port();
+        assert_eq!(session.sign_in_with(None, &[busy], &|_| panic!("no port, so no browser")).await, Err(AccountError::Failed("sign_in_ports_busy".into())));
+        assert_eq!(session.sign_in_with(None, &[free_port().await], &|_| Err("no browser".into())).await, Err(AccountError::Failed("sign_in_browser_failed".into())));
     }
 
     #[tokio::test]
@@ -2322,7 +2365,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 4096];
-            stream.read(&mut buffer).await.unwrap();
+            let _ = stream.read(&mut buffer).await.unwrap();
             arrived.send(()).unwrap();
             released.await.unwrap();
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
@@ -2349,7 +2392,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 4096];
-            stream.read(&mut buffer).await.unwrap();
+            let _ = stream.read(&mut buffer).await.unwrap();
             arrived.send(()).unwrap();
             released.await.unwrap();
             let body = token_json();

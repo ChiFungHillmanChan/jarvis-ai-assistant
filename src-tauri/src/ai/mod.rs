@@ -9,6 +9,7 @@ pub mod mail_policy;
 pub mod models;
 pub mod complete;
 pub mod cost;
+pub(crate) mod dates;
 pub mod disabled;
 pub mod usage;
 pub mod gemini;
@@ -138,9 +139,17 @@ fn resolve_key_with(env_var: &str, fallback: impl FnOnce() -> Option<String>) ->
 
 /// A chat turn's request, the same for every provider. The tools are the
 /// ones this account's plan includes (`tools::offered_tools`), read without a
-/// network round trip.
+/// network round trip. In a turn the user typed or spoke
+/// (`dates::TYPED_TODAY`), the dates their words name follow the rest of the
+/// system prompt, counted by the app (`dates::resolved_block`).
 fn chat_request(db: &crate::db::Database, messages: Vec<(String, String)>, deeper: Option<capability::Deeper>) -> provider::ChatRequest {
-    provider::ChatRequest { system: provider::SystemPrompt::for_request(db), messages, tools: tools::offered_tools(crate::plan::known()), deeper }
+    let mut system = provider::SystemPrompt::for_request(db);
+    let typed = dates::TYPED_TODAY.try_with(|typed| *typed).ok();
+    if let Some(block) = typed.and_then(|(count, today)| dates::resolved_block(&messages, count, today)) {
+        system.dynamic.push('\n');
+        system.dynamic.push_str(&block);
+    }
+    provider::ChatRequest { system, messages, tools: tools::offered_tools(crate::plan::known()), deeper }
 }
 
 /// The address a provider's own API is reached at: `official`, except in a
@@ -568,6 +577,7 @@ where
     emit("chat-provider", json!({"provider": &label, "status": "trying"}));
     let mut resent = false;
     loop {
+        let started = std::time::Instant::now();
         match send(row.clone()).await {
             Ok(response) => {
                 emit("chat-provider", json!({"provider": &label, "status": "active"}));
@@ -588,7 +598,7 @@ where
                 return Ok(response);
             }
             Err(error) => {
-                log::warn!("{}", failure::log_line(&label, &error));
+                log::warn!("{} ({}, {} ms)", failure::log_line(&label, &error), row.provider_type, started.elapsed().as_millis());
                 let code = failure::code_of(&error);
                 let resent_inside = resends_inside(&row) && matches!(code, failure::Code::RateLimited | failure::Code::ServerError);
                 // JARVIS AI bills a reply that says nothing: sent again, it
@@ -1514,7 +1524,7 @@ mod tests {
         let body = r#"Gemini API error 400 Bad Request: {"error":{"message":"MAIL-CANARY Kenny owes","status":"INVALID_ARGUMENT"}}"#;
         let logged = crate::test_log::capture(|| async { run_fake(chosen, None, &chain, cost::Feature::Chat, &SideEffectLedger::new(), vec![Err(body)]).await }).await;
         let label = "Gemini 3.7 Flash (Google Gemini)";
-        assert!(logged.contains(&failure::log_line(label, body)), "{logged:?}");
+        assert!(logged.iter().any(|line| line.starts_with(&format!("{} (gemini, ", failure::log_line(label, body))) && line.ends_with(" ms)")), "{logged:?}");
         assert!(!logged.iter().any(|line| line.contains("CANARY")), "{logged:?}");
     }
 

@@ -131,7 +131,9 @@ function StatusCardInner({ statusType, data }: StatusCardProps) {
   const colorFaint = "var(--surface)";
   const colorBorder = "var(--border-primary)";
 
-  const title = (data.title as string) || (data.name as string) || statusType.replace(/_/g, " ");
+  // The model wrote this payload: a title or name that is not text (an
+  // object, a list) is not rendered, since React throws on an object child.
+  const title = (typeof data.title === "string" && data.title) || (typeof data.name === "string" && data.name) || statusType.replace(/_/g, " ");
   const details = extractDetails(data);
 
   return (

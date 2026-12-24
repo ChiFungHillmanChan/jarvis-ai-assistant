@@ -4,8 +4,9 @@
 // with no AI chosen. Credit can arrive later: the founder approves the
 // request, an automatic trial is given, or a top-up is bought. Without this
 // the user had to find Settings > Your AI and choose JARVIS AI again, and
-// nothing told them the credit had arrived. Now the app checks on launch and
-// when its window is focused, and when no AI is chosen and the server reports
+// nothing told them the credit had arrived. Now the app checks on launch,
+// when its window is focused and when somebody signs in from the sidebar or
+// Settings > Account, and when no AI is chosen and the server reports
 // usable credit, it chooses JARVIS AI (the same tested choice Settings makes)
 // and says so. An AI the user already chose is never replaced.
 import { chooseAi, currentAi, type CurrentAi } from './ai-choice.ts';
@@ -35,7 +36,8 @@ const liveIo: ReadyIo = {
   current: currentAi,
   // Fresh from the server: the credit may have arrived since the last read.
   status: () => readStatus(true),
-  choose: () => chooseAi({ provider: 'jarvis_ai' }),
+  // An AI the user chooses while the test request runs is kept: this then rejects.
+  choose: () => chooseAi({ provider: 'jarvis_ai' }, true),
 };
 
 /**

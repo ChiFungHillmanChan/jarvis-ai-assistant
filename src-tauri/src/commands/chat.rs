@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tauri::State;
+use tokio_util::sync::CancellationToken;
 use crate::chat_session::{self, ScopedEmitter};
 
 /// Whether a message is asking about the user's own data, in which case it is
@@ -78,14 +79,164 @@ pub async fn send_message(
     retry_of: Option<String>,
 ) -> Result<ChatMessage, String> {
     let (session_id, run_id) = begin_send(&db, session_id, run_id, retry_of.as_deref())?;
-    let _guard = chat_session::FOREGROUND.try_lock().map_err(|_| "另一個助理任務進行中，請等完成後再試。".to_string())?;
-    let context = chat_session::Context { session_id: session_id.clone(), run_id, app: app_handle.clone() };
+    let _guard = chat_session::FOREGROUND.try_lock().map_err(|_| another_turn_is_running(crate::ai::bedrock::UiLanguage::read(&db)))?;
+    let running = Running::begin(&run_id);
+    let context = chat_session::Context { session_id: session_id.clone(), run_id: run_id.clone(), app: app_handle.clone() };
     let retrying = retry_of.is_some();
-    chat_session::CONTEXT.scope(context, on_pick(&db, pick, async {
-    let result = send_scoped(&app_handle, &db, &router, &google_auth, &engine, message, workload, session_id, retrying).await;
+    let turn = chat_session::CONTEXT.scope(context, on_pick(&db, pick, async {
+    let result = send_scoped(&app_handle, &db, &router, &google_auth, &engine, message, workload, session_id.clone(), retrying, &running.stop).await;
     let _ = app_handle.emit("chat-state", json!({"state":"idle"}));
     result
-    })).await
+    }));
+    let ended = caught(&db, turn, || {
+        // The kind of failure only: a panic message can quote the chat.
+        log::error!("A chat turn panicked and was ended with an error");
+        let _ = app_handle.emit("chat-state", json!({"state":"idle"}));
+        turn_panicked(crate::ai::bedrock::UiLanguage::read(&db))
+    })
+    .await;
+    match ended {
+        Err(error) if error == STOPPED => stopped_answer(&db, &session_id, &run_id),
+        ended => ended,
+    }
+}
+
+/// What a request is told while another turn holds the foreground gate.
+fn another_turn_is_running(language: crate::ai::bedrock::UiLanguage) -> String {
+    language.pick("Another assistant task is running. Please try again when it finishes.", "另一個助理任務進行中，請等完成後再試。")
+}
+
+/// The chat turn that is running and the signal that stops it. One at a
+/// time: a turn holds `chat_session::FOREGROUND` for as long as it runs.
+static RUNNING: Mutex<Option<(String, CancellationToken)>> = Mutex::new(None);
+
+fn running() -> std::sync::MutexGuard<'static, Option<(String, CancellationToken)>> {
+    RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A running turn, on record so the user can stop it. It comes off the
+/// record when dropped, which is however the turn ends: with an answer, with
+/// an error, stopped, or by a panic.
+struct Running {
+    run_id: String,
+    stop: CancellationToken,
+}
+
+impl Running {
+    fn begin(run_id: &str) -> Self {
+        let stop = CancellationToken::new();
+        *running() = Some((run_id.to_string(), stop.clone()));
+        Running { run_id: run_id.to_string(), stop }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = running();
+        if running.as_ref().is_some_and(|(run_id, _)| *run_id == self.run_id) {
+            *running = None;
+        }
+    }
+}
+
+/// Signals the turn `run_id` names to stop, if it is the one running.
+fn stop_run(run_id: &str) -> bool {
+    match running().as_ref() {
+        Some((id, stop)) if id == run_id => {
+            stop.cancel();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Stops the chat turn the user is waiting for: its request to the model is
+/// dropped ([`until_stopped`]) and what it was reading aloud goes quiet. The
+/// turn then ends with [`stopped_answer`]. False when that run is not the
+/// one running, as when it ended just before the click.
+#[tauri::command]
+pub fn cancel_chat(engine: State<Arc<VoiceEngine>>, run_id: String) -> bool {
+    let stopped = stop_run(&run_id);
+    if stopped {
+        if let Ok(tts) = engine.tts.lock() { tts.cancel(); }
+    }
+    stopped
+}
+
+/// What a request the user stopped ends with. It is never shown:
+/// `send_message` answers the turn with [`stopped_answer`] instead.
+const STOPPED: &str = "chat turn stopped";
+
+/// A turn's request to the model, ended with [`STOPPED`] as soon as the user
+/// stops the turn. Dropping the request is what stops it, wherever it is:
+/// waiting for the model, for a tool, or for an approval nobody answers.
+/// Only the request is dropped. What the turn does around it (saving the
+/// message, ending the speech, releasing the gate) still runs, so a stop
+/// cannot leave half a turn behind.
+///
+/// The request is moved to the heap first, for the reason given at
+/// [`on_pick`].
+fn until_stopped<'a>(
+    stop: &'a CancellationToken,
+    request: impl std::future::Future<Output = Result<String, String>> + 'a,
+) -> impl std::future::Future<Output = Result<String, String>> + 'a {
+    let request = Box::pin(request);
+    async move {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(STOPPED.to_string()),
+            sent = request => sent,
+        }
+    }
+}
+
+/// The answer a stopped turn ends with, saved as the turn's reply. Without
+/// it the stopped message would stay unanswered in the conversation and be
+/// sent to the model again together with the user's next one. The run is
+/// also recorded as one that may have carried out an action, so it is never
+/// sent again (`refuse_acted_retry`): a stop can arrive after a tool ran.
+/// Which tools ran is not known here (the turn that counted them has been
+/// dropped), so the answer always says that what was done stays.
+fn stopped_answer(db: &Database, session_id: &str, run_id: &str) -> Result<ChatMessage, String> {
+    crate::ai::failure::note_acted(run_id);
+    let language = crate::ai::bedrock::UiLanguage::read(db);
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let stopped = language.pick(
+        "Stopped at your request. Anything already carried out, such as a calendar event or a draft, was not undone.",
+        "已按你的要求停止。停止前已執行的操作（例如日曆活動或草稿）不會撤銷。",
+    );
+    answer(&conn, stopped, session_id, false, language)
+}
+
+/// Runs a turn to its end. A panic inside it ends it with `panicked`'s error
+/// instead of unwinding out of the command. Tauri answers a command only
+/// when its future returns, so after a panic the window waited for an answer
+/// that never came and refused every later message until the app was
+/// relaunched.
+async fn caught<T>(db: &Database, turn: impl std::future::Future<Output = Result<T, String>>, panicked: impl FnOnce() -> String) -> Result<T, String> {
+    use futures_util::FutureExt;
+    let ended = std::panic::AssertUnwindSafe(turn).catch_unwind().await;
+    if !matches!(ended, Ok(Ok(_))) {
+        // A panic under the database lock poisons it, and every later turn
+        // was then refused until JARVIS was reopened. A panic on a blocking
+        // thread (`begin_turn`) arrives as an error, not as a panic, so any
+        // error clears it. The connection itself is sound: see the same step
+        // in `scheduler::engine`.
+        db.conn.clear_poison();
+    }
+    match ended {
+        Ok(ended) => ended,
+        Err(_) => Err(panicked()),
+    }
+}
+
+/// What the user is told when a turn panicked. A tool may have run before
+/// the panic, so sending again comes with a check first.
+fn turn_panicked(language: crate::ai::bedrock::UiLanguage) -> String {
+    language.pick(
+        "JARVIS ran into an unexpected problem with this request and stopped it. Before you send it again, check whether a calendar event or a draft was already created.",
+        "JARVIS 處理這個請求時發生未預期的問題，已停止處理。再次傳送前，請先檢查是否已建立日曆活動或草稿。",
+    )
 }
 
 /// The session and run ids of a send, once a "send again" for a run that
@@ -176,6 +327,25 @@ fn answered<'a>(
     }
 }
 
+/// What a message asks to find in earlier chat: the words after the phrase
+/// that asks ("what did I say about the budget" asks for "about the
+/// budget"). None when the message holds no such phrase.
+///
+/// "search for" and "remember when" are not such phrases: they open ordinary
+/// requests ("search for emails from Mary"), which were answered with a
+/// summary of earlier chat whenever an earlier message held the same words.
+///
+/// The phrase is found in an ASCII-lowercased copy, whose byte offsets are
+/// the message's own. `to_lowercase` changes the length of a few letters
+/// ("İ" grows by a byte), and an offset found in that copy panicked when the
+/// message was cut at it.
+fn history_search_topic(message: &str) -> Option<String> {
+    const ASKS: [&str; 4] = ["what did i tell you", "what did i say", "find our conversation about", "what did we discuss"];
+    let lower = message.to_ascii_lowercase();
+    let after = ASKS.iter().find_map(|ask| lower.find(ask).map(|at| &message[at + ask.len()..]))?;
+    Some(after.trim().trim_matches(|c: char| c == '?' || c == '.' || c == '"').to_string())
+}
+
 async fn send_scoped(
     app_handle: &tauri::AppHandle,
     db: &Arc<Database>,
@@ -186,6 +356,7 @@ async fn send_scoped(
     workload: Option<String>,
     session_id: String,
     retrying: bool,
+    stop: &CancellationToken,
 ) -> Result<ChatMessage, String> {
     let selected_workload = classify_workload(&message, workload.as_deref() == Some("premium"));
     // Cancel any in-progress TTS and emit thinking state FIRST for immediate UI feedback
@@ -210,8 +381,11 @@ async fn send_scoped(
     let db_arc = db.clone();
     let msg_clone = message.clone();
     let history_session = session_id.clone();
-    let (history, context_messages, message_id, held_back) =
-        crate::ai::capability::spawn_blocking(move || begin_turn(&db_arc, &history_session, &msg_clone, retrying)).await??;
+    // Counted once the message is saved, so that it is among them.
+    let ((history, context_messages, message_id, held_back), typed_today) = crate::ai::capability::spawn_blocking(move || {
+        begin_turn(&db_arc, &history_session, &msg_clone, retrying).map(|turn| (turn, typed_today(&db_arc, &history_session)))
+    })
+    .await??;
     if let Some(blocked) = held_back {
         blocked.raise("chat");
     }
@@ -220,25 +394,8 @@ async fn send_scoped(
     let router = router.lock().map_err(|e| e.to_string())?.clone();
 
     // Check if user is searching conversation history
-    let search_keywords = [
-        "what did i tell you",
-        "what did i say",
-        "remember when",
-        "search for",
-        "find our conversation about",
-        "what did we discuss",
-    ];
     let msg_lower = message.to_lowercase();
-    if search_keywords.iter().any(|kw| msg_lower.contains(kw)) {
-        let topic = search_keywords
-            .iter()
-            .filter_map(|kw| msg_lower.find(kw).map(|pos| &message[pos + kw.len()..]))
-            .next()
-            .unwrap_or(&message)
-            .trim()
-            .trim_matches(|c: char| c == '?' || c == '.' || c == '"')
-            .to_string();
-
+    if let Some(topic) = history_search_topic(&message) {
         if !topic.is_empty() {
             let db_arc2 = db.clone();
             let search_session = session_id.clone();
@@ -264,7 +421,7 @@ async fn send_scoped(
                     }),
                 );
                 let done = answered(db, &session_id, async {
-                    let sent = router.send_with_untrusted_context(search_messages, &db, &google_auth, &app_handle, None, Workload::Volume, Feature::Chat).await;
+                    let sent = until_stopped(stop, router.send_with_untrusted_context(search_messages, &db, &google_auth, &app_handle, None, Workload::Volume, Feature::Chat)).await;
                     if sent.is_err() {
                         let _ = app_handle.emit("chat-state", json!({"state": "idle"}));
                     }
@@ -371,11 +528,14 @@ async fn send_scoped(
     };
     let tts_tx = Some(streaming_tts.sender());
 
-    let done = answered(db, &session_id, async {
+    // The user's own words, so the dates they name are counted by the app
+    // (ai::dates). The history search above sends a prompt the app wrote
+    // around old messages, and gets none.
+    let done = crate::ai::dates::TYPED_TODAY.scope(typed_today, answered(db, &session_id, async {
         let sent = if untrusted_context {
-            router.send_with_untrusted_context(messages, &db, &google_auth, &app_handle, tts_tx, selected_workload, Feature::Chat).await
+            until_stopped(stop, router.send_with_untrusted_context(messages, &db, &google_auth, &app_handle, tts_tx, selected_workload, Feature::Chat)).await
         } else {
-            router.send(messages, &db, &google_auth, &app_handle, tts_tx, selected_workload, Feature::Chat).await
+            until_stopped(stop, router.send(messages, &db, &google_auth, &app_handle, tts_tx, selected_workload, Feature::Chat)).await
         };
         // Join the task-owned consumer before releasing the foreground gate on
         // every path, including provider and persistence errors.
@@ -387,7 +547,7 @@ async fn send_scoped(
             let _ = app_handle.emit("chat-state", json!({"state": "idle"}));
         }
         sent
-    })
+    }))
     .await?;
 
     // Unconditional: the HUD must return to idle here regardless of whether
@@ -476,6 +636,29 @@ fn history_through(conn: &rusqlite::Connection, session_id: &str, withheld_throu
     Ok(messages)
 }
 
+/// What a turn in this session sets `ai::dates::TYPED_TODAY` to: how many of
+/// the user's messages in it were written today, the one just saved
+/// included, and today's date on this Mac. The date words in those are
+/// counted from today: "tomorrow" in a message of yesterday's was another
+/// day.
+pub(crate) fn typed_today(db: &Database, session_id: &str) -> (usize, chrono::NaiveDate) {
+    let today = chrono::Local::now().date_naive();
+    (written_on(db, session_id, today), today)
+}
+
+/// How many of the user's messages in this session were written on `day`, by
+/// the time on this Mac: `created_at` is stored in UTC. None when the
+/// database cannot be read, and then no dates are added.
+fn written_on(db: &Database, session_id: &str, day: chrono::NaiveDate) -> usize {
+    let Ok(conn) = db.conn.lock() else { return 0 };
+    conn.query_row(
+        "SELECT COUNT(*) FROM conversations WHERE session_id = ?1 AND role = 'user' AND date(created_at, 'localtime') = ?2",
+        rusqlite::params![session_id, day.format("%Y-%m-%d").to_string()],
+        |row| row.get::<_, i64>(0),
+    )
+    .map_or(0, |count| usize::try_from(count).unwrap_or(0))
+}
+
 /// `save_turn` for a request sent again from the error card (P06): the
 /// message the failed request saved is the session's last row, so it is
 /// answered again rather than saved twice. Saved as usual otherwise.
@@ -553,11 +736,16 @@ pub(crate) fn persist_assistant_reply(
 #[tauri::command]
 pub fn clear_conversations(db: State<Arc<Database>>, session_id: Option<String>) -> Result<(), String> {
     let session_id = chat_session::identity(session_id, "legacy")?;
-    let _guard = chat_session::FOREGROUND.try_lock().map_err(|_| "助理任務進行中，暫時無法清除記錄。".to_string())?;
+    let _guard = chat_session::FOREGROUND.try_lock().map_err(|_| cannot_clear_while_a_turn_runs(crate::ai::bedrock::UiLanguage::read(&db)))?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     clear_session(&conn, &session_id)?;
     log::info!("Conversations cleared");
     Ok(())
+}
+
+/// What clearing a conversation is told while a turn holds the foreground gate.
+fn cannot_clear_while_a_turn_runs(language: crate::ai::bedrock::UiLanguage) -> String {
+    language.pick("An assistant task is running. The conversation can be cleared when it finishes.", "助理任務進行中，暫時無法清除記錄。")
 }
 
 fn clear_session(conn: &rusqlite::Connection, session_id: &str) -> Result<(), String> {
@@ -704,6 +892,33 @@ mod tests {
         let found = search_history(&db, "s1", "flights", Some(next)).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].1, "book flights to Tokyo");
+    }
+
+    /// "İ" grows by a byte when lowercased, so the place a phrase was found
+    /// in the lowercased message was past the end of the message itself, or
+    /// inside the character after the phrase: the turn panicked and the
+    /// window waited for an answer until the app was relaunched.
+    #[test]
+    fn a_letter_that_changes_length_when_lowercased_does_not_panic_the_history_search() {
+        assert_eq!(history_search_topic("İ what did i say").as_deref(), Some(""));
+        assert_eq!(history_search_topic("İ what did i say你好").as_deref(), Some("你好"));
+        // "ẞ" shrinks by a byte instead, which cut the topic short.
+        assert_eq!(history_search_topic("ẞ what did we discuss about rent?").as_deref(), Some("about rent"));
+    }
+
+    /// Only a message that asks about earlier chat in so many words is
+    /// answered from it. "search for" and "remember when" were on the list,
+    /// so "search for emails from Mary" got a summary of earlier chat in
+    /// place of the search whenever an earlier message held the same words.
+    #[test]
+    fn only_a_question_about_earlier_chat_searches_the_history() {
+        assert_eq!(history_search_topic("What did I say about the budget?").as_deref(), Some("about the budget"));
+        assert_eq!(history_search_topic("what did I tell you about my sister").as_deref(), Some("about my sister"));
+        assert_eq!(history_search_topic("Find our conversation about \"flights\".").as_deref(), Some("flights"));
+        assert_eq!(history_search_topic("What did we discuss yesterday").as_deref(), Some("yesterday"));
+        for ordinary in ["search for emails from Mary", "Search for flights to Tokyo", "Remember when my flight leaves", "remember when we met? Add it to my calendar", "What is on my calendar today?"] {
+            assert_eq!(history_search_topic(ordinary), None, "{ordinary}");
+        }
     }
 
     #[test]
@@ -1116,6 +1331,94 @@ mod tests {
         assert_eq!(contents(history), ["What is on my calendar?", "Hi.", "你好。", "Hello.", "And tomorrow?"]);
     }
 
+    /// A message is counted on the day it was written by the time on this
+    /// Mac. `created_at` is in UTC, so 23:30 is already the next day east of
+    /// Greenwich and 00:30 still the day before west of it; each day's count
+    /// is what chrono makes of the same three times, whatever the time zone
+    /// this test runs in. The assistant's replies and other conversations
+    /// are not counted.
+    #[test]
+    fn the_users_messages_are_counted_on_the_day_they_were_written_by_local_time() {
+        use chrono::TimeZone;
+        let db = crate::db::test_database();
+        let written = ["2026-06-10 12:00:00", "2026-06-10 23:30:00", "2026-06-11 00:30:00"];
+        {
+            let conn = db.conn.lock().unwrap();
+            for at in written {
+                conn.execute("INSERT INTO conversations (role, content, session_id, created_at) VALUES ('user', 'lunch tomorrow', 's1', ?1)", [at]).unwrap();
+                conn.execute("INSERT INTO conversations (role, content, session_id, created_at) VALUES ('assistant', 'Booked.', 's1', ?1)", [at]).unwrap();
+                conn.execute("INSERT INTO conversations (role, content, session_id, created_at) VALUES ('user', 'in another conversation', 's2', ?1)", [at]).unwrap();
+            }
+        }
+        let local_day = |at: &str| chrono::Utc.from_utc_datetime(&chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S").unwrap()).with_timezone(&chrono::Local).date_naive();
+        let mut counted = 0;
+        for day in chrono::NaiveDate::from_ymd_opt(2026, 6, 9).unwrap().iter_days().take(4) {
+            let expected = written.iter().filter(|at| local_day(at) == day).count();
+            assert_eq!(written_on(&db, "s1", day), expected, "{day}");
+            counted += expected;
+        }
+        assert_eq!(counted, 3, "every message falls on one of the four days");
+        assert_eq!(written_on(&db, "no such conversation", chrono::NaiveDate::from_ymd_opt(2026, 6, 10).unwrap()), 0);
+    }
+
+    /// A turn counts the message it just saved among today's, and not one
+    /// written on an earlier day: the date words in that one were counted
+    /// from another day. A message sent again from the error card is the
+    /// same row, so one written yesterday stays yesterday's.
+    #[test]
+    fn a_turn_counts_the_message_it_saved_among_todays_and_no_older_one() {
+        let db = crate::db::test_database();
+        db.conn.lock().unwrap().execute("INSERT INTO conversations (role, content, session_id, created_at) VALUES ('user', 'book lunch tomorrow', 's1', datetime('now', '-2 days'))", []).unwrap();
+        let before = chrono::Local::now().date_naive();
+        assert_eq!(typed_today(&db, "s1").0, 0, "only a message of two days ago");
+        let (again, _) = save_retried_turn(&db, "s1", "book lunch tomorrow").unwrap();
+        assert_eq!(typed_today(&db, "s1").0, 0, "sent again, it is still the message of two days ago");
+        let (saved, _) = save_turn(&db, "s1", "and dinner the day after").unwrap();
+        assert_ne!(again, saved);
+        let (count, today) = typed_today(&db, "s1");
+        // The day may turn between the save and the count.
+        assert!(count == 1 || today != before, "{count} on {today}");
+    }
+
+    /// The mark set around a typed turn is still there where the request is
+    /// sent from: `answered` and `until_stopped` run the turn on the task
+    /// that called them. A task of its own would lose it, and the dates of
+    /// the user's words would silently not be counted.
+    #[tokio::test]
+    async fn the_mark_around_a_typed_turn_is_seen_where_the_request_is_sent() {
+        let db = crate::db::test_database();
+        save_turn(&db, "s1", "book lunch tomorrow").unwrap();
+        let stop = CancellationToken::new();
+        let began = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let seen = |mark: Option<(usize, chrono::NaiveDate)>| format!("{mark:?}");
+        let turn = answered(&db, "s1", async { until_stopped(&stop, async { Ok(seen(crate::ai::dates::TYPED_TODAY.try_with(|mark| *mark).ok())) }).await });
+        let marked = crate::ai::dates::TYPED_TODAY.scope((1, began), turn).await.unwrap();
+        assert_eq!(marked.content, seen(Some((1, began))));
+        let unmarked = answered(&db, "s1", async { until_stopped(&stop, async { Ok(seen(crate::ai::dates::TYPED_TODAY.try_with(|mark| *mark).ok())) }).await }).await.unwrap();
+        assert_eq!(unmarked.content, seen(None));
+    }
+
+    /// The turn the user typed is marked as theirs, with the count read once
+    /// their message is saved, so the dates they name are counted by the app
+    /// (`ai::dates`). The history search is not: its prompt is written by
+    /// the app around earlier messages, whose date words were counted from
+    /// other days. Read in the source, because `send_scoped` needs the
+    /// running app.
+    #[test]
+    fn only_the_typed_turn_has_the_dates_of_the_users_words_counted() {
+        let shipped = include_str!("chat.rs").split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let start = shipped.find("\nasync fn send_scoped(").expect("send_scoped");
+        let body = &shipped[start..];
+        let body = &body[..body.find("\n}\n").expect("the end of send_scoped")];
+        assert_eq!(body.matches("TYPED_TODAY").count(), 1, "one turn is marked");
+        let marked = body.find("crate::ai::dates::TYPED_TODAY.scope(typed_today, answered(db, &session_id, async {").expect("the typed turn is marked");
+        let search = body.find("router.send_with_untrusted_context(search_messages,").expect("the history search");
+        assert!(search < marked, "the history search is sent before the mark, outside it");
+        assert!(body[marked..].contains("router.send(messages,") && body[marked..].contains("router.send_with_untrusted_context(messages,"), "both sends of the typed turn are inside the mark");
+        let begun = body.find("begin_turn(&db_arc, &history_session, &msg_clone, retrying).map(|turn| (turn, typed_today(&db_arc, &history_session)))").expect("counted once the message is saved");
+        assert!(begun < marked);
+    }
+
     /// Both reply paths of `send_scoped` (web search and the normal turn)
     /// answer through `answered`, the one place that reads the UI language
     /// before it takes the database lock. `send_scoped` itself takes no
@@ -1191,6 +1494,190 @@ mod tests {
         assert_eq!(not_picked.note, Some(note));
     }
 
+    // Stopping a turn, and a turn that panics: the window is always answered
+    // and nothing stays held.
+
+    /// A request the user stops ends at once and is dropped, whatever it
+    /// was waiting for. One nobody stops ends as it would have.
+    #[tokio::test]
+    async fn a_stopped_request_ends_at_once_and_is_dropped() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        struct Held(Arc<AtomicBool>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let held = Held(dropped.clone());
+        let stop = CancellationToken::new();
+        // A model that never answers.
+        let waiting = until_stopped(&stop, async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+            Ok("never".to_string())
+        });
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut waiting).await.is_err(), "it waits while nobody stops it");
+        assert!(!dropped.load(Ordering::SeqCst));
+        stop.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(5), &mut waiting).await.expect("a stopped request ends");
+        assert_eq!(ended, Err(STOPPED.to_string()));
+        assert!(dropped.load(Ordering::SeqCst), "the request is dropped, not left running");
+
+        let nobody_stops = CancellationToken::new();
+        assert_eq!(until_stopped(&nobody_stops, async { Ok("Hi.".to_string()) }).await, Ok("Hi.".to_string()));
+        assert_eq!(until_stopped(&nobody_stops, async { Err("The provider refused the request.".to_string()) }).await, Err("The provider refused the request.".to_string()));
+
+        // Stopped before its request began: the request never starts.
+        let started = AtomicBool::new(false);
+        let ended = until_stopped(&stop, async {
+            started.store(true, Ordering::SeqCst);
+            Ok("Hi.".to_string())
+        })
+        .await;
+        assert_eq!(ended, Err(STOPPED.to_string()));
+        assert!(!started.load(Ordering::SeqCst));
+    }
+
+    /// A stopped turn is answered in the saved conversation, in the
+    /// interface language. Left unanswered, its message was sent to the
+    /// model again together with the next one, so a request the user had
+    /// stopped could still be carried out. The run is never sent again. The
+    /// answer says that what a tool already did stays: neither the user nor
+    /// the model was told, and the next request could create it twice.
+    #[test]
+    fn a_stopped_turn_is_answered_so_its_message_is_not_sent_again_with_the_next() {
+        const STOPPED_ANSWER: &str = "Stopped at your request. Anything already carried out, such as a calendar event or a draft, was not undone.";
+        let db = crate::db::test_database();
+        save_turn(&db, "s1", "Create an event at 3pm").unwrap();
+        let run = uuid::Uuid::new_v4().to_string();
+        assert!(crate::ai::failure::may_retry(&run));
+        let stopped = stopped_answer(&db, "s1", &run).unwrap();
+        assert_eq!((stopped.role.as_str(), stopped.content.as_str(), stopped.note.as_deref()), ("assistant", STOPPED_ANSWER, None));
+        assert!(!crate::ai::failure::may_retry(&run), "a stop can arrive after a tool ran");
+        let (_, history) = save_turn(&db, "s1", "Create an event at 4pm").unwrap();
+        let said: Vec<(&str, &str)> = history.iter().map(|(role, content)| (role.as_str(), content.as_str())).collect();
+        assert_eq!(said, [("user", "Create an event at 3pm"), ("assistant", STOPPED_ANSWER), ("user", "Create an event at 4pm")]);
+
+        db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
+        assert_eq!(stopped_answer(&db, "s1", &run).unwrap().content, "已按你的要求停止。停止前已執行的操作（例如日曆活動或草稿）不會撤銷。");
+    }
+
+    /// Only the running turn can be stopped, and only while it runs. A turn
+    /// that panics ends with an error the window can show, the gate it held
+    /// is free again, and it is no longer on record as running. One test
+    /// for all of it: the record is a single slot, shared by the process.
+    #[tokio::test]
+    async fn a_turn_that_panics_ends_with_an_error_and_holds_nothing_afterwards() {
+        let turn = Running::begin("run-a");
+        assert!(!stop_run("run-b"), "another run's id stops nothing");
+        assert!(!turn.stop.is_cancelled());
+        assert!(stop_run("run-a"));
+        assert!(turn.stop.is_cancelled());
+        drop(turn);
+        assert!(!stop_run("run-a"), "a turn that ended cannot be stopped");
+
+        async fn a_turn_that_panics() -> Result<ChatMessage, String> {
+            panic!("byte index 18 is out of range")
+        }
+        // As send_message holds them: the gate, the record, then the turn.
+        let db = crate::db::test_database();
+        let gate = tokio::sync::Mutex::new(());
+        let ended = async {
+            let _guard = gate.try_lock().unwrap();
+            let _running = Running::begin("run-c");
+            assert!(gate.try_lock().is_err());
+            caught(&db, a_turn_that_panics(), || "It failed. Send it again.".to_string()).await
+        }
+        .await;
+        assert_eq!(ended.err().as_deref(), Some("It failed. Send it again."));
+        assert!(gate.try_lock().is_ok(), "the gate is released");
+        assert!(!stop_run("run-c"), "the turn is off the record");
+
+        // A turn that does not panic ends as it would have.
+        assert_eq!(caught(&db, async { Ok::<_, String>(1) }, || unreachable!()).await, Ok(1));
+        assert_eq!(caught(&db, async { Err::<i32, _>("The provider refused the request.".to_string()) }, || unreachable!()).await, Err("The provider refused the request.".to_string()));
+    }
+
+    /// A panic under the database lock poisons it. The turn ended with an
+    /// error that asked to send again, but every later turn was then refused
+    /// ("poisoned lock") until the app was relaunched. The panic can be in
+    /// the turn itself or on the blocking thread where a turn begins, which
+    /// reaches the turn as an error.
+    #[tokio::test]
+    async fn the_turn_after_one_that_panicked_holding_the_database_is_answered() {
+        use crate::ai::bedrock::UiLanguage;
+        let db = Arc::new(crate::db::test_database());
+        db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
+
+        let in_the_turn: Result<ChatMessage, String> = caught(
+            &db,
+            async {
+                let _held = db.conn.lock().unwrap();
+                panic!("byte index 18 is out of range")
+            },
+            || turn_panicked(UiLanguage::read(&db)),
+        )
+        .await;
+        assert_eq!(in_the_turn.err(), Some(turn_panicked(UiLanguage::ZhHk)), "told in the interface language, which is read from the database");
+        save_turn(&db, "s1", "What is on my calendar?").unwrap();
+        assert_eq!(answered(&db, "s1", async { Ok("Hi.".to_string()) }).await.unwrap().content, "Hi.");
+
+        let held = db.clone();
+        let on_a_blocking_thread: Result<ChatMessage, String> = caught(
+            &db,
+            async {
+                crate::ai::capability::spawn_blocking(move || {
+                    let _held = held.conn.lock().unwrap();
+                    panic!("byte index 18 is out of range")
+                })
+                .await?
+            },
+            || unreachable!("the blocking thread's panic is an error here"),
+        )
+        .await;
+        assert!(on_a_blocking_thread.is_err());
+        save_turn(&db, "s1", "And tomorrow?").unwrap();
+        assert_eq!(answered(&db, "s1", async { Ok("Nothing.".to_string()) }).await.unwrap().content, "Nothing.");
+    }
+
+    /// What a second request, or clearing a conversation, is told while a
+    /// turn runs was Chinese whatever the interface language.
+    #[test]
+    fn what_the_user_is_told_about_a_running_or_failed_turn_is_in_the_interface_language() {
+        use crate::ai::bedrock::UiLanguage;
+        assert_eq!(another_turn_is_running(UiLanguage::En), "Another assistant task is running. Please try again when it finishes.");
+        assert_eq!(another_turn_is_running(UiLanguage::ZhHk), "另一個助理任務進行中，請等完成後再試。");
+        assert_eq!(cannot_clear_while_a_turn_runs(UiLanguage::En), "An assistant task is running. The conversation can be cleared when it finishes.");
+        assert_eq!(cannot_clear_while_a_turn_runs(UiLanguage::ZhHk), "助理任務進行中，暫時無法清除記錄。");
+        // A tool may have run before the panic: sending again without a look
+        // could create the event twice.
+        assert_eq!(turn_panicked(UiLanguage::En), "JARVIS ran into an unexpected problem with this request and stopped it. Before you send it again, check whether a calendar event or a draft was already created.");
+        assert_eq!(turn_panicked(UiLanguage::ZhHk), "JARVIS 處理這個請求時發生未預期的問題，已停止處理。再次傳送前，請先檢查是否已建立日曆活動或草稿。");
+    }
+
+    /// `send_message` needs the running app, so this reads the source: the
+    /// command puts its turn on record, hands the turn the signal that stops
+    /// it, ends a panic in an error and answers a stopped turn; and every
+    /// request a turn sends to the model can be stopped.
+    #[test]
+    fn the_send_command_can_be_stopped_and_ends_a_panic_in_an_error() {
+        let shipped = include_str!("chat.rs").split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let function = |opening: &str| {
+            let body = &shipped[shipped.find(opening).unwrap_or_else(|| panic!("{opening}"))..];
+            &body[..body.find("\n}\n").expect("the end of the function")]
+        };
+        let command = function("\npub async fn send_message(");
+        for step in ["let running = Running::begin(&run_id);", "retrying, &running.stop).await", "caught(&db, turn, ||", "Err(error) if error == STOPPED => stopped_answer(&db, &session_id, &run_id)"] {
+            assert!(command.contains(step), "send_message is missing: {step}");
+        }
+        let turn = function("\nasync fn send_scoped(");
+        assert_eq!(turn.matches("router.send").count(), 3, "the requests a turn sends to the model");
+        assert_eq!(turn.matches("until_stopped(stop, router.send").count(), 3, "each of them can be stopped");
+    }
+
     /// The size of a command's future, read from its type: the command is
     /// never called, so this needs no running app.
     fn future_size<A, B, C, D, E, F: std::future::Future>(_: impl FnOnce(A, B, C, D, E) -> F) -> usize {
@@ -1215,7 +1702,7 @@ mod tests {
     #[test]
     fn a_turn_holds_a_small_future() {
         let size = future_size(|app: &'static tauri::AppHandle, db: &'static Arc<Database>, router: &'static Mutex<AiRouter>, auth: &'static Arc<crate::auth::google::GoogleAuth>, engine: &'static Arc<VoiceEngine>| {
-            send_scoped(app, db, router, auth, engine, String::new(), None, String::new(), false)
+            send_scoped(app, db, router, auth, engine, String::new(), None, String::new(), false, Box::leak(Box::new(CancellationToken::new())))
         });
         assert!(size < 16 * 1024, "send_scoped's future is {size} bytes");
     }

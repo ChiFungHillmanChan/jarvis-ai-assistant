@@ -181,6 +181,37 @@ fn current_router(app_handle: &JarvisAppHandle) -> Result<AiRouter, String> {
     Ok(router)
 }
 
+/// Listening that lasted this long had recovered from the failure before it.
+/// With no microphone it ends at its first check, after 0.8 seconds.
+const RECOVERED_AFTER: Duration = Duration::from_secs(5);
+
+/// The errors the supervisor has written to the log since listening last
+/// recovered. With no microphone it fails and reconnects about every 4
+/// seconds, two errors each time: written every time, they pushed every other
+/// line out of the log file within hours. All of them are held, not only the
+/// last one, because those two alternate.
+#[derive(Default)]
+struct LoggedErrors(Vec<String>);
+
+impl LoggedErrors {
+    /// Listening ended after `lasted`: a failure after a recovery is new.
+    fn listened_for(&mut self, lasted: Duration) {
+        if lasted >= RECOVERED_AFTER {
+            self.0.clear();
+        }
+    }
+
+    /// Writes `line` to the log unless it is there already. True if written.
+    fn error(&mut self, line: String) -> bool {
+        if self.0.contains(&line) {
+            return false;
+        }
+        log::error!("{line}");
+        self.0.push(line);
+        true
+    }
+}
+
 async fn supervisor_loop(
     voice_engine: Arc<VoiceEngine>,
     db: Arc<Database>,
@@ -189,11 +220,13 @@ async fn supervisor_loop(
     token: CancellationToken,
     local_transcriber: LocalTranscriber,
 ) {
+    let mut logged = LoggedErrors::default();
     loop {
         if token.is_cancelled() {
             break;
         }
 
+        let started = Instant::now();
         match detection_loop(
             Arc::clone(&voice_engine),
             Arc::clone(&db),
@@ -206,7 +239,8 @@ async fn supervisor_loop(
         {
             Ok(()) => break,
             Err(e) => {
-                log::error!("Wake-word supervisor error: {}", e);
+                logged.listened_for(started.elapsed());
+                logged.error(format!("Wake-word supervisor error: {}", e));
                 voice_engine.set_state_and_emit(VoiceState::Error(e));
 
                 if token.is_cancelled() {
@@ -221,13 +255,13 @@ async fn supervisor_loop(
                 match voice_engine.audio_router.lock() {
                     Ok(mut audio_router) => {
                         if let Err(reconnect_err) = audio_router.reconnect() {
-                            log::error!("Wake-word audio reconnect failed: {}", reconnect_err);
+                            logged.error(format!("Wake-word audio reconnect failed: {}", reconnect_err));
                             continue;
                         }
                         audio_router.unmute();
                     }
                     Err(lock_err) => {
-                        log::error!("Wake-word audio router lock failed: {}", lock_err);
+                        logged.error(format!("Wake-word audio router lock failed: {}", lock_err));
                         continue;
                     }
                 }
@@ -424,6 +458,7 @@ async fn handle_wake_word_detection(
 
     // Show transcribed text in chat and signal AI is thinking
     let (spoken, messages) = super::recordings::save_spoken_turn(&db, &user_text, &command_audio)?;
+    let spoken_today = super::recordings::spoken_today(&db);
     let _ = app_handle.emit("chat-new-message", spoken);
     let _ = app_handle.emit("chat-state", json!({"state": "thinking"}));
     let _ = app_handle.emit(
@@ -447,7 +482,8 @@ async fn handle_wake_word_detection(
     // very next "Hey Jarvis" rather than after a relaunch.
     let router = current_router(&app_handle)?;
     // A spoken exchange: JARVIS AI sends it as its `voice` workload.
-    let response = match crate::ai::jarvis_proxy::voice_turn(router.send(messages, &db, &auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat)).await {
+    // The user's own words, so the dates they name are counted by the app (ai::dates).
+    let response = match crate::ai::dates::TYPED_TODAY.scope(spoken_today, crate::ai::jarvis_proxy::voice_turn(router.send(messages, &db, &auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat))).await {
         Ok(r) => r,
         Err(e) => {
             let _ = app_handle.emit("chat-voice-active", json!({"active": false}));
@@ -1077,6 +1113,44 @@ mod tests {
         let body = &source[start..start + source[start..].find("\nasync fn handle_wake_word_detection(").unwrap()];
         let pause = body.find("wake_check_paused()").expect("detection_loop must check wake_check_paused()");
         assert!(pause < body.find("transcribe_local_window(").unwrap(), "the pause must come before the Whisper pass");
+    }
+
+    /// "Hey Jarvis" on and the only microphone gone, for eight hours: the two
+    /// errors of every round are written once. They are written again when
+    /// the microphone came back, listening went on, and it fails anew.
+    #[test]
+    fn a_missing_microphone_is_logged_once_until_listening_recovers() {
+        let mut logged = LoggedErrors::default();
+        let mut written = 0;
+        // What the supervisor does in a round, once listening has ended.
+        let mut round = |lasted: Duration| {
+            logged.listened_for(lasted);
+            for line in ["Wake-word supervisor error: Audio capture stopped", "Wake-word audio reconnect failed: No input device available"] {
+                written += u32::from(logged.error(line.to_string()));
+            }
+            written
+        };
+        let first_check = Duration::from_millis(800);
+        for _ in 0..7_500 {
+            assert_eq!(round(first_check), 2);
+        }
+        assert_eq!(round(Duration::from_secs(3600)), 4, "it listened for an hour, then failed anew");
+        assert_eq!(round(first_check), 4);
+
+        // Another error is written even if it follows one already there.
+        assert!(logged.error("Wake-word audio reconnect failed: Failed to start stream".to_string()));
+    }
+
+    /// The supervisor needs the running app and a microphone, so that its
+    /// errors all go through `LoggedErrors` is checked in the source.
+    #[test]
+    fn the_supervisor_logs_its_errors_only_through_logged_errors() {
+        let source = include_str!("wake_word.rs");
+        let start = source.find("async fn supervisor_loop(").expect("supervisor_loop must exist");
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert_eq!(body.matches("log::error!").count(), 0, "an error logged directly is written again every 4 seconds");
+        assert_eq!(body.matches("logged.error(").count(), 3, "listening ended, the reconnect failed, the router lock failed");
+        assert!(body.find("logged.listened_for(").expect("listening is timed") < body.find("logged.error(").unwrap(), "a recovery is noted before the new failure is judged");
     }
 
     #[test]

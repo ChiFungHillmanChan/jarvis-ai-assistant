@@ -20,6 +20,8 @@ export interface FocusProps {
   mail: Map<number, MailItem>;
   events: CalendarEventView[] | null;
   filed: number | null;
+  /** Mail not looked at yet (unsortedMail): "nothing needs you" is not known then. */
+  unsorted: 'all' | 'some' | null;
   /** The setup card when not ready; it replaces the cards. */
   setup: ReactNode;
   askBar: ReactNode;
@@ -85,7 +87,7 @@ function FocusCard({ n, focus, task, item, onChanged, onDraftReply, onOpenEmail 
 }
 
 /** Focus: up to three things that need the user today, and the day beside them. */
-export default function FocusView({ items, total, tasks, mail, events, filed, setup, askBar, onChanged, onDraftReply, onOpenEmail, onReviewMail }: FocusProps) {
+export default function FocusView({ items, total, tasks, mail, events, filed, unsorted, setup, askBar, onChanged, onDraftReply, onOpenEmail, onReviewMail }: FocusProps) {
   const { text } = useUiLocale();
   return <div className="home-focus">
     <div className="home-focus-main">
@@ -94,8 +96,11 @@ export default function FocusView({ items, total, tasks, mail, events, filed, se
             task={focus.kind === 'follow-up' ? tasks.get(focus.id) : undefined} item={focus.kind === 'follow-up' ? undefined : mail.get(focus.id)}
             onChanged={onChanged} onDraftReply={onDraftReply} onOpenEmail={onOpenEmail} />)
         : <section className="home-card home-card-empty">
-            <h2>{text('Nothing needs you today', '今天沒有需要你處理的事項')}</h2>
+            <h2>{unsorted === 'all' ? text('Your mail has not been sorted yet', '你的郵件尚未整理')
+              : unsorted === 'some' ? text('Some of your mail has not been sorted yet', '部分郵件尚未整理')
+              : text('Nothing needs you today', '今天沒有需要你處理的事項')}</h2>
             {filed !== null && <p>{canWaitLine(filed, text)}</p>}
+            {unsorted && <button type="button" className="text-button" onClick={onReviewMail}>{text('See all mail', '查看所有郵件')}</button>}
           </section>)}
       {!setup && total > items.length && <p className="home-more">{text(`Showing the top 3 of ${total}`, `顯示最重要的 3 項，共 ${total} 項`)}</p>}
       {askBar}

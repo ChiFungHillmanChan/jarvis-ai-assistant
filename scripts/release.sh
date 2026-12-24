@@ -2,6 +2,14 @@
 # Build, sign, notarize, and ship a JARVIS release to S3.
 # Usage: ./scripts/release.sh <version> [bucket-name]
 # Example: ./scripts/release.sh 0.1.0 jarvis-releases
+#
+# By default it is run by a person at a terminal: it asks its questions there
+# and opens the DMG for a look at step 7. JARVIS_RELEASE_NONINTERACTIVE=1 runs
+# it with nobody at the keyboard: it asks nothing and this script opens nothing.
+# What would have been asked is refused or has to be given with the command,
+# and step 7 checks the signed files instead (see there). In either mode the
+# Tauri bundler (step 2) has Finder lay out the disk image while it makes it,
+# which shows that image's window for a moment.
 
 set -euo pipefail
 
@@ -23,30 +31,75 @@ NOTARYTOOL_PROFILE="${NOTARYTOOL_PROFILE:-jarvis-notarytool}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${REPO_ROOT}"
 
+# A clean tree is not enough. A checkout that is behind origin/main, holds a
+# commit origin/main does not have, or sits on another branch would sign code
+# CI never tested under the new version number, and then tag it. Release only
+# the commit origin/main points at right now. The release commit this script
+# makes at its end goes onto the current branch, so that has to be main.
+require_origin_main() {
+  local branch
+  branch="$(git rev-parse --abbrev-ref HEAD)"
+  if [ "${branch}" != "main" ]; then
+    echo "Refused: a release is made from branch main, and this checkout is on ${branch}. Nothing was built."
+    exit 1
+  fi
+  if ! git fetch --quiet origin main; then
+    echo "Refused: origin/main could not be fetched, so this checkout cannot be compared with it. Nothing was built."
+    exit 1
+  fi
+  if [ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ]; then
+    echo "Refused: HEAD ($(git rev-parse --short HEAD)) is not the tip of origin/main ($(git rev-parse --short FETCH_HEAD))."
+    echo "         Bring main to exactly origin/main first: pull, or merge your commits through a pull request. Nothing was built."
+    exit 1
+  fi
+}
+
 # This script ends by committing the version bump and tagging the release
 # (see step after the reachability gate below). A dirty tree at that point
 # would either mix unrelated changes into the release commit or make the
 # commit itself fail confusingly, so refuse to start.
 [ -z "$(git status --porcelain)" ] || { echo "commit or stash first"; exit 1; }
+require_origin_main
 
-# Source .env so option_env! macros (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
-# JARVIS_PAYMENT_API, public Cognito settings and JARVIS_AI_PROXY_URL) get baked into the release binary at compile time. dotenvy
-# at runtime is enough for `tauri dev`, but a packaged DMG has no .env to read —
-# these values must be in the env when `tauri build` runs. `set -a` exports every
-# variable the file defines, which is what option_env! reads.
-if [ -f "${REPO_ROOT}/.env" ]; then
-  set -a
-  # shellcheck disable=SC1091
-  . "${REPO_ROOT}/.env"
-  set +a
-fi
-# The dev .env also holds AI provider keys for local testing. No build reads
-# them (none is an option_env! value), and the test suite below must run as
-# CI does, with no key in the environment: some tests count which providers
-# have a key, and resolve_key reads the environment before the Keychain.
+# Read from .env the settings option_env! bakes into the release binary at
+# compile time: Google sign-in, the GitHub connection, the account settings and
+# the JARVIS AI address. dotenvy at runtime is enough for `tauri dev`, but a
+# packaged DMG has no .env to read — these values must be in the env when
+# `tauri build` runs. Only these are exported. The dev .env also holds AI
+# provider keys, payment keys and an app password for local work, and every
+# command this script runs (npm, cargo, the Tauri bundler, notarytool, aws)
+# would inherit whatever is exported here. JARVIS_REGISTRY_URL is compiled in
+# too and is deliberately not in this list: it is given on the command line
+# only, never in .env (registry/README.md).
+BUILD_SETTINGS=(GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET JARVIS_GITHUB_CLIENT_ID JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID JARVIS_AI_PROXY_URL)
+# .env is loaded in a subshell, so nothing else it defines reaches this shell.
+# As before, a value in .env replaces one given on the command line, and a
+# .env that does not load stops the script.
+export_build_settings() {
+  local env_file="$1" exports name
+  [ -f "${env_file}" ] || return 0
+  exports="$(
+    set -e
+    # shellcheck disable=SC1090
+    . "${env_file}" >&2
+    for name in "${BUILD_SETTINGS[@]}"; do
+      [ -z "${!name+x}" ] || printf 'export %s=%q\n' "${name}" "${!name}"
+    done
+  )"
+  eval "${exports}"
+}
+export_build_settings "${REPO_ROOT}/.env"
+# The shell this script is started from may hold AI provider keys as well. No
+# build reads them (none is an option_env! value), and the test suite below
+# must run as CI does, with no key in the environment: some tests count which
+# providers have a key, and resolve_key reads the environment before the Keychain.
 unset GEMINI_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY TYPESAFE_API_KEY
 if [ -z "${GOOGLE_CLIENT_ID:-}" ]; then
   echo "WARNING: GOOGLE_CLIENT_ID not set — the shipped DMG will have no Google sign-in."
+  if [ "${JARVIS_RELEASE_NONINTERACTIVE:-}" = "1" ]; then
+    echo "Refused: a non-interactive release asks nothing, so it does not go on without it. Nothing was built."
+    exit 1
+  fi
   read -r -p "Continue anyway? [y/N] " GO_ANYWAY
   if [[ "${GO_ANYWAY}" != "y" && "${GO_ANYWAY}" != "Y" ]]; then exit 1; fi
 fi
@@ -68,10 +121,16 @@ fi
 # before this mode existed, whatever the .env holds.
 #
 # Every mode is published to the same place, so an accounts build reaches ALL
-# existing users through auto-update, not only testers. The script says so,
-# names the three hosts the build was configured against, and goes on only
-# when the operator types the confirmation at a terminal. With no terminal
-# attached it stops: this mode cannot be run unattended.
+# existing users through auto-update, not only testers. It is therefore built
+# only when every account and JARVIS AI setting is the production value pinned
+# in scripts/release-billing-config.mjs: that check prints the hosts it looked
+# at (host names only) and stops the script on anything else, such as the
+# sandbox account API that the dev .env holds. The script then says who
+# receives the build and goes on only when the operator types the confirmation
+# at a terminal. With no terminal attached it stops: this mode is not run
+# unattended by accident. A non-interactive release (JARVIS_RELEASE_NONINTERACTIVE=1)
+# asks nothing, so there the same words have to be given with the command, in
+# JARVIS_RELEASE_CONFIRM.
 RELEASE_MODES=0
 # The version is MAJOR.MINOR.PATCH with an optional -prerelease, nothing else
 # ("v1.0.1" is refused): the free-build rule below compares it as numbers.
@@ -96,23 +155,26 @@ if [ "${JARVIS_RELEASE_BILLING:-}" = "1" ]; then
 elif [ "${JARVIS_RELEASE_ACCOUNTS:-}" = "1" ]; then
   export JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID JARVIS_AI_PROXY_URL
   export JARVIS_ACCOUNTS_ONLY=1
+  # Prints the host of each setting it checked, never the setting (a path or
+  # an id is not shown), and fails unless every one is the production value.
   node scripts/release-billing-config.mjs accounts
-  # The host of a setting, never the setting: a path or an id is not shown.
-  host_of() { node -e 'const value = process.argv[1]; console.log(new URL(value.includes("://") ? value : `https://${value}`).host)' "$1"; }
   echo "WARNING: an accounts build is published where every release is published."
   echo "         ALL existing users will receive it through auto-update, not only testers."
-  echo "         It is configured against these hosts:"
-  echo "           account sign-in  $(host_of "${JARVIS_COGNITO_DOMAIN}")"
-  echo "           account API      $(host_of "${JARVIS_PAYMENT_API}")"
-  echo "           JARVIS AI        $(host_of "${JARVIS_AI_PROXY_URL}")"
-  if [ ! -t 0 ]; then
-    echo "No terminal is attached, so this cannot be confirmed. Nothing was built."
-    exit 1
-  fi
-  read -r -p "Type 'all users' to publish this build to all users: " CONFIRM_ACCOUNTS_RELEASE
-  if [ "${CONFIRM_ACCOUNTS_RELEASE}" != "all users" ]; then
-    echo "Not confirmed. Nothing was built."
-    exit 1
+  if [ "${JARVIS_RELEASE_NONINTERACTIVE:-}" = "1" ]; then
+    if [ "${JARVIS_RELEASE_CONFIRM:-}" != "all users" ]; then
+      echo "Not confirmed: a non-interactive accounts release needs JARVIS_RELEASE_CONFIRM='all users'. Nothing was built."
+      exit 1
+    fi
+  else
+    if [ ! -t 0 ]; then
+      echo "No terminal is attached, so this cannot be confirmed. Nothing was built."
+      exit 1
+    fi
+    read -r -p "Type 'all users' to publish this build to all users: " CONFIRM_ACCOUNTS_RELEASE
+    if [ "${CONFIRM_ACCOUNTS_RELEASE}" != "all users" ]; then
+      echo "Not confirmed. Nothing was built."
+      exit 1
+    fi
   fi
   echo "==> Accounts build: account sign-in, JARVIS AI and the Pro upgrade are included; the full-app paywall is left out"
 else
@@ -132,21 +194,74 @@ else
   echo "==> Free build: account sign-in and checkout are left out"
 fi
 
-echo "==> 0/10 Running the test suite (same command CI runs)"
+echo "==> 0/10 Checking the version and the release notes, then running the checks CI runs"
+# A release that completed is tagged, at the very end of this script. One that
+# stopped earlier left no tag and put its version bump back (step 1), so it can
+# be run again as it is. Refusing a tagged version here keeps it so: the tag is
+# the one thing this script does after its release commit, and it must not be
+# able to fail there. It also keeps a released version from being built a
+# second time, which would upload over the files the live manifest points at.
+require_untagged_version() {
+  if git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; then
+    echo "Refused: v${VERSION} is already tagged, so that release was completed. Choose the next version. Nothing was built."
+    exit 1
+  fi
+}
+require_untagged_version
+# RELEASE_NOTES.md becomes "notes" in latest.json: the update toast and the
+# Chinese download page. Its first line has to name this version, as the
+# first line of RELEASE_NOTES.en.md has to for the English notes (step 9), so
+# that the last release's notes are never published as this one's.
+require_release_notes() {
+  if ! head -n 1 "${REPO_ROOT}/RELEASE_NOTES.md" 2>/dev/null | grep -qF "v${VERSION}"; then
+    echo "Refused: the first line of RELEASE_NOTES.md does not name v${VERSION}."
+    echo "         Write the notes for this release in RELEASE_NOTES.md and RELEASE_NOTES.en.md, merge them, and run this again. Nothing was built."
+    exit 1
+  fi
+}
+require_release_notes
 # release.sh builds from the local working tree, so CI green on the last push
-# says nothing about what is about to be signed and notarized. Run the suite
-# here, before anything is built, uploaded or published. `npm test` is
-# `cargo test --manifest-path src-tauri/Cargo.toml` (package.json) — the same
-# command .github/workflows/ci.yml runs. Explicit `if !` rather than relying on
-# `set -e`: this must abort, and it must say why.
-if ! npm test; then
-  echo ""
-  echo "TESTS FAILED — release aborted. Nothing was built, signed, uploaded or published."
-  echo "Fix the suite (npm test) and re-run this script."
-  exit 1
-fi
+# says nothing about what is about to be signed and notarized. Run the checks
+# .github/workflows/ci.yml blocks on, in its order, before anything is built,
+# uploaded or published: the frontend type-check and build, the frontend tests
+# (the paywall gate and the update toast among them), the Rust suite (`npm
+# test` is `cargo test --manifest-path src-tauri/Cargo.toml`, see package.json)
+# and the large futures guard. Explicit `if !` rather than relying on `set -e`:
+# a failure must abort, and it must say why.
+release_check() {
+  local label="$1"
+  shift
+  echo "--- ${label}: $*"
+  if ! "$@"; then
+    echo ""
+    echo "CHECK FAILED (${label}) — release aborted. Nothing was built, signed, uploaded or published."
+    echo "Fix it (run: $*) and re-run this script."
+    exit 1
+  fi
+}
+release_check "frontend build" npm run build
+release_check "frontend tests" npm run test:frontend
+release_check "Rust tests" npm test
+release_check "large futures guard" cargo clippy --manifest-path src-tauri/Cargo.toml -- -D unknown-lints -A clippy::all -D clippy::large_futures
 
 echo "==> 1/10 Bumping version to ${VERSION}"
+# From here until the release commit near the end, the tree holds the new
+# version in files git tracks (the build adds Cargo.lock to them). If the
+# script stops in between, for whatever reason (a failed build, a rejected
+# notarization, "N" at step 7, a failed upload, Ctrl-C), they are put back, so
+# that the clean tree check at the top lets the release be run again as it is.
+# The script still ends with the status it stopped with.
+VERSION_FILES=(package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock)
+undo_version_bump() {
+  echo ""
+  echo "The release stopped before its release commit. Restoring the version files, so that it can be run again:"
+  if git checkout HEAD -- "${VERSION_FILES[@]}"; then
+    echo "  restored: ${VERSION_FILES[*]}"
+  else
+    echo "  WARNING: they could not be restored. Run: git checkout HEAD -- ${VERSION_FILES[*]}"
+  fi
+}
+trap undo_version_bump EXIT
 node -e 'const fs=require("fs"); const p=JSON.parse(fs.readFileSync("package.json")); p.version=process.argv[1]; fs.writeFileSync("package.json", JSON.stringify(p,null,2)+"\n");' "${VERSION}"
 node -e 'const fs=require("fs"); const f="src-tauri/tauri.conf.json"; const p=JSON.parse(fs.readFileSync(f)); p.version=process.argv[1]; fs.writeFileSync(f, JSON.stringify(p,null,2)+"\n");' "${VERSION}"
 sed -i.bak -E "s/^(version = )\"[^\"]+\"$/\1\"${VERSION}\"/" src-tauri/Cargo.toml
@@ -188,13 +303,47 @@ echo "Updater tarball: ${TARBALL_PATH}"
 echo "Updater signature: ${SIG_PATH}"
 
 echo "==> 7/10 Local install confirmation"
-open "${DMG_PATH}"
-echo ""
-echo "Mount the DMG, drag JARVIS.app into Applications, launch it, and verify the app starts cleanly."
-read -r -p "Did the local install start cleanly? [y/N] " ANSWER
-if [[ "${ANSWER}" != "y" && "${ANSWER}" != "Y" ]]; then
-  echo "Aborting before S3 upload. Local DMG remains at ${DMG_PATH}."
-  exit 1
+# In a non-interactive release nobody installs the build and looks at it, and
+# nothing is opened, mounted or installed. The built files are asked what a
+# user's Mac will decide instead: the code signature of the app and of the DMG
+# must verify, Gatekeeper must accept both as notarized, and the DMG must carry
+# its notarization ticket. That does not start the app; the end of this script
+# says so.
+gatekeeper_accepts() {
+  # spctl answers on stderr. "accepted" alone is not enough: with Gatekeeper
+  # switched off on this Mac it accepts everything, and names no source.
+  local assessment
+  assessment="$(spctl -a -vv "$@" 2>&1)" || { echo "${assessment}"; return 1; }
+  echo "${assessment}"
+  grep -qx 'source=Notarized Developer ID' <<< "${assessment}"
+}
+verify_signed_product() {
+  echo "--- code signature of ${APP_PATH}"
+  codesign --verify --deep --strict "${APP_PATH}" || return 1
+  echo "--- Gatekeeper on ${APP_PATH}"
+  gatekeeper_accepts -t exec "${APP_PATH}" || return 1
+  echo "--- code signature of ${DMG_PATH}"
+  codesign --verify --strict "${DMG_PATH}" || return 1
+  echo "--- Gatekeeper on ${DMG_PATH}"
+  gatekeeper_accepts -t open --context context:primary-signature "${DMG_PATH}" || return 1
+  echo "--- notarization ticket stapled to ${DMG_PATH}"
+  xcrun stapler validate "${DMG_PATH}" || return 1
+}
+if [ "${JARVIS_RELEASE_NONINTERACTIVE:-}" = "1" ]; then
+  echo "Non-interactive: nothing is opened or installed; the signed files are checked instead."
+  if ! verify_signed_product; then
+    echo "Aborting before S3 upload: the check above failed. Local DMG remains at ${DMG_PATH}."
+    exit 1
+  fi
+else
+  open "${DMG_PATH}"
+  echo ""
+  echo "Mount the DMG, drag JARVIS.app into Applications, launch it, and verify the app starts cleanly."
+  read -r -p "Did the local install start cleanly? [y/N] " ANSWER
+  if [[ "${ANSWER}" != "y" && "${ANSWER}" != "Y" ]]; then
+    echo "Aborting before S3 upload. Local DMG remains at ${DMG_PATH}."
+    exit 1
+  fi
 fi
 
 echo "==> 8/10 Uploading DMG + updater tarball + signature to s3://${BUCKET}"
@@ -215,8 +364,8 @@ PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 DMG_PUBLIC_URL="https://${BUCKET}.s3.${REGION}.amazonaws.com/${DMG_NAME}"
 # UPDATER_URL is what the in-app updater downloads (must be the .app.tar.gz, not the DMG).
 UPDATER_URL="https://${BUCKET}.s3.${REGION}.amazonaws.com/${TARBALL_NAME}"
-NOTES_FILE="${REPO_ROOT}/RELEASE_NOTES.md"
-NOTES="$([ -f "${NOTES_FILE}" ] && cat "${NOTES_FILE}" || echo "Routine update.")"
+# Checked at step 0 to be the notes for this version.
+NOTES="$(cat "${REPO_ROOT}/RELEASE_NOTES.md")"
 # English notes for the English download page. Used only when the first line
 # names this version, so last release's text is never published as this one's;
 # without them the English page falls back to the Chinese notes.
@@ -251,22 +400,34 @@ jq . /tmp/latest.json > /dev/null
 
 echo "==> 10/10 Publishing latest.json"
 # The in-app updater and the website /download page both read the manifest from
-# the public website (Vercel-served, publicly readable), NOT from the private S3
-# bucket. Write it into the website repo's public/ so a commit + push deploys the
-# new release. This is the "update on jarvis-automation" step.
-WEBSITE_MANIFEST="${REPO_ROOT}/../jarvis-official-website/public/latest.json"
-if [ -d "$(dirname "${WEBSITE_MANIFEST}")" ]; then
+# the public website (publicly readable), NOT from the private S3 bucket: it is
+# the file public/latest.json of the website repo. It goes live only when that
+# file is committed on main and pushed, and the website's GitHub Actions run
+# for that push (verify, then deploy-production) has finished; Vercel does not
+# deploy from git by itself. This script only writes the file. The commit and
+# the push are done by hand and are listed at the end of this script. This is
+# the "update on jarvis-automation" step.
+#
+# The file is written only into a checkout that is on main with no other
+# tracked file changed. Written into a feature branch it is committed there,
+# and the release never reaches a user, without an error anywhere.
+WEBSITE_REPO="${REPO_ROOT}/../jarvis-official-website"
+WEBSITE_MANIFEST="${WEBSITE_REPO}/public/latest.json"
+website_takes_manifest() {
+  local branch
+  [ -d "${WEBSITE_REPO}/public" ] || { echo "the website repository was not found at ${WEBSITE_REPO}"; return 1; }
+  branch="$(git -C "${WEBSITE_REPO}" rev-parse --abbrev-ref HEAD 2>/dev/null)" || { echo "${WEBSITE_REPO} is not a git checkout"; return 1; }
+  [ "${branch}" = "main" ] || { echo "the website checkout is on branch ${branch}, not main"; return 1; }
+  [ -z "$(git -C "${WEBSITE_REPO}" status --porcelain --untracked-files=no -- . ':(exclude)public/latest.json')" ] || { echo "the website checkout has uncommitted changes besides public/latest.json"; return 1; }
+}
+MANIFEST_IN_WEBSITE=0
+if WEBSITE_REFUSAL="$(website_takes_manifest)"; then
   cp /tmp/latest.json "${WEBSITE_MANIFEST}"
+  MANIFEST_IN_WEBSITE=1
   echo "Wrote ${WEBSITE_MANIFEST}"
-  echo ""
-  echo "ACTION REQUIRED — commit + push the website to publish this release:"
-  echo "  git -C \"${REPO_ROOT}/../jarvis-official-website\" add public/latest.json"
-  echo "  git -C \"${REPO_ROOT}/../jarvis-official-website\" commit -m \"release: JARVIS v${VERSION}\""
-  echo "  git -C \"${REPO_ROOT}/../jarvis-official-website\" push"
-  echo "  (Vercel auto-deploys; manifest goes live at https://jarvis-automation.com/latest.json)"
 else
-  echo "WARNING: website repo not found at ${WEBSITE_MANIFEST}."
-  echo "Copy /tmp/latest.json to jarvis-official-website/public/latest.json manually, then commit + push."
+  echo "WARNING: latest.json was NOT written into the website repository: ${WEBSITE_REFUSAL}."
+  echo "         It is at /tmp/latest.json; publishing it is among the manual steps listed at the end."
 fi
 
 # Optional S3 mirror of the manifest (harmless; not authoritative).
@@ -307,23 +468,57 @@ if [ "${RELEASE_OK}" -ne 1 ]; then
   echo "overrides the bucket policy in infra/releases-bucket-policy.json. Check with:"
   echo "  aws s3api get-public-access-block --bucket ${BUCKET} --profile ${PROFILE}"
   echo "Fix that (or front the bucket with CloudFront), then re-run this script."
+  if [ "${MANIFEST_IN_WEBSITE}" -eq 1 ]; then
+    echo "Do NOT commit ${WEBSITE_MANIFEST}: it describes this build. The next run writes it again."
+  fi
   exit 1
 fi
 
 echo ""
 echo "==> Committing release artifacts and tagging v${VERSION}"
-git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock RELEASE_NOTES.md
+git add "${VERSION_FILES[@]}" RELEASE_NOTES.md
 git commit -m "release: v${VERSION}"
+# The version files are committed: nothing is put back from here on.
+trap - EXIT
 git tag "v${VERSION}"
 
+# What this run checked, and what it did not. Nobody is offered the update
+# until the website serves the new manifest, and nothing in this script can
+# see that happen: the steps to it are the operator's, so it does not say
+# "Released".
 echo ""
-echo "Released v${VERSION}"
-echo "Manifest (live after website deploy): https://jarvis-automation.com/latest.json"
-echo "Download (DMG):  ${DMG_PUBLIC_URL}"
-echo "Updater payload: ${UPDATER_URL}"
+echo "v${VERSION} is built, notarized, uploaded, committed and tagged here. It is NOT released yet:"
+echo "no installed copy and no visitor of the download page gets it until the website serves the new manifest."
 echo ""
-echo "Push this repo:"
-echo "  git push origin main"
-echo "  git push origin v${VERSION}"
-echo "Push the website repo:"
-echo "  git -C \"${REPO_ROOT}/../jarvis-official-website\" push"
+echo "Checked by this run:"
+echo "  - the checks CI runs: frontend build, frontend tests, Rust tests, large futures guard"
+if [ "${JARVIS_RELEASE_NONINTERACTIVE:-}" = "1" ]; then
+  echo "  - the code signature of the app and of the DMG, Gatekeeper's verdict on both (Notarized Developer ID)"
+  echo "    and the notarization ticket on the DMG; the app was NOT started by this run"
+else
+  echo "  - you confirmed that the local install started cleanly"
+fi
+echo "  - both downloads are publicly reachable:"
+echo "      DMG:             ${DMG_PUBLIC_URL}"
+echo "      updater payload: ${UPDATER_URL}"
+echo "  - the update signature in latest.json is well-formed"
+echo ""
+echo "NOT checked, and still to do by hand, in this order:"
+echo "  1. Push this repo:"
+echo "       git push origin main"
+echo "       git push origin v${VERSION}"
+if [ "${MANIFEST_IN_WEBSITE}" -eq 1 ]; then
+  echo "  2. Publish the manifest. It is in the website repo, at ${WEBSITE_MANIFEST}. Commit it on main and push:"
+else
+  echo "  2. Publish the manifest. It was NOT written into the website repository (${WEBSITE_REFUSAL})."
+  echo "     Copy it into a website checkout that is on main and up to date, then commit it and push:"
+  echo "       cp /tmp/latest.json \"${WEBSITE_MANIFEST}\""
+fi
+echo "       git -C \"${WEBSITE_REPO}\" add public/latest.json"
+echo "       git -C \"${WEBSITE_REPO}\" commit -m \"release: JARVIS v${VERSION}\""
+echo "       git -C \"${WEBSITE_REPO}\" push origin main"
+echo "  3. Wait for the website's GitHub Actions run for that push (verify, then deploy-production) to finish."
+echo "     If it fails, the manifest is not live and nobody is offered the update."
+echo "  4. Confirm that the live manifest names this version. This must print ${VERSION}:"
+echo "       curl -fsS https://jarvis-automation.com/latest.json | jq -r .version"
+echo "  5. Let an installed copy of the previous version update itself from the update notice, and see that it starts."

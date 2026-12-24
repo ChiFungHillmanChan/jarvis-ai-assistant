@@ -675,7 +675,7 @@ mod tests {
             let (release, response_ready) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                socket.read(&mut [0; 2048]).await.unwrap();
+                let _request_bytes = socket.read(&mut [0; 2048]).await.unwrap();
                 let _ = started.send(());
                 response_ready.await.unwrap();
                 let body = "previous connection private note";

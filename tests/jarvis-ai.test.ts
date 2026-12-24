@@ -49,7 +49,7 @@ test('the Settings card and its face are drawn only when the build offers JARVIS
   assert.match(yourAi, /const jarvis = jarvisAiAvailable\(jarvisAi\)/);
   assert.match(yourAi, /\.\.\.\(jarvis \? \[\{ id: 'jarvis' as const/, 'the face is listed only when offered');
   assert.match(yourAi, /\{card === 'jarvis' && jarvis && <JarvisAiCard /, 'and so is its detail');
-  assert.match(yourAi, /jarvisAiStatus\(true\)\.then\(setJarvisAi, \(\) => setJarvisAi\(NOT_OFFERED\)\)/, 'a failed read hides it');
+  assert.match(yourAi, /optionStatus\(true\)\.then\(setJarvisAi\)/, 'a failed read keeps it, to be read again (jarvis-ai-unread.test.ts)');
   // JARVIS AI is named in no other screen of the app outside its own files.
   for (const path of ['../src/components/AccountPanel.tsx', '../src/components/PaywallGate.tsx', '../src/components/SidebarAccount.tsx']) {
     assert.doesNotMatch(read(path), /JARVIS AI/, path);
@@ -81,8 +81,9 @@ test('a server that reports no JARVIS AI for the account that signed in: nothing
   assert.equal(error, NOT_AVAILABLE);
   assert.ok(!calls.some(call => call.command === 'choose_ai'));
   assert.equal(await offered(), false, 'first-run setup and Settings get the same answer');
-  assert.equal(refusalLine(error, en), 'JARVIS AI is not available for this account right now.');
-  assert.equal(refusalLine(error, zh), '這個帳戶目前未能使用 JARVIS AI。');
+  // The server always has JARVIS AI for an account: an answer without it is one it could not read (infra/lambda/me).
+  assert.equal(refusalLine(error, en), 'The status of JARVIS AI could not be read just now. Please try again.');
+  assert.equal(refusalLine(error, zh), '目前未能讀取 JARVIS AI 的狀態，請再試一次。');
   assert.equal(refusalLine('not_signed_in', zh), '登入未完成，請再試一次。');
   assert.equal(refusalLine('anything else', en), null);
 });

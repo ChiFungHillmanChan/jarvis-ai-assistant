@@ -195,6 +195,22 @@ pub struct MailSyncResult {
     pub saved: usize,
     pub has_more: bool,
     pub warning: Option<String>,
+    /// For the background run's record; the page reads `warning`.
+    #[serde(skip)]
+    pub lost: LostMail,
+}
+
+/// What a sync's failed downloads mean for the mailbox.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LostMail {
+    /// None failed, or a message is still being retried while the mailbox
+    /// otherwise syncs.
+    #[default]
+    Nothing,
+    /// Mail is there and none of it could be downloaded.
+    Everything,
+    /// Skipped for good after days of retries: the next sync starts after it.
+    GaveUp,
 }
 
 #[derive(Debug, Clone)]

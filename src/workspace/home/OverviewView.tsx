@@ -13,8 +13,10 @@ const SHOWN = 3;
 
 export interface OverviewProps {
   replies: MailItem[];
-  /** False when Google is connected without Gmail: the column says where to turn it on. */
+  /** False when no mailbox is connected in Mail and Google is connected without Gmail: the column says where to turn it on. */
   gmail: boolean;
+  /** Mail not looked at yet (unsortedMail): whether any needs a reply is not known then. */
+  unsorted: 'all' | 'some' | null;
   /** Task follow-ups and mail tasks due today or overdue, overdue first (overviewFollowUps). */
   followUps: FollowUpRow[];
   events: CalendarEventView[] | null;
@@ -37,7 +39,7 @@ function Column({ title, count, children, seeAll, onSeeAll }: { title: string; c
 }
 
 /** Overview: what needs a reply, what is due, and today's calendar, side by side. */
-export default function OverviewView({ replies, gmail, followUps, events, jobs, setup, askBar, open, onSeeFollowUps, onConnectGmail, onDraftReply, onChanged }: OverviewProps) {
+export default function OverviewView({ replies, gmail, unsorted, followUps, events, jobs, setup, askBar, open, onSeeFollowUps, onConnectGmail, onDraftReply, onChanged }: OverviewProps) {
   const { text } = useUiLocale();
   const [completing, setCompleting] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -66,7 +68,9 @@ export default function OverviewView({ replies, gmail, followUps, events, jobs, 
           {!gmail ? <div className="home-empty">
             <p>{text('Turn on Gmail to see the emails that need a reply.', '開啟 Gmail，即可查看需要回覆的郵件。')}</p>
             <button type="button" className="text-button" onClick={onConnectGmail}>{text('Open Connections', '開啟連接設定')}</button>
-          </div> : !replies.length ? <p className="home-empty">{text('No emails need a reply.', '沒有需要回覆的郵件。')}</p>
+          </div> : !replies.length ? <p className="home-empty">{unsorted === 'all' ? text('Your mail has not been sorted yet.', '你的郵件尚未整理。')
+            : unsorted === 'some' ? text('Some of your mail has not been sorted yet.', '部分郵件尚未整理。')
+            : text('No emails need a reply.', '沒有需要回覆的郵件。')}</p>
           : <ul className="home-rows">{replies.slice(0, SHOWN).map(item => <li key={item.id}>
             <strong>{parseSender(item.sender).name || item.subject}</strong>
             <span>{item.title}</span>

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { accountSignIn, accountSignOut, accountStatus, paymentsOpenPortal, paymentsReopenUrl, paymentsStartCheckout } from "../lib/commands";
+import { accountCancelSignIn, accountSignIn, accountSignOut, accountStatus, paymentsOpenPortal, paymentsReopenUrl, paymentsStartCheckout } from "../lib/commands";
 import type { AccountStatus, PaymentPage } from "../lib/types";
-import { NOT_SIGNED_IN, SIGN_IN_CANCELLED, accountChanged, onAccountChanged, createAccountOperationGuard, isAccountSessionChanging, onAccountSessionChange, tierKey } from "../lib/account";
+import { NOT_SIGNED_IN, SIGN_IN_CANCELLED, accountChanged, accountSignedIn, onAccountChanged, createAccountOperationGuard, isAccountSessionChanging, isAccountSigningIn, onAccountSessionChange, tierKey } from "../lib/account";
 import { createAccountMonitor, type PaymentState } from "../lib/account-monitor";
 import { formatPlanDate, planLine } from "../lib/paywall";
 import { proOfferState } from "../lib/plan";
+import { signInFailureLine } from "../lib/jarvis-ai-service";
 import { useUiLocale } from "../i18n";
 import { confirmSignOut } from "./ConfirmDialog";
 import { ProOfferCard } from "./ProUpgrade";
@@ -18,13 +19,18 @@ type Busy = null | "signin" | "signout" | "checkout" | "portal" | "reopen" | "re
  * A billing build still asks for a plan in the paywall gate first.
  */
 export default function AccountPanel() {
-  const { t, locale } = useUiLocale();
+  const { t, text, locale } = useUiLocale();
   const [status, setStatus] = useState<AccountStatus | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [sessionChanging, setSessionChanging] = useState(isAccountSessionChanging);
+  // A sign-in is waiting for the browser: this panel's own or another control's. Cancel ends it for all of them.
+  const [waiting, setWaiting] = useState(isAccountSigningIn);
   const operations = useRef(createAccountOperationGuard());
   const [message, setMessage] = useState<MessageKey | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Why the last sign-in ended with nobody signed in. Kept apart from `error`, which every status read
+  // clears: one follows each sign-in that ends, and the user may still be in the browser when it does.
+  const [signInFailed, setSignInFailed] = useState<string | null>(null);
   const [payment, setPayment] = useState<PaymentState>(null);
   const [page, setPage] = useState<(PaymentPage & { kind: "checkout" | "portal" }) | null>(null);
   const monitor = useRef<ReturnType<typeof createAccountMonitor> | null>(null);
@@ -56,10 +62,11 @@ export default function AccountPanel() {
     });
     const stopSession = onAccountSessionChange(changing => {
       setSessionChanging(changing);
+      setWaiting(isAccountSigningIn());
       if (changing) {
         operations.current.invalidate();
         watcher.cancelPayment();
-        setPage(null); setMessage(null); setError(null); setBusy(null);
+        setPage(null); setMessage(null); setError(null); setSignInFailed(null); setBusy(null);
       } else void watcher.refresh(true);
     });
     // Returning from Stripe rechecks immediately, including changes in the portal.
@@ -101,7 +108,7 @@ export default function AccountPanel() {
       } else if (msg === "billing_busy") {
         setError(t("billingBusy"));
       } else if (msg !== SIGN_IN_CANCELLED) {
-        setError(msg);
+        if (kind === "signin") setSignInFailed(msg); else setError(msg);
       }
     } finally {
       if (current()) setBusy(null);
@@ -111,6 +118,8 @@ export default function AccountPanel() {
   const signIn = (provider?: "google") => run("signin", async current => {
     monitor.current?.cancelPayment();
     const next = await accountSignIn(provider);
+    // Before the check: Settings may have been closed while the browser was open.
+    if (next.signed_in) accountSignedIn();
     if (!current()) return;
     setStatus(next);
     accountChanged(next);
@@ -200,8 +209,10 @@ export default function AccountPanel() {
           <div style={styles.row}>
             <button style={styles.button} disabled={disabled} onClick={() => void signIn("google")}>{t("signInGoogle")}</button>
             <button style={styles.button} disabled={disabled} onClick={() => void signIn()}>{t("signInEmail")}</button>
+            {waiting && <button style={styles.button} onClick={() => void accountCancelSignIn().catch(() => {})}>{text("Cancel sign-in", "取消登入")}</button>}
           </div>
-          {busy === "signin" && <p role="status" style={styles.hint}>{t("signingIn")}</p>}
+          {waiting && <p role="status" style={styles.hint}>{t("signingIn")}</p>}
+          {signInFailed && <p role="alert" style={styles.error}>{signInFailureLine(signInFailed, text)}</p>}
           {/* Pro needs an account: sign in first, then upgrade here. */}
           {offer === "sign-in" && <ProOfferCard><p style={styles.hint}>{t("proSignInFirst")}</p></ProOfferCard>}
         </>
