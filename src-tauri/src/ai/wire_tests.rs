@@ -2854,11 +2854,13 @@ mod local_wire {
 
         let turn = run_turn(&router, row("qwen3:8b"), &[("user", "Remember two facts")], &db, Workload::Tools, false).await;
         assert_eq!(turn.reply.as_deref(), Ok("Not saved."));
-        assert_eq!(turn.ledger.count(), 2, "asked once for each call");
+        assert_eq!(turn.ledger.count(), 2, "each call is noted once");
         let seen = server.seen();
         assert_eq!(seen[3].body["messages"][2]["tool_calls"], json!([whole("First fact"), whole("Second fact")]));
+        // The first card is refused, so the second call of the round is not asked.
         let refused = "The user did not allow remember, so nothing was changed. Do not try again unless the user asks.".to_string();
-        assert_eq!(tool_messages(&seen[3].body), vec![refused.clone(), refused]);
+        let not_asked = "The user did not allow an earlier action in the same batch of calls, so remember was not asked for and nothing was changed. Tell the user it was left undone; do not try again unless the user asks.".to_string();
+        assert_eq!(tool_messages(&seen[3].body), vec![refused, not_asked]);
         assert_eq!(memories(&db), vec!["Kenny is my accountant"]);
 
         let turn = run_turn(&router, row("qwen3:8b"), &[("user", "Remember two facts")], &db, Workload::Tools, true).await;

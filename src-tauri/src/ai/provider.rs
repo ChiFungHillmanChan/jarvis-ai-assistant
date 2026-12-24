@@ -627,7 +627,7 @@ pub(crate) async fn chat<W: Wire>(wire: &W, request: ChatRequest, turn: Turn<'_>
         let final_round = number + 1 == max_rounds;
         let (round, runs, refused) = one_request(wire, &mut conversation, &tools, final_round, &turn, &mut meter, &mut speech).await?;
         if runs {
-            let results = run_calls(&round.calls, &turn, &mut speech).await;
+            let results = tools::REFUSED_IN_ROUND.scope(std::cell::Cell::new(false), run_calls(&round.calls, &turn, &mut speech)).await;
             let answers = wire.answers_after_tools(&round);
             let text = round.text();
             let stop = round.stop.clone();
@@ -955,5 +955,88 @@ mod speech_tests {
         let commands = queued(&mut queue);
         let spoken: String = commands.iter().map(|command| command.strip_prefix("text: ").expect("the tool's line is left out while text waits").to_string()).collect();
         assert_eq!(spoken, format!("{}{}", sentences(1).concat(), sentences(2).concat()));
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// A wire whose first reply asks to save two facts, whose second asks to
+    /// save a third, and whose last answers. What each call returned is kept.
+    #[derive(Default)]
+    struct SavesThree {
+        returned: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Wire for SavesThree {
+        type Conversation = usize;
+
+        fn max_rounds(&self) -> usize {
+            3
+        }
+
+        fn metering(&self) -> Metering {
+            Metering::Turn { provider: "openai".into(), model: crate::ai::models::openai_default() }
+        }
+
+        async fn start(&self, _request: ChatRequest) -> Result<usize, String> {
+            Ok(0)
+        }
+
+        async fn round(&self, sent: &mut usize, _final_round: bool, events: &mut Events<'_>) -> Result<(), RoundError> {
+            *sent += 1;
+            let remember = |fact: &str| Event::ToolCall(Call { id: fact.into(), name: "remember".into(), arguments: json!({ "content": fact }).to_string() });
+            match *sent {
+                1 => {
+                    events.send(remember("First fact"));
+                    events.send(remember("Second fact"));
+                }
+                2 => events.send(remember("Third fact")),
+                _ => events.send(Event::Text("Nothing was saved.".into())),
+            }
+            events.send(Event::Done { stop: None });
+            Ok(())
+        }
+
+        fn stopped_at_limit(&self, _round: &Round) -> bool {
+            false
+        }
+
+        fn add_results(&self, _sent: &mut usize, _round: Round, results: Vec<(Call, Outcome)>, _next_is_final: bool) -> Result<(), String> {
+            let returned = results.into_iter().map(|(_, outcome)| match outcome {
+                Outcome::Ran(result) => result,
+                Outcome::Duplicate => SKIPPED.to_string(),
+            });
+            self.returned.lock().unwrap().extend(returned);
+            Ok(())
+        }
+
+        async fn complete(&self, _request: &crate::ai::complete::Request<'_>, _language: crate::ai::bedrock::UiLanguage) -> Result<crate::ai::complete::Completion, String> {
+            Err("not used".into())
+        }
+    }
+
+    /// A round's cards are asked one after another, each waiting up to two
+    /// minutes for a click. Every call of a round was asked whatever the
+    /// answer to the one before, so five actions whose card nobody saw held
+    /// the assistant for ten minutes. A refusal now answers the rest of that
+    /// round; the next round asks again.
+    #[tokio::test]
+    async fn a_refusal_ends_the_cards_of_its_round_and_the_next_round_asks_again() {
+        let db = crate::db::test_database();
+        let window = crate::ai::wire_tests::Window::default();
+        let ledger = SideEffectLedger::new();
+        let auth = std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty());
+        let request = ChatRequest { system: SystemPrompt::for_request(&db), messages: vec![("user".into(), "Remember three facts".into())], tools: tools::get_tool_definitions(), deeper: None };
+        let turn = Turn { db: &db, google_auth: &auth, window: &window, voice: None, workload: Workload::Tools, ledger: &ledger };
+        let wire = SavesThree::default();
+        let reply = crate::tool_approval::TEST_ANSWER.scope(false, crate::ai::cost::with_feature(crate::ai::cost::Feature::Chat, chat(&wire, request, turn))).await;
+        assert_eq!(reply.as_deref(), Ok("Nothing was saved."));
+
+        let refused = "The user did not allow remember, so nothing was changed. Do not try again unless the user asks.";
+        let not_asked = "The user did not allow an earlier action in the same batch of calls, so remember was not asked for and nothing was changed. Tell the user it was left undone; do not try again unless the user asks.";
+        assert_eq!(*wire.returned.lock().unwrap(), [refused, not_asked, refused]);
     }
 }
