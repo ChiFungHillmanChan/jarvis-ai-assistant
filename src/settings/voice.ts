@@ -22,7 +22,7 @@ export function downloadPercent(state: VoiceState): number | null {
 }
 
 /**
- * Mirrors VoiceEngine::is_available in src-tauri/src/voice/mod.rs: the cloud
+ * Mirrors VoiceEngine::unavailable_reason in src-tauri/src/voice/mod.rs: the cloud
  * speech-to-text for the chosen AI with its key, or the local Whisper model.
  * Without one of them push-to-talk errors out. Wording from the old page.
  */
