@@ -446,6 +446,7 @@ pub fn run() {
             commands::settings::set_api_key,
             commands::settings::get_api_key_status,
             commands::chat::send_message,
+            commands::chat::cancel_chat,
             commands::chat::get_conversations,
             commands::chat::clear_conversations,
             commands::chat::list_chat_sessions,

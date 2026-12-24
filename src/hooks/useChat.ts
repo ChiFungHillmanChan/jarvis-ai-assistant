@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { ChatMessage, ChatStep, ChatTokenPayload, ChatStatusPayload, ChatStatePayload } from '../lib/types';
 import { sendMessage, getConversations } from '../lib/commands';
@@ -14,7 +15,8 @@ const empty = (): SessionState => ({ historyLoading: true, messages: [], loading
 // roundEnded: a status arrived after some text, so the model is on a new round
 // (tool call, then more text). Rounds are separate replies and need a break
 // between them, or "calendar." and "Tomorrow" run together.
-interface Stream { sessionId: string; runId: string; text: string; held: string; buffer: string; steps: ChatStep[]; roundEnded: boolean }
+// stopped: the user pressed Stop on this run.
+interface Stream { sessionId: string; runId: string; text: string; held: string; buffer: string; steps: ChatStep[]; roundEnded: boolean; stopped: boolean }
 
 // The selected conversation is a view; an in-flight run always belongs to its origin.
 export function useChat() {
@@ -102,7 +104,7 @@ export function useChat() {
     const id = selected.current;
     if (!text.trim()) return;
     if (stream.current) { update(id, s => ({ ...s, error: 'Another assistant task is running. You can keep working here and send this request when it finishes.' })); return; }
-    const run: Stream = { sessionId: id, runId: crypto.randomUUID(), text: '', held: '', buffer: '', steps: [], roundEnded: false };
+    const run: Stream = { sessionId: id, runId: crypto.randomUUID(), text: '', held: '', buffer: '', steps: [], roundEnded: false, stopped: false };
     stream.current = run; setRunningSessionId(id);
     update(id, s => ({ ...s, loading: true }));
     try {
@@ -120,9 +122,19 @@ export function useChat() {
       if (frame.current !== null) cancelAnimationFrame(frame.current);
       frame.current = null;
       stream.current = null; setRunningSessionId(null);
-      update(id, s => ({ ...s, loading: false, currentStatus: null, currentDetail: null }));
+      // A stopped run is never sent again (commands::chat::stopped_answer),
+      // so no card stays up that offers it.
+      update(id, s => ({ ...s, loading: false, currentStatus: null, currentDetail: null, ...(run.stopped ? { problem: null, last: null } : {}) }));
     }
   }, [update, hydrate]);
+  // Stop the run in flight (commands::chat::cancel_chat). Its turn then ends
+  // with a reply saying it was stopped, which `send` shows like any answer.
+  const stop = useCallback(() => {
+    const run = stream.current;
+    if (!run) return;
+    run.stopped = true;
+    void invoke('cancel_chat', { runId: run.runId }).catch(() => {});
+  }, []);
   const acceptsRun = useCallback((payload: Scoped) => matchesRun(payload, stream.current), []);
   // The card's pick (or, after the consent card, the saved choice): the
   // last request once more. The backend refuses it if an action already ran.
@@ -141,5 +153,5 @@ export function useChat() {
     if (selected.current === id) setSessionId(crypto.randomUUID());
   }, []);
   const current = sessions[sessionId] ?? empty();
-  return { ...current, reloadHistory: () => hydrate(sessionId).catch(() => {}), acceptsRun, retry, dismissProblem, sessionId, selectSession: setSessionId, forget, sessions, runningSessionId, busy: runningSessionId !== null, send, aiState: runningSessionId ? 'thinking' as const : 'idle' as const };
+  return { ...current, reloadHistory: () => hydrate(sessionId).catch(() => {}), acceptsRun, retry, dismissProblem, sessionId, selectSession: setSessionId, forget, sessions, runningSessionId, busy: runningSessionId !== null, send, stop, aiState: runningSessionId ? 'thinking' as const : 'idle' as const };
 }
