@@ -663,7 +663,7 @@ async fn run_proactive_check(db: &Arc<Database>) -> Result<String, String> {
         if crate::mail::store::mark_reminded(db, item.id).is_ok() {
             let title = if zh { "JARVIS 電郵提醒" } else { "JARVIS reminder" };
             if let Err(e) = crate::system::control::send_notification(title, &one_line(&body), true).await {
-                log::warn!("Mail reminder could not post a notification: {}", e);
+                log::warn!("Mail reminder could not post a notification: {}", crate::diagnostics::error_kind(&e));
             }
         }
     }
@@ -685,7 +685,7 @@ async fn run_proactive_check(db: &Arc<Database>) -> Result<String, String> {
         // Stored first, so a notification that fails is not retried every tick.
         for line in alerts_to_notify(previous.as_deref(), &alerts) {
             if let Err(e) = crate::system::control::send_notification("JARVIS", line, true).await {
-                log::warn!("Proactive check could not post a notification: {}", e);
+                log::warn!("Proactive check could not post a notification: {}", crate::diagnostics::error_kind(&e));
             }
         }
         Ok(format!("Alerts: {}", alerts.join("; ")))
@@ -961,6 +961,21 @@ mod tests {
         ]));
         let skipped = sync_main_calendar(&db, &no_calendar, "2026-12-24T00:00:00Z", "2026-12-31T00:00:00Z").await;
         assert_eq!(skipped, Ok(CALENDAR_NOT_ALLOWED_SKIP.to_string()));
+    }
+
+    /// A notification's text is private (a follow-up's title, a meeting, the
+    /// briefing) and is part of the command that posts it, so what that
+    /// command prints when it fails is not written to the log file.
+    #[test]
+    fn a_notification_that_could_not_be_posted_logs_only_the_kind_of_error() {
+        for (file, source, posts) in [("jobs.rs", include_str!("jobs.rs"), 2), ("scheduled_briefing.rs", include_str!("scheduled_briefing.rs"), 1)] {
+            let shipped = source.split("\nmod tests {").next().unwrap();
+            let lines: Vec<&str> = shipped.lines().filter(|line| line.contains("could not post a notification")).collect();
+            assert_eq!(lines.len(), posts, "{file}");
+            for line in lines {
+                assert!(line.contains("crate::diagnostics::error_kind(&e)"), "{file}: {line}");
+            }
+        }
     }
 
     /// The bug: with the main account skipped and three events synced from
