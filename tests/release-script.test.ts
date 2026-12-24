@@ -207,6 +207,32 @@ test('the list of build settings is the list of settings the build reads at comp
   assert.deepEqual([...listed, 'JARVIS_ACCOUNTS_ONLY', 'JARVIS_REGISTRY_URL'].sort(), [...compiled].sort());
 });
 
+/** The question release.sh has when no Google client id is set, with `typed` waiting on its input. */
+function googleSignInQuestion(env: Record<string, string>, typed = '') {
+  const block = part('if [ -z "${GOOGLE_CLIENT_ID:-}" ]; then', '# Billing is opt-in.');
+  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho WENT-ON`], { encoding: 'utf8', input: typed, env: { PATH: '/usr/bin:/bin', ...env } });
+  return { wentOn: run.status === 0 && run.stdout.includes('WENT-ON'), status: run.status, out: run.stdout + run.stderr };
+}
+
+test('a non-interactive release is not asked whether to ship without Google sign-in: it stops', () => {
+  // "y" is waiting on the input, and is not read.
+  const run = googleSignInQuestion({ JARVIS_RELEASE_NONINTERACTIVE: '1' }, 'y\n');
+  assert.deepEqual([run.wentOn, run.status], [false, 1], run.out);
+  assert.match(run.out, /GOOGLE_CLIENT_ID not set/);
+  assert.match(run.out, /Refused: a non-interactive release asks nothing, so it does not go on without it\. Nothing was built\./);
+  assert.ok(googleSignInQuestion({ JARVIS_RELEASE_NONINTERACTIVE: '1', GOOGLE_CLIENT_ID: 'id.apps.googleusercontent.com' }).wentOn);
+});
+
+test('without the mode the question about Google sign-in is asked as before', () => {
+  assert.ok(googleSignInQuestion({}, 'y\n').wentOn);
+  assert.ok(googleSignInQuestion({}, 'Y\n').wentOn);
+  for (const typed of ['n\n', '\n', '']) {
+    const run = googleSignInQuestion({}, typed);
+    assert.deepEqual([run.wentOn, run.status], [false, 1], JSON.stringify(typed));
+  }
+  assert.ok(googleSignInQuestion({ GOOGLE_CLIENT_ID: 'id.apps.googleusercontent.com' }).wentOn, 'nothing is asked when it is set');
+});
+
 /** The first-line check on the Chinese notes, for `version`, with `notes` as RELEASE_NOTES.md (null: no file). */
 function notesCheck(t: TestContext, version: string, notes: string | null) {
   const root = scratch(t);
@@ -282,4 +308,88 @@ test('a failing check stops the release before anything is built, and says which
     assert.match(run.out, /CHECK FAILED \([a-zA-Z ]+\) — release aborted\. Nothing was built, signed, uploaded or published\./);
     assert.ok(run.out.includes(`run: ${failing}`), 'the failed command is named');
   }
+});
+
+const builtApp = 'bundle/macos/JARVIS.app';
+const builtDmg = 'bundle/dmg/JARVIS_9.9.9_aarch64.dmg';
+// What spctl prints for the released app and DMG (on stderr).
+const notarized = 'accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Example (TEAMID)';
+
+/**
+ * Step 7 of release.sh with stand-ins for every command it could call, which
+ * record how they were called. `failing` is the call that fails, `assessment`
+ * is what Gatekeeper answers, `typed` is what waits on the input.
+ */
+function step7(t: TestContext, flags: Record<string, string>, { failing = '', assessment = notarized, typed = '' } = {}) {
+  const root = scratch(t);
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  for (const name of ['codesign', 'spctl', 'xcrun', 'open', 'hdiutil']) {
+    writeFileSync(join(bin, name), `#!/bin/bash\necho "${name} $*" >> "$CALLS"\n[ "${name} $*" != "$FAILING" ] || { echo "${name}: failed" >&2; exit 1; }\n[ "${name}" != spctl ] || printf '%s\\n' "$ASSESSMENT" >&2\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+  const block = part('echo "==> 7/10', 'echo "==> 8/10');
+  const calls = join(root, 'calls');
+  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho STEP-7-PASSED`], {
+    cwd: root, encoding: 'utf8', input: typed,
+    env: { PATH: `${bin}:/usr/bin:/bin`, CALLS: calls, FAILING: failing, ASSESSMENT: assessment, APP_PATH: builtApp, DMG_PATH: builtDmg, ...flags },
+  });
+  return { passed: run.status === 0 && run.stdout.includes('STEP-7-PASSED'), status: run.status, out: run.stdout + run.stderr, called: existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [] };
+}
+
+const productChecks = [
+  `codesign --verify --deep --strict ${builtApp}`,
+  `spctl -a -vv -t exec ${builtApp}`,
+  `codesign --verify --strict ${builtDmg}`,
+  `spctl -a -vv -t open --context context:primary-signature ${builtDmg}`,
+  `xcrun stapler validate ${builtDmg}`,
+];
+
+test('a non-interactive release opens nothing and asks nothing: it checks the signature, Gatekeeper and the notarization ticket instead', t => {
+  // "n" is waiting on the input, and is not read.
+  const run = step7(t, { JARVIS_RELEASE_NONINTERACTIVE: '1' }, { typed: 'n\n' });
+  assert.ok(run.passed, run.out);
+  assert.deepEqual(run.called, productChecks, 'the app and the DMG are checked, and nothing is opened or mounted');
+  assert.doesNotMatch(run.out, /Did the local install start cleanly/);
+});
+
+test('a failed check stops a non-interactive release before anything is uploaded', t => {
+  for (const [index, failing] of productChecks.entries()) {
+    const run = step7(t, { JARVIS_RELEASE_NONINTERACTIVE: '1' }, { failing });
+    assert.deepEqual([run.passed, run.status], [false, 1], `${failing}: ${run.out}`);
+    assert.deepEqual(run.called, productChecks.slice(0, index + 1), 'no later check runs, and nothing is opened');
+    assert.match(run.out, /Aborting before S3 upload: the check above failed\. Local DMG remains at bundle\/dmg\/JARVIS_9\.9\.9_aarch64\.dmg\./);
+  }
+});
+
+test('Gatekeeper has to name a notarized Developer ID: accepting for another reason is not enough', t => {
+  for (const assessment of [
+    'accepted\noverride=security disabled',
+    'accepted\nsource=Developer ID\norigin=Developer ID Application: Example (TEAMID)',
+    'rejected\nsource=Unnotarized Developer ID',
+  ]) {
+    const run = step7(t, { JARVIS_RELEASE_NONINTERACTIVE: '1' }, { assessment });
+    assert.deepEqual([run.passed, run.status], [false, 1], `${JSON.stringify(assessment)}: ${run.out}`);
+    assert.deepEqual(run.called, productChecks.slice(0, 2), 'it stops at the first assessment');
+    assert.ok(run.out.includes(assessment), 'what Gatekeeper said is shown');
+  }
+});
+
+test('without the mode step 7 is what it was: the DMG is opened and the operator is asked', t => {
+  for (const typed of ['y\n', 'Y\n']) {
+    const run = step7(t, {}, { typed });
+    assert.ok(run.passed, run.out);
+    assert.deepEqual(run.called, [`open ${builtDmg}`]);
+  }
+  for (const flags of [{}, { JARVIS_RELEASE_NONINTERACTIVE: '0' }, { JARVIS_RELEASE_NONINTERACTIVE: 'true' }]) {
+    for (const typed of ['n\n', '\n']) {
+      const run = step7(t, flags, { typed });
+      assert.deepEqual([run.passed, run.status], [false, 1], JSON.stringify([flags, typed]));
+      assert.deepEqual(run.called, [`open ${builtDmg}`]);
+      assert.match(run.out, /Aborting before S3 upload\. Local DMG remains at bundle\/dmg\/JARVIS_9\.9\.9_aarch64\.dmg\./);
+    }
+  }
+  // No answer at all (the input is closed) is not a yes either.
+  const unanswered = step7(t, {}, { typed: '' });
+  assert.deepEqual([unanswered.passed, unanswered.status], [false, 1], unanswered.out);
 });

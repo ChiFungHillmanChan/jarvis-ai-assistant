@@ -339,6 +339,45 @@ test('typing the confirmation does not get a non-production accounts build past 
   assert.match(out, /不是正式環境的值：JARVIS_PAYMENT_API。/);
 });
 
+test('a non-interactive accounts release asks nothing: the confirmation is given with the command, in the same words', () => {
+  const flags = { JARVIS_RELEASE_ACCOUNTS: '1', JARVIS_RELEASE_NONINTERACTIVE: '1' };
+  const confirmed = releaseMode({ ...flags, JARVIS_RELEASE_CONFIRM: 'all users' }, production);
+  assert.equal(confirmed.status, 0, confirmed.out + confirmed.err);
+  assert.deepEqual(confirmed.build, { ...production, JARVIS_ACCOUNTS_ONLY: '1' });
+  assert.match(confirmed.said, /Accounts build/);
+  assert.match(confirmed.out, /ALL existing users will receive it through auto-update/);
+  assert.doesNotMatch(confirmed.out, /Type 'all users'|No terminal/, 'nothing is asked, and no terminal is needed');
+
+  for (const given of [undefined, '', 'yes', 'ALL USERS', '1']) {
+    const run = releaseMode(given === undefined ? flags : { ...flags, JARVIS_RELEASE_CONFIRM: given }, production);
+    assert.equal(run.status, 1, JSON.stringify(given));
+    assert.equal(run.said, '', 'no build was announced');
+    assert.match(run.out, /Not confirmed: a non-interactive accounts release needs JARVIS_RELEASE_CONFIRM='all users'\. Nothing was built\./);
+  }
+});
+
+test('a non-interactive accounts release does not wait at a terminal either', terminal, () => {
+  const { done, said, out } = releaseModeAtTerminal({ JARVIS_RELEASE_ACCOUNTS: '1', JARVIS_RELEASE_NONINTERACTIVE: '1', JARVIS_RELEASE_CONFIRM: 'all users' }, production, '');
+  assert.ok(done, out);
+  assert.match(said, /Accounts build/);
+  assert.doesNotMatch(plain(out), /Type 'all users'/);
+});
+
+test('the confirmation given with the command counts only in a non-interactive release', () => {
+  // Without the mode the words still have to be typed at a terminal.
+  const run = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1', JARVIS_RELEASE_CONFIRM: 'all users' }, production);
+  assert.equal(run.status, 1);
+  assert.equal(run.said, '');
+  assert.match(run.out, /No terminal is attached, so this cannot be confirmed\. Nothing was built\./);
+});
+
+test('a non-interactive accounts release is held to the production check like any other', () => {
+  const run = releaseMode({ JARVIS_RELEASE_ACCOUNTS: '1', JARVIS_RELEASE_NONINTERACTIVE: '1', JARVIS_RELEASE_CONFIRM: 'all users' }, { ...production, JARVIS_PAYMENT_API: sandbox.JARVIS_PAYMENT_API });
+  assert.equal(run.status, 1);
+  assert.equal(run.said, '', 'no build was announced');
+  assert.match(run.err, /不是正式環境的值：JARVIS_PAYMENT_API。/);
+});
+
 test('the free and billing releases ask for no confirmation', () => {
   for (const flags of [{}, { JARVIS_RELEASE_BILLING: '1' }]) {
     const run = releaseMode(flags);

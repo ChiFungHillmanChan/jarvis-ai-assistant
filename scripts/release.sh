@@ -2,6 +2,14 @@
 # Build, sign, notarize, and ship a JARVIS release to S3.
 # Usage: ./scripts/release.sh <version> [bucket-name]
 # Example: ./scripts/release.sh 0.1.0 jarvis-releases
+#
+# By default it is run by a person at a terminal: it asks its questions there
+# and opens the DMG for a look at step 7. JARVIS_RELEASE_NONINTERACTIVE=1 runs
+# it with nobody at the keyboard: it asks nothing and this script opens nothing.
+# What would have been asked is refused or has to be given with the command,
+# and step 7 checks the signed files instead (see there). In either mode the
+# Tauri bundler (step 2) has Finder lay out the disk image while it makes it,
+# which shows that image's window for a moment.
 
 set -euo pipefail
 
@@ -88,6 +96,10 @@ export_build_settings "${REPO_ROOT}/.env"
 unset GEMINI_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY TYPESAFE_API_KEY
 if [ -z "${GOOGLE_CLIENT_ID:-}" ]; then
   echo "WARNING: GOOGLE_CLIENT_ID not set — the shipped DMG will have no Google sign-in."
+  if [ "${JARVIS_RELEASE_NONINTERACTIVE:-}" = "1" ]; then
+    echo "Refused: a non-interactive release asks nothing, so it does not go on without it. Nothing was built."
+    exit 1
+  fi
   read -r -p "Continue anyway? [y/N] " GO_ANYWAY
   if [[ "${GO_ANYWAY}" != "y" && "${GO_ANYWAY}" != "Y" ]]; then exit 1; fi
 fi
@@ -115,8 +127,10 @@ fi
 # at (host names only) and stops the script on anything else, such as the
 # sandbox account API that the dev .env holds. The script then says who
 # receives the build and goes on only when the operator types the confirmation
-# at a terminal. With no terminal attached it stops: this mode cannot be run
-# unattended.
+# at a terminal. With no terminal attached it stops: this mode is not run
+# unattended by accident. A non-interactive release (JARVIS_RELEASE_NONINTERACTIVE=1)
+# asks nothing, so there the same words have to be given with the command, in
+# JARVIS_RELEASE_CONFIRM.
 RELEASE_MODES=0
 # The version is MAJOR.MINOR.PATCH with an optional -prerelease, nothing else
 # ("v1.0.1" is refused): the free-build rule below compares it as numbers.
@@ -146,14 +160,21 @@ elif [ "${JARVIS_RELEASE_ACCOUNTS:-}" = "1" ]; then
   node scripts/release-billing-config.mjs accounts
   echo "WARNING: an accounts build is published where every release is published."
   echo "         ALL existing users will receive it through auto-update, not only testers."
-  if [ ! -t 0 ]; then
-    echo "No terminal is attached, so this cannot be confirmed. Nothing was built."
-    exit 1
-  fi
-  read -r -p "Type 'all users' to publish this build to all users: " CONFIRM_ACCOUNTS_RELEASE
-  if [ "${CONFIRM_ACCOUNTS_RELEASE}" != "all users" ]; then
-    echo "Not confirmed. Nothing was built."
-    exit 1
+  if [ "${JARVIS_RELEASE_NONINTERACTIVE:-}" = "1" ]; then
+    if [ "${JARVIS_RELEASE_CONFIRM:-}" != "all users" ]; then
+      echo "Not confirmed: a non-interactive accounts release needs JARVIS_RELEASE_CONFIRM='all users'. Nothing was built."
+      exit 1
+    fi
+  else
+    if [ ! -t 0 ]; then
+      echo "No terminal is attached, so this cannot be confirmed. Nothing was built."
+      exit 1
+    fi
+    read -r -p "Type 'all users' to publish this build to all users: " CONFIRM_ACCOUNTS_RELEASE
+    if [ "${CONFIRM_ACCOUNTS_RELEASE}" != "all users" ]; then
+      echo "Not confirmed. Nothing was built."
+      exit 1
+    fi
   fi
   echo "==> Accounts build: account sign-in, JARVIS AI and the Pro upgrade are included; the full-app paywall is left out"
 else
@@ -252,13 +273,47 @@ echo "Updater tarball: ${TARBALL_PATH}"
 echo "Updater signature: ${SIG_PATH}"
 
 echo "==> 7/10 Local install confirmation"
-open "${DMG_PATH}"
-echo ""
-echo "Mount the DMG, drag JARVIS.app into Applications, launch it, and verify the app starts cleanly."
-read -r -p "Did the local install start cleanly? [y/N] " ANSWER
-if [[ "${ANSWER}" != "y" && "${ANSWER}" != "Y" ]]; then
-  echo "Aborting before S3 upload. Local DMG remains at ${DMG_PATH}."
-  exit 1
+# In a non-interactive release nobody installs the build and looks at it, and
+# nothing is opened, mounted or installed. The built files are asked what a
+# user's Mac will decide instead: the code signature of the app and of the DMG
+# must verify, Gatekeeper must accept both as notarized, and the DMG must carry
+# its notarization ticket. That does not start the app; the end of this script
+# says so.
+gatekeeper_accepts() {
+  # spctl answers on stderr. "accepted" alone is not enough: with Gatekeeper
+  # switched off on this Mac it accepts everything, and names no source.
+  local assessment
+  assessment="$(spctl -a -vv "$@" 2>&1)" || { echo "${assessment}"; return 1; }
+  echo "${assessment}"
+  grep -qx 'source=Notarized Developer ID' <<< "${assessment}"
+}
+verify_signed_product() {
+  echo "--- code signature of ${APP_PATH}"
+  codesign --verify --deep --strict "${APP_PATH}" || return 1
+  echo "--- Gatekeeper on ${APP_PATH}"
+  gatekeeper_accepts -t exec "${APP_PATH}" || return 1
+  echo "--- code signature of ${DMG_PATH}"
+  codesign --verify --strict "${DMG_PATH}" || return 1
+  echo "--- Gatekeeper on ${DMG_PATH}"
+  gatekeeper_accepts -t open --context context:primary-signature "${DMG_PATH}" || return 1
+  echo "--- notarization ticket stapled to ${DMG_PATH}"
+  xcrun stapler validate "${DMG_PATH}" || return 1
+}
+if [ "${JARVIS_RELEASE_NONINTERACTIVE:-}" = "1" ]; then
+  echo "Non-interactive: nothing is opened or installed; the signed files are checked instead."
+  if ! verify_signed_product; then
+    echo "Aborting before S3 upload: the check above failed. Local DMG remains at ${DMG_PATH}."
+    exit 1
+  fi
+else
+  open "${DMG_PATH}"
+  echo ""
+  echo "Mount the DMG, drag JARVIS.app into Applications, launch it, and verify the app starts cleanly."
+  read -r -p "Did the local install start cleanly? [y/N] " ANSWER
+  if [[ "${ANSWER}" != "y" && "${ANSWER}" != "Y" ]]; then
+    echo "Aborting before S3 upload. Local DMG remains at ${DMG_PATH}."
+    exit 1
+  fi
 fi
 
 echo "==> 8/10 Uploading DMG + updater tarball + signature to s3://${BUCKET}"
