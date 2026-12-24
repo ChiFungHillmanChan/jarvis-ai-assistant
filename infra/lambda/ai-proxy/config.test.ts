@@ -76,9 +76,20 @@ test('every catalog model has a region and a price: Bedrock models in the defaul
   }
 });
 
-test('the catalog: Bedrock entries are unchanged, the two direct models are the only others, priced and checked as their vendors list them', () => {
-  assert.deepEqual(Object.keys(CATALOG).filter(id => !isDirect(id)), ['qwen.qwen3-32b-v1:0', 'deepseek.v3.2']);
-  for (const id of ['qwen.qwen3-32b-v1:0', 'deepseek.v3.2']) {
+test('the catalog: three Bedrock models, the two direct models are the only others, priced and checked as their vendors list them', () => {
+  const BEDROCK = ['qwen.qwen3-32b-v1:0', 'deepseek.v3.2', 'mistral.mistral-large-3-675b-instruct'];
+  assert.deepEqual(Object.keys(CATALOG).filter(id => !isDirect(id)), BEDROCK);
+  // Mistral Large 3 is in the catalog so that a stored config row may name it; no workload uses it by default.
+  assert.deepEqual(CATALOG['mistral.mistral-large-3-675b-instruct'], { region: 'ap-northeast-1', tools: true, dsml: false });
+  assert.deepEqual(DEFAULT_CONFIG.prices['mistral.mistral-large-3-675b-instruct'], { inputMicrosPerMTok: 610_000, outputMicrosPerMTok: 1_820_000 });
+  for (const models of Object.values(DEFAULT_CONFIG.models) as { primary: string; fallback: string }[]) {
+    assert.deepEqual(models, { primary: 'qwen.qwen3-32b-v1:0', fallback: 'deepseek.v3.2' });
+  }
+  // A stored row that makes it the chat model is valid, with the row's own price for it.
+  const switched = parseConfig({ ...DEFAULT_CONFIG, models: { ...DEFAULT_CONFIG.models, chat: { primary: 'mistral.mistral-large-3-675b-instruct', fallback: 'qwen.qwen3-32b-v1:0' } } });
+  assert.equal(switched?.models.chat.primary, 'mistral.mistral-large-3-675b-instruct');
+  assert.equal(DEFAULT_CONFIG.pricesCheckedOn, '2026-12-24');
+  for (const id of BEDROCK) {
     assert.equal(providerOf(id), 'bedrock');
     assert.equal(CATALOG[id].provider, undefined);
     assert.equal(multiplierOf(DEFAULT_CONFIG, id), 20_000);

@@ -178,7 +178,7 @@ test('row 5 charts billing failures by function, bad webhook signatures and GET 
 });
 
 test('row 6 charts Bedrock in the region the catalog calls it in, for the catalog\'s Bedrock models only', () => {
-  assert.deepEqual(BEDROCK_MODELS, [['qwen.qwen3-32b-v1:0', 'ap-northeast-1'], ['deepseek.v3.2', 'ap-northeast-1']], 'the catalog this test was written against');
+  assert.deepEqual(BEDROCK_MODELS, [['qwen.qwen3-32b-v1:0', 'ap-northeast-1'], ['deepseek.v3.2', 'ap-northeast-1'], ['mistral.mistral-large-3-675b-instruct', 'ap-northeast-1']], 'the catalog this test was written against');
   for (const env of ['sandbox', 'prod']) {
     const all = charts(env);
     assert.deepEqual(chart(all, 'Bedrock invocations'), BEDROCK_MODELS.map(([id, region]) => `AWS/Bedrock Invocations ModelId=${id} Sum/300 @${region}`));
