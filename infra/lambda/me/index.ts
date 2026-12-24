@@ -11,6 +11,7 @@ import { creditDb } from '../ai-proxy/credit-db';
 import { loadState, readNotices } from '../ai-proxy/credit-store';
 import { jarvisAiWithCredit, MAX_NOTICES_SHOWN, usagePeriodKey } from '../ai-proxy/credit-view';
 import type { JarvisAiWithCredit } from '../ai-proxy/credit-view';
+import { userHash } from '../ai-proxy/log';
 import { onWaitlist } from '../ai-proxy/waitlist';
 
 const cognito = new CognitoIdentityProviderClient({});
@@ -84,12 +85,36 @@ async function touch(sub: string, headers: Record<string, string | undefined>, n
   }
 }
 
+/** The one read /me cannot answer without. */
+class UserRowUnavailable extends Error {}
+
+const json = (statusCode: number, body: unknown): APIGatewayProxyResultV2 =>
+  ({ statusCode, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
 export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): Promise<APIGatewayProxyResultV2> {
   const claims = event.requestContext.authorizer.jwt.claims;
   const sub = typeof claims.sub === 'string' ? claims.sub : '';
   const username = typeof claims.username === 'string' ? claims.username : '';
   if (!sub || !username) return { statusCode: 401, body: 'Missing identity' };
 
+  try {
+    const body = await status(sub, username, event.headers ?? {});
+    // One line per successful call: which accounts are active on which day, and on which app version.
+    console.log(JSON.stringify({ event: 'me', userHash: userHash(sub), appVersion: clientInfo(event.headers ?? {}).appVersion }));
+    return json(200, body);
+  } catch (error) {
+    // A code and the error's name only: a message can hold an email address.
+    const userRow = error instanceof UserRowUnavailable;
+    const name = (error as { name?: unknown } | null)?.name;
+    console.log(JSON.stringify({
+      event: 'me_failed', code: userRow ? 'user_row' : 'internal',
+      ...(!userRow && typeof name === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(name) ? { errorName: name } : {}),
+    }));
+    return userRow ? json(503, { error: 'unavailable' }) : json(500, { error: 'internal_error' });
+  }
+}
+
+async function status(sub: string, username: string, headers: Record<string, string | undefined>): Promise<Record<string, unknown>> {
   const now = new Date();
   // The AI reads must never take /me down: any failure leaves jarvisAi null and the rest of the response as today.
   const aiReads = Promise.all([
@@ -97,10 +122,10 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
     ddb.send(new GetCommand({ TableName: process.env.AI_CONFIG_TABLE!, Key: { config: 'current' } })),
   ]).catch(() => null);
   const [row, email, reads] = await Promise.all([
-    ddb.send(new GetCommand({ TableName: process.env.USER_META_TABLE!, Key: { userId: sub } })),
+    ddb.send(new GetCommand({ TableName: process.env.USER_META_TABLE!, Key: { userId: sub } })).catch(() => { throw new UserRowUnavailable(); }),
     emailFor(username),
     aiReads,
-    touch(sub, event.headers ?? {}, now),
+    touch(sub, headers, now),
   ]);
   let jarvisAi: JarvisAiWithCredit | null = null;
   try {
@@ -132,12 +157,8 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
     console.log(JSON.stringify({ event: 'me_ai_unavailable' }));
   }
   return {
-    statusCode: 200,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      // The app's paywall offers Pro only, so this is the Pro offer's trial (none).
-      ...meBody(sub, email, row.Item, trialDaysFor('pro', readTrialDays(process.env.TRIAL_DAYS) ?? 0)),
-      jarvisAi,
-    }),
+    // The app's paywall offers Pro only, so this is the Pro offer's trial (none).
+    ...meBody(sub, email, row.Item, trialDaysFor('pro', readTrialDays(process.env.TRIAL_DAYS) ?? 0)),
+    jarvisAi,
   };
 }

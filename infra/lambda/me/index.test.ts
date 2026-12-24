@@ -234,7 +234,8 @@ test('when the day\'s automatic trials are all given, /me reports no access and 
   assert.deepEqual([body.jarvisAi.detail, 'trialEndedAt' in body.jarvisAi], ['trial_daily_limit', false]);
   assert.equal(dayUpdates.length, 1);
   assert.deepEqual([grantPuts.length, grantRows.length], [0, 0]);
-  const lines = log.mock.calls.map(c => JSON.parse(c.arguments[0]));
+  // Besides the line every successful call writes.
+  const lines = log.mock.calls.map(c => JSON.parse(c.arguments[0])).filter(l => l.event !== 'me');
   assert.deepEqual(lines.map(l => Object.keys(l).sort()), [['event', 'hkDay', 'reason', 'userHash']]);
   assert.deepEqual([lines[0].event, lines[0].reason], ['auto_trial_refused', 'daily_limit']);
 });
@@ -323,7 +324,8 @@ test('creating a trial logs one line holding a user hash and a day, and nothing 
   const spies = (['log', 'warn', 'error', 'info', 'debug'] as const).map(m => t.mock.method(console, m, () => {}));
   await me();
   assert.equal(grantRows.length, 1);
-  const lines = spies.flatMap(s => s.mock.calls.map(c => c.arguments[0]));
+  // Besides the line every successful call writes.
+  const lines = spies.flatMap(s => s.mock.calls.map(c => c.arguments[0])).filter(l => JSON.parse(l).event !== 'me');
   assert.equal(lines.length, 1);
   const line = JSON.parse(lines[0]);
   assert.deepEqual(Object.keys(line).sort(), ['event', 'hkDay', 'userHash']);
@@ -347,11 +349,50 @@ test('if the config, grants or period read fails, /me is still 200 with jarvisAi
   failing.clear();
 });
 
-test('a failing user-meta read still fails /me', async () => {
+test('a failing user-meta read answers 503 and leaves one me_failed line, not an unhandled error', async (t) => {
   reset();
   failing.add('user-meta');
-  await assert.rejects(handler(event));
+  const log = t.mock.method(console, 'log', () => {});
+  const res = await handler(event);
   failing.clear();
+  assert.equal(res.statusCode, 503);
+  assert.deepEqual(JSON.parse(res.body), { error: 'unavailable' });
+  const lines = log.mock.calls.map(c => JSON.parse(c.arguments[0]));
+  assert.deepEqual(lines.filter(l => l.event === 'me_failed'), [{ event: 'me_failed', code: 'user_row' }]);
+  assert.equal(lines.some(l => l.event === 'me'), false, 'a failed call is not counted as a successful one');
+});
+
+test('any other failure answers 500 and logs me_failed with the error name, never its message', async (t) => {
+  reset();
+  const realSend = CognitoIdentityProviderClient.prototype.send;
+  CognitoIdentityProviderClient.prototype.send = async () => { throw Object.assign(new Error('lookup failed for a@example.com'), { name: 'TooManyRequestsException' }); };
+  const spies = (['log', 'warn', 'error', 'info', 'debug'] as const).map(m => t.mock.method(console, m, () => {}));
+  try {
+    const res = await handler(event);
+    assert.equal(res.statusCode, 500);
+    assert.deepEqual(JSON.parse(res.body), { error: 'internal_error' });
+  } finally {
+    CognitoIdentityProviderClient.prototype.send = realSend;
+  }
+  const lines = spies.flatMap(s => s.mock.calls.map(c => c.arguments[0]));
+  assert.deepEqual(lines.map(l => JSON.parse(l)).filter(l => l.event === 'me_failed'), [{ event: 'me_failed', code: 'internal', errorName: 'TooManyRequestsException' }]);
+  assert.ok(!lines.join('\n').includes('a@example.com') && !lines.join('\n').includes('lookup failed'), lines.join('\n'));
+});
+
+test('each successful call writes one me line: the coded account and the app version the client sent, nothing else', async (t) => {
+  reset();
+  const log = t.mock.method(console, 'log', () => {});
+  await me();
+  const res = await handler({ ...event, headers: { 'x-jarvis-app-version': '1.0.3' } });
+  assert.equal(res.statusCode, 200);
+  const lines = log.mock.calls.map(c => c.arguments[0]).filter(l => JSON.parse(l).event === 'me');
+  assert.equal(lines.length, 2);
+  const [without, withVersion] = lines.map(l => JSON.parse(l));
+  assert.deepEqual(Object.keys(without).sort(), ['appVersion', 'event', 'userHash']);
+  assert.match(without.userHash, /^[0-9a-f]{16}$/);
+  assert.equal(without.appVersion, null, 'a client that sends no version header is logged without one');
+  assert.equal(withVersion.appVersion, '1.0.3');
+  assert.ok(!lines.join('\n').includes('a@example.com') && !lines.join('\n').includes('"u1"'), lines.join('\n'));
 });
 
 // ---- top-up credit ----
