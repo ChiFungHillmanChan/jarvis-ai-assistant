@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { createHarness } from '../../test-support/billing.cjs';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
@@ -170,6 +171,16 @@ test('webhook: a delivery that is not applied names the Stripe event, and no use
   const forged = createHarness();
   const changed = forged.webhookEvent('customer.subscription.updated', {}); changed.body += ' ';
   assert.deepEqual(lineOf(forged, await forged.handler('stripe-webhook')(changed)), { event: 'billing_failed', fn: 'webhook', statusCode: 400, code: 'invalid_signature' });
+});
+
+// The SDK's own defaults (80 s a call, 2 retries) can never end inside a function that is stopped long before.
+test('the Stripe client gives up a call after 8 seconds and retries a failed connection once', async (t) => {
+  // The installed SDKs, as the deployed functions load them. Only the read of the secret is replaced: nothing leaves the process.
+  const { SecretsManagerClient } = createRequire(import.meta.url)('@aws-sdk/client-secrets-manager');
+  t.mock.method(SecretsManagerClient.prototype, 'send', async () => ({ SecretString: JSON.stringify({ apiKey: 'sk_test_synthetic', webhookSecret: 'whsec_synthetic' }) }));
+  const { stripe } = await loadTs('lambda/stripe-checkout/billing.ts').loadBilling();
+  assert.equal(stripe.getApiField('timeout'), 8000);
+  assert.equal(stripe.getMaxNetworkRetries(), 1);
 });
 
 test('an answer of 200 leaves no billing_failed line', async () => {

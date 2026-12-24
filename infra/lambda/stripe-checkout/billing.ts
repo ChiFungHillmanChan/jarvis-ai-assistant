@@ -67,7 +67,9 @@ export async function loadBilling() {
   if (cached) return cached;
   const out = await sm.send(new GetSecretValueCommand({ SecretId: process.env.STRIPE_SECRET_NAME! }));
   const secret = JSON.parse(out.SecretString!);
-  cached = { stripe: new Stripe(secret.apiKey, { apiVersion: '2025-02-24.acacia' }), webhookSecret: secret.webhookSecret };
+  // The SDK's defaults (80 s a call, 2 retries) outlast the function, so a stalled call could only end in a
+  // kill that leaves the lease held. 8 s and one retry end in an error the handler answers and logs.
+  cached = { stripe: new Stripe(secret.apiKey, { apiVersion: '2025-02-24.acacia', timeout: 8_000, maxNetworkRetries: 1 }), webhookSecret: secret.webhookSecret };
   return cached;
 }
 export async function userRow(userId: string): Promise<Record<string, any>> {
