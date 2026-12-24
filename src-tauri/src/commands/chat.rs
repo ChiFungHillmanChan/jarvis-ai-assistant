@@ -88,7 +88,7 @@ pub async fn send_message(
     let _ = app_handle.emit("chat-state", json!({"state":"idle"}));
     result
     }));
-    let ended = caught(turn, || {
+    let ended = caught(&db, turn, || {
         // The kind of failure only: a panic message can quote the chat.
         log::error!("A chat turn panicked and was ended with an error");
         let _ = app_handle.emit("chat-state", json!({"state":"idle"}));
@@ -195,11 +195,17 @@ fn until_stopped<'a>(
 /// sent to the model again together with the user's next one. The run is
 /// also recorded as one that may have carried out an action, so it is never
 /// sent again (`refuse_acted_retry`): a stop can arrive after a tool ran.
+/// Which tools ran is not known here (the turn that counted them has been
+/// dropped), so the answer always says that what was done stays.
 fn stopped_answer(db: &Database, session_id: &str, run_id: &str) -> Result<ChatMessage, String> {
     crate::ai::failure::note_acted(run_id);
     let language = crate::ai::bedrock::UiLanguage::read(db);
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    answer(&conn, language.pick("Stopped at your request.", "已按你的要求停止。"), session_id, false, language)
+    let stopped = language.pick(
+        "Stopped at your request. Anything already carried out, such as a calendar event or a draft, was not undone.",
+        "已按你的要求停止。停止前已執行的操作（例如日曆活動或草稿）不會撤銷。",
+    );
+    answer(&conn, stopped, session_id, false, language)
 }
 
 /// Runs a turn to its end. A panic inside it ends it with `panicked`'s error
@@ -207,19 +213,29 @@ fn stopped_answer(db: &Database, session_id: &str, run_id: &str) -> Result<ChatM
 /// when its future returns, so after a panic the window waited for an answer
 /// that never came and refused every later message until the app was
 /// relaunched.
-async fn caught<T>(turn: impl std::future::Future<Output = Result<T, String>>, panicked: impl FnOnce() -> String) -> Result<T, String> {
+async fn caught<T>(db: &Database, turn: impl std::future::Future<Output = Result<T, String>>, panicked: impl FnOnce() -> String) -> Result<T, String> {
     use futures_util::FutureExt;
-    match std::panic::AssertUnwindSafe(turn).catch_unwind().await {
+    let ended = std::panic::AssertUnwindSafe(turn).catch_unwind().await;
+    if !matches!(ended, Ok(Ok(_))) {
+        // A panic under the database lock poisons it, and every later turn
+        // was then refused until JARVIS was reopened. A panic on a blocking
+        // thread (`begin_turn`) arrives as an error, not as a panic, so any
+        // error clears it. The connection itself is sound: see the same step
+        // in `scheduler::engine`.
+        db.conn.clear_poison();
+    }
+    match ended {
         Ok(ended) => ended,
         Err(_) => Err(panicked()),
     }
 }
 
-/// What the user is told when a turn panicked.
+/// What the user is told when a turn panicked. A tool may have run before
+/// the panic, so sending again comes with a check first.
 fn turn_panicked(language: crate::ai::bedrock::UiLanguage) -> String {
     language.pick(
-        "JARVIS ran into an unexpected problem with this request and stopped it. Please send it again.",
-        "JARVIS 處理這個請求時發生未預期的問題，已停止處理。請再次傳送。",
+        "JARVIS ran into an unexpected problem with this request and stopped it. Before you send it again, check whether a calendar event or a draft was already created.",
+        "JARVIS 處理這個請求時發生未預期的問題，已停止處理。再次傳送前，請先檢查是否已建立日曆活動或草稿。",
     )
 }
 
@@ -1411,22 +1427,25 @@ mod tests {
     /// A stopped turn is answered in the saved conversation, in the
     /// interface language. Left unanswered, its message was sent to the
     /// model again together with the next one, so a request the user had
-    /// stopped could still be carried out. The run is never sent again.
+    /// stopped could still be carried out. The run is never sent again. The
+    /// answer says that what a tool already did stays: neither the user nor
+    /// the model was told, and the next request could create it twice.
     #[test]
     fn a_stopped_turn_is_answered_so_its_message_is_not_sent_again_with_the_next() {
+        const STOPPED_ANSWER: &str = "Stopped at your request. Anything already carried out, such as a calendar event or a draft, was not undone.";
         let db = crate::db::test_database();
         save_turn(&db, "s1", "Create an event at 3pm").unwrap();
         let run = uuid::Uuid::new_v4().to_string();
         assert!(crate::ai::failure::may_retry(&run));
         let stopped = stopped_answer(&db, "s1", &run).unwrap();
-        assert_eq!((stopped.role.as_str(), stopped.content.as_str(), stopped.note.as_deref()), ("assistant", "Stopped at your request.", None));
+        assert_eq!((stopped.role.as_str(), stopped.content.as_str(), stopped.note.as_deref()), ("assistant", STOPPED_ANSWER, None));
         assert!(!crate::ai::failure::may_retry(&run), "a stop can arrive after a tool ran");
         let (_, history) = save_turn(&db, "s1", "Create an event at 4pm").unwrap();
         let said: Vec<(&str, &str)> = history.iter().map(|(role, content)| (role.as_str(), content.as_str())).collect();
-        assert_eq!(said, [("user", "Create an event at 3pm"), ("assistant", "Stopped at your request."), ("user", "Create an event at 4pm")]);
+        assert_eq!(said, [("user", "Create an event at 3pm"), ("assistant", STOPPED_ANSWER), ("user", "Create an event at 4pm")]);
 
         db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
-        assert_eq!(stopped_answer(&db, "s1", &run).unwrap().content, "已按你的要求停止。");
+        assert_eq!(stopped_answer(&db, "s1", &run).unwrap().content, "已按你的要求停止。停止前已執行的操作（例如日曆活動或草稿）不會撤銷。");
     }
 
     /// Only the running turn can be stopped, and only while it runs. A turn
@@ -1447,12 +1466,13 @@ mod tests {
             panic!("byte index 18 is out of range")
         }
         // As send_message holds them: the gate, the record, then the turn.
+        let db = crate::db::test_database();
         let gate = tokio::sync::Mutex::new(());
         let ended = async {
             let _guard = gate.try_lock().unwrap();
             let _running = Running::begin("run-c");
             assert!(gate.try_lock().is_err());
-            caught(a_turn_that_panics(), || "It failed. Send it again.".to_string()).await
+            caught(&db, a_turn_that_panics(), || "It failed. Send it again.".to_string()).await
         }
         .await;
         assert_eq!(ended.err().as_deref(), Some("It failed. Send it again."));
@@ -1460,8 +1480,50 @@ mod tests {
         assert!(!stop_run("run-c"), "the turn is off the record");
 
         // A turn that does not panic ends as it would have.
-        assert_eq!(caught(async { Ok::<_, String>(1) }, || unreachable!()).await, Ok(1));
-        assert_eq!(caught(async { Err::<i32, _>("The provider refused the request.".to_string()) }, || unreachable!()).await, Err("The provider refused the request.".to_string()));
+        assert_eq!(caught(&db, async { Ok::<_, String>(1) }, || unreachable!()).await, Ok(1));
+        assert_eq!(caught(&db, async { Err::<i32, _>("The provider refused the request.".to_string()) }, || unreachable!()).await, Err("The provider refused the request.".to_string()));
+    }
+
+    /// A panic under the database lock poisons it. The turn ended with an
+    /// error that asked to send again, but every later turn was then refused
+    /// ("poisoned lock") until the app was relaunched. The panic can be in
+    /// the turn itself or on the blocking thread where a turn begins, which
+    /// reaches the turn as an error.
+    #[tokio::test]
+    async fn the_turn_after_one_that_panicked_holding_the_database_is_answered() {
+        use crate::ai::bedrock::UiLanguage;
+        let db = Arc::new(crate::db::test_database());
+        db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
+
+        let in_the_turn: Result<ChatMessage, String> = caught(
+            &db,
+            async {
+                let _held = db.conn.lock().unwrap();
+                panic!("byte index 18 is out of range")
+            },
+            || turn_panicked(UiLanguage::read(&db)),
+        )
+        .await;
+        assert_eq!(in_the_turn.err(), Some(turn_panicked(UiLanguage::ZhHk)), "told in the interface language, which is read from the database");
+        save_turn(&db, "s1", "What is on my calendar?").unwrap();
+        assert_eq!(answered(&db, "s1", async { Ok("Hi.".to_string()) }).await.unwrap().content, "Hi.");
+
+        let held = db.clone();
+        let on_a_blocking_thread: Result<ChatMessage, String> = caught(
+            &db,
+            async {
+                crate::ai::capability::spawn_blocking(move || {
+                    let _held = held.conn.lock().unwrap();
+                    panic!("byte index 18 is out of range")
+                })
+                .await?
+            },
+            || unreachable!("the blocking thread's panic is an error here"),
+        )
+        .await;
+        assert!(on_a_blocking_thread.is_err());
+        save_turn(&db, "s1", "And tomorrow?").unwrap();
+        assert_eq!(answered(&db, "s1", async { Ok("Nothing.".to_string()) }).await.unwrap().content, "Nothing.");
     }
 
     /// What a second request, or clearing a conversation, is told while a
@@ -1473,8 +1535,10 @@ mod tests {
         assert_eq!(another_turn_is_running(UiLanguage::ZhHk), "另一個助理任務進行中，請等完成後再試。");
         assert_eq!(cannot_clear_while_a_turn_runs(UiLanguage::En), "An assistant task is running. The conversation can be cleared when it finishes.");
         assert_eq!(cannot_clear_while_a_turn_runs(UiLanguage::ZhHk), "助理任務進行中，暫時無法清除記錄。");
-        assert_eq!(turn_panicked(UiLanguage::En), "JARVIS ran into an unexpected problem with this request and stopped it. Please send it again.");
-        assert_eq!(turn_panicked(UiLanguage::ZhHk), "JARVIS 處理這個請求時發生未預期的問題，已停止處理。請再次傳送。");
+        // A tool may have run before the panic: sending again without a look
+        // could create the event twice.
+        assert_eq!(turn_panicked(UiLanguage::En), "JARVIS ran into an unexpected problem with this request and stopped it. Before you send it again, check whether a calendar event or a draft was already created.");
+        assert_eq!(turn_panicked(UiLanguage::ZhHk), "JARVIS 處理這個請求時發生未預期的問題，已停止處理。再次傳送前，請先檢查是否已建立日曆活動或草稿。");
     }
 
     /// `send_message` needs the running app, so this reads the source: the
@@ -1489,7 +1553,7 @@ mod tests {
             &body[..body.find("\n}\n").expect("the end of the function")]
         };
         let command = function("\npub async fn send_message(");
-        for step in ["let running = Running::begin(&run_id);", "retrying, &running.stop).await", "caught(turn, ||", "Err(error) if error == STOPPED => stopped_answer(&db, &session_id, &run_id)"] {
+        for step in ["let running = Running::begin(&run_id);", "retrying, &running.stop).await", "caught(&db, turn, ||","Err(error) if error == STOPPED => stopped_answer(&db, &session_id, &run_id)"] {
             assert!(command.contains(step), "send_message is missing: {step}");
         }
         let turn = function("\nasync fn send_scoped(");

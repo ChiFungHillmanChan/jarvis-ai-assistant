@@ -81,9 +81,10 @@ fn parse_allowed_command(cmd: &str) -> Result<(&str, Vec<&str>), String> {
 }
 
 /// How long `run_command` waits for a command. The allowlist is read-only but
-/// not quick: `vm_stat 1` never exits and a bare `system_profiler` runs for
-/// half a minute, and the assistant answers nothing else until this returns.
-const COMMAND_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// not quick: `vm_stat 1` never exits, and the assistant answers nothing else
+/// until this returns. A bare `system_profiler`, or `du` on a large folder,
+/// answers only after half a minute, so the limit leaves room for those.
+const COMMAND_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The most kept from each of stdout and stderr. The tool result is cut to a
 /// few thousand bytes anyway, and a bare `system_profiler` writes megabytes.
@@ -338,6 +339,14 @@ mod tests {
         // Only this test runs vm_stat as a direct child of the test process.
         let left = std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string(), "-x", "vm_stat"]).output().unwrap();
         assert!(left.stdout.is_empty(), "vm_stat is still running: {}", String::from_utf8_lossy(&left.stdout));
+    }
+
+    /// At 15 seconds, `du -sh` on a large folder and a bare `system_profiler`
+    /// were stopped before they had answered; both answered when there was no
+    /// limit. The seconds the model is told come from the same constant.
+    #[test]
+    fn a_command_that_takes_half_a_minute_is_given_time_to_answer() {
+        assert_eq!(COMMAND_TIME_LIMIT.as_secs(), 60);
     }
 
     #[test]

@@ -69,13 +69,32 @@ impl<R: tauri::Runtime> Drop for Waiting<'_, R> {
     }
 }
 
-/// Ask the user to allow one action. True only on an explicit Allow.
-pub async fn confirm(tool: &str, detail: String, status: Option<&str>) -> bool {
-    #[cfg(test)]
-    if let Ok(answer) = TEST_ANSWER.try_with(|answer| *answer) {
-        return answer;
+/// How a request came back. The action happens only when it was `Allowed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Allowed,
+    /// The user refused this action.
+    Refused,
+    /// Nobody answered: the time ran out, or no window could show the card.
+    Unanswered,
+}
+
+/// The answer that arrives within `wait`.
+async fn answer_within(wait: Duration, receiver: oneshot::Receiver<bool>) -> Answer {
+    match tokio::time::timeout(wait, receiver).await {
+        Ok(Ok(true)) => Answer::Allowed,
+        Ok(Ok(false)) => Answer::Refused,
+        Ok(Err(_)) | Err(_) => Answer::Unanswered,
     }
-    let Some(app) = APP.get() else { return false };
+}
+
+/// Ask the user to allow one action. `Allowed` only on an explicit Allow.
+pub async fn confirm(tool: &str, detail: String, status: Option<&str>) -> Answer {
+    #[cfg(test)]
+    if let Ok(allowed) = TEST_ANSWER.try_with(|answer| *answer) {
+        return if allowed { Answer::Allowed } else { Answer::Refused };
+    }
+    let Some(app) = APP.get() else { return Answer::Unanswered };
     let id = uuid::Uuid::new_v4().to_string();
     let (sender, receiver) = oneshot::channel();
     pending().insert(id.clone(), sender);
@@ -89,14 +108,14 @@ pub async fn confirm(tool: &str, detail: String, status: Option<&str>) -> bool {
     });
     if tauri::Emitter::emit(app, "tool-approval-request", request).is_err() {
         pending().remove(&id);
-        return false;
+        return Answer::Unanswered;
     }
-    let approved = matches!(tokio::time::timeout(WAIT, receiver).await, Ok(Ok(true)));
+    let answer = answer_within(WAIT, receiver).await;
     if pending().remove(&id).is_some() {
         // Timed out: take the request off the screen.
         let _ = tauri::Emitter::emit(app, "tool-approval-closed", json!({ "approval_id": id }));
     }
-    approved
+    answer
 }
 
 /// The user's answer from the approval card.
@@ -116,7 +135,20 @@ mod tests {
     #[tokio::test]
     async fn without_a_window_nothing_is_approved() {
         // No app handle in unit tests, as for a scheduled job with no window.
-        assert!(!confirm("archive_email", "a message".into(), None).await);
+        assert_eq!(confirm("archive_email", "a message".into(), None).await, Answer::Unanswered);
+    }
+
+    /// A refusal is for that one action; a card nobody answered also ends the
+    /// other cards of its round (ai::tools), so the two come back apart.
+    #[tokio::test]
+    async fn a_refusal_is_told_from_a_card_nobody_answered() {
+        for (clicked, answer) in [(true, Answer::Allowed), (false, Answer::Refused)] {
+            let (sender, receiver) = oneshot::channel();
+            sender.send(clicked).unwrap();
+            assert_eq!(answer_within(Duration::from_secs(5), receiver).await, answer);
+        }
+        let (_nobody_clicks, receiver) = oneshot::channel();
+        assert_eq!(answer_within(Duration::from_millis(20), receiver).await, Answer::Unanswered);
     }
 
     /// A turn the user stops (commands::chat::cancel_chat) is dropped while
