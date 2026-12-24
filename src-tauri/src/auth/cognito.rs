@@ -1099,32 +1099,11 @@ impl CognitoSession {
         Ok(resp)
     }
 
-    /// How many mailboxes are connected on this Mac, for `/me`: a number
-    /// only, never an address, and at most the 50 the server accepts. None
-    /// without a database (a session in a test) or when it cannot be read;
-    /// nothing is sent then.
-    fn mailbox_count(&self) -> Option<i64> {
-        let conn = self.plans.db.as_ref()?.conn.lock().ok()?;
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM mail_accounts WHERE connected = 1", [], |row| row.get(0)).ok()?;
-        Some(count.min(50))
-    }
-
     pub async fn fetch_me(&self) -> Result<Me, AccountError> {
         let url = format!("{}/me", self.config()?.api_base);
         let client = crate::util::http_client();
         let generation = self.generation();
-        // What the server keeps beside the account (infra/lambda/me/body.ts):
-        // this build's version and how many mailboxes are connected.
-        let mailboxes = self.mailbox_count();
-        let resp = self
-            .send_authed(|token| {
-                let request = client.get(&url).bearer_auth(token).header("x-jarvis-app-version", env!("CARGO_PKG_VERSION"));
-                match mailboxes {
-                    Some(count) => request.header("x-jarvis-mailbox-count", count.to_string()),
-                    None => request,
-                }
-            })
-            .await?;
+        let resp = self.send_authed(|token| client.get(&url).bearer_auth(token)).await?;
         if !resp.status().is_success() {
             return Err(AccountError::Failed(format!("GET /me returned {}", resp.status())));
         }
@@ -2248,43 +2227,6 @@ mod tests {
         assert!(status.available && !status.signed_in && status.accounts_only);
         let free = CognitoSession::new(None).accounts_only(true);
         assert!(!free.is_accounts_only() && !free.status(false).await.accounts_only, "no accounts, nothing to open");
-    }
-
-    /// `/me` tells the server which build asks and how many mailboxes are
-    /// connected on this Mac; the server keeps both beside the account
-    /// (infra/lambda/me/body.ts). A version of the shape it accepts and a
-    /// number, never an address. A session with no database to count in
-    /// sends no count.
-    #[tokio::test]
-    async fn me_carries_the_app_version_and_the_number_of_connected_mailboxes() {
-        use crate::ai::wire_tests::{serve, Reply};
-        let me = || Reply::json(200, serde_json::json!({ "sub": "test", "tier": "free" }));
-        let server = serve(vec![me(), me()]).await;
-        let db = std::sync::Arc::new(crate::db::test_database());
-        for (id, email, connected) in [("primary", "one@example.com", true), ("work", "two@example.com", true), ("old", "three@example.com", false)] {
-            crate::mail::store::upsert_account(&db, id, email, connected).unwrap();
-        }
-        let config = || CognitoConfig { domain: "https://auth.example.com".into(), client_id: "test".into(), api_base: server.base.clone() };
-        let live = TokenSet { access_token: "live".into(), id_token: None, refresh_token: None, expires_in: 3600 };
-        let counting = {
-            let _guard = plan_guard();
-            CognitoSession::new(Some(config())).with_plan_store(std::sync::Arc::clone(&db))
-        };
-        counting.store(&live);
-        counting.fetch_me().await.unwrap();
-        let bare = CognitoSession::new(Some(config()));
-        bare.store(&live);
-        bare.fetch_me().await.unwrap();
-
-        let seen = server.seen();
-        assert_eq!(seen.iter().map(|request| (request.method.as_str(), request.path.as_str())).collect::<Vec<_>>(), [("GET", "/me"), ("GET", "/me")]);
-        let version = env!("CARGO_PKG_VERSION");
-        let core = version.split(['-', '+']).next().unwrap();
-        assert!(core.split('.').count() == 3 && core.split('.').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())), "{version}: digits.digits.digits, as the server accepts");
-        assert_eq!(seen[0].header("x-jarvis-app-version"), Some(version));
-        assert_eq!(seen[0].header("x-jarvis-mailbox-count"), Some("2"), "the two connected, not the one disconnected");
-        assert_eq!(seen[1].header("x-jarvis-app-version"), Some(version));
-        assert_eq!(seen[1].header("x-jarvis-mailbox-count"), None, "nothing to count in: nothing is sent");
     }
 
     #[tokio::test]
