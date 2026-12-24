@@ -1652,7 +1652,7 @@ mod tests {
             &body[..body.find("\n}\n").expect("the end of the function")]
         };
         let command = function("\npub async fn send_message(");
-        for step in ["let running = Running::begin(&run_id);", "retrying, &running.stop).await", "caught(&db, turn, ||","Err(error) if error == STOPPED => stopped_answer(&db, &session_id, &run_id)"] {
+        for step in ["let running = Running::begin(&run_id);", "retrying, &running.stop).await", "caught(&db, turn, ||", "Err(error) if error == STOPPED => stopped_answer(&db, &session_id, &run_id)"] {
             assert!(command.contains(step), "send_message is missing: {step}");
         }
         let turn = function("\nasync fn send_scoped(");

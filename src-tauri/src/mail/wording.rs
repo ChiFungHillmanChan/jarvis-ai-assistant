@@ -72,7 +72,7 @@ const SENTENCES: &[(&str, &str)] = &[
     ("OpenAI 回覆格式無效，請重試。", "OpenAI's reply was not in the expected format. Please try again."),
     ("OpenAI 未能完成分析，請減少資料、換一個模型或者重試。", "OpenAI could not finish the analysis. Reduce the content, choose another model or try again."),
     ("OpenAI 回覆未完成或格式無效，請重試。", "OpenAI's reply was incomplete or not in the expected format. Please try again."),
-    ("OpenAI 未能提供這次分析，請調整資料或者重試。","OpenAI declined this analysis. Change the content or try again."),
+    ("OpenAI 未能提供這次分析，請調整資料或者重試。", "OpenAI declined this analysis. Change the content or try again."),
     ("OpenAI 回覆包含未支援內容，請重試。", "OpenAI's reply held content JARVIS does not support. Please try again."),
     ("OpenAI 沒有文字回覆，請更換模型或重試。", "OpenAI returned no text. Choose another model or try again."),
     // triage.rs
