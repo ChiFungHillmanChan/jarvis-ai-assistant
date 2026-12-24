@@ -321,7 +321,16 @@ fn without_quoted_text(message: &str) -> String {
         let opens = quote != '\'' || !(apostrophes_only || rest[..at].chars().next_back().is_some_and(char::is_alphanumeric));
         kept.push_str(&rest[..at]);
         kept.push(quote);
-        match if opens { closing(quote, after) } else { None } {
+        // Rust escapes neither a backtick nor a bracket in the text it
+        // quotes, so an inner one looks like the end. The last one is taken,
+        // which can only drop more; one of Rust's own names ends at the first.
+        let end = match quote {
+            _ if !opens => None,
+            '`' => after.find('`').filter(|&end| KEPT.contains(&&after[..end])).or_else(|| after.rfind('`')),
+            '[' => after.rfind(']'),
+            _ => closing(quote, after),
+        };
+        match end {
             Some(end) => {
                 let inside = &after[..end];
                 kept.push_str(if quote == '`' && KEPT.contains(&inside) { inside } else { "…" });
@@ -344,14 +353,13 @@ fn without_quoted_text(message: &str) -> String {
     kept
 }
 
-/// Where the quoted text that starts at `after` ends, if it does.
+/// Where the text that starts at `after`, in single or double quotes, ends,
+/// if it does.
 fn closing(quote: char, after: &str) -> Option<usize> {
     let mut escaped = false;
     for (at, c) in after.char_indices() {
         let followed_by_a_letter = after[at + c.len_utf8()..].chars().next().is_some_and(char::is_alphanumeric);
         match quote {
-            '`' if c == '`' => return Some(at),
-            '[' if c == ']' => return Some(at),
             '"' if c == '"' && !escaped => return Some(at),
             '\'' if c == '\'' && !followed_by_a_letter => return Some(at),
             _ => escaped = quote == '"' && c == '\\' && !escaped,
@@ -624,6 +632,39 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(without_quoted_text(&apostrophes), apostrophes);
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    /// Rust writes the text it quotes between backticks, and a list between
+    /// square brackets, and escapes neither inside. The quotation was taken to
+    /// end at the first closing one, so a reply with Markdown in it, or a
+    /// subject such as "[Action required]", was written to the file from
+    /// there on.
+    #[test]
+    fn a_panic_line_keeps_nothing_that_follows_a_backtick_or_a_bracket_in_quoted_text() {
+        let directory = folder("inner-delimiter");
+        let logger = logger(directory.clone());
+        let written = |fails: Box<dyn FnOnce() + std::panic::UnwindSafe>| {
+            let payload = panic_of(fails);
+            send(&logger, Level::Error, "jarvis_lib::diagnostics", &panic_line(Some("main"), Some(("src/x.rs", 1, 1)), payload.as_ref()));
+            lines(&directory).pop().expect("a line")
+        };
+
+        let mail = String::from("Dear Kenny, use the ` key. MARKER invoice 4411 is overdue");
+        let sliced = written(Box::new(move || drop(mail[std::hint::black_box(500)..].to_string())));
+        assert!(sliced.contains("out of bounds of `…`"), "{sliced}");
+
+        let held: Result<(), Vec<String>> = Err(vec!["[Action required] MARKER invoice".to_string(), "MARKER second".to_string()]);
+        let unwrapped = written(Box::new(move || held.unwrap()));
+        assert!(unwrapped.ends_with("called `Result::unwrap()` on an `Err` value: […]"), "{unwrapped}");
+
+        for line in [sliced, unwrapped] {
+            for private in ["MARKER", "invoice", "Kenny", "key", "second"] {
+                assert!(!line.contains(private), "{line}");
+            }
+        }
+        // A long quotation is cut by Rust, which says so after the backtick.
+        assert_eq!(without_quoted_text("byte index 300 is out of bounds of `a ` b ` MARKER`[...]"), "byte index 300 is out of bounds of `…`[…]");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// The whole path as the app runs it: the `log` macros, the process's
