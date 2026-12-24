@@ -458,6 +458,7 @@ async fn handle_wake_word_detection(
 
     // Show transcribed text in chat and signal AI is thinking
     let (spoken, messages) = super::recordings::save_spoken_turn(&db, &user_text, &command_audio)?;
+    let spoken_today = super::recordings::spoken_today(&db);
     let _ = app_handle.emit("chat-new-message", spoken);
     let _ = app_handle.emit("chat-state", json!({"state": "thinking"}));
     let _ = app_handle.emit(
@@ -481,7 +482,8 @@ async fn handle_wake_word_detection(
     // very next "Hey Jarvis" rather than after a relaunch.
     let router = current_router(&app_handle)?;
     // A spoken exchange: JARVIS AI sends it as its `voice` workload.
-    let response = match crate::ai::jarvis_proxy::voice_turn(router.send(messages, &db, &auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat)).await {
+    // The user's own words, so the dates they name are counted by the app (ai::dates).
+    let response = match crate::ai::dates::TYPED_TODAY.scope(spoken_today, crate::ai::jarvis_proxy::voice_turn(router.send(messages, &db, &auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat))).await {
         Ok(r) => r,
         Err(e) => {
             let _ = app_handle.emit("chat-voice-active", json!({"active": false}));

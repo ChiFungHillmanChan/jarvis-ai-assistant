@@ -454,6 +454,20 @@ mod tests {
         }
     }
 
+    /// The same two sends are marked as the user's own words, so the dates
+    /// they name are counted by the app (`ai::dates`): each with the count
+    /// read right after the request was saved, so that it is among today's.
+    #[test]
+    fn both_spoken_exchanges_have_the_dates_of_the_users_words_counted() {
+        for (file, code) in [("commands.rs", include_str!("commands.rs")), ("wake_word.rs", include_str!("wake_word.rs"))] {
+            assert_eq!(code.matches("crate::ai::dates::TYPED_TODAY.scope(spoken_today, crate::ai::jarvis_proxy::voice_turn(router.send(messages,").count(), 1, "{file}");
+            let saved = code.find("recordings::save_spoken_turn(").expect(file);
+            let counted = code.find("let spoken_today = super::recordings::spoken_today(&db);").expect(file);
+            let sent = code.find("router.send(messages,").expect(file);
+            assert!(saved < counted && counted < sent, "{file}: counted after the request is saved and before it is sent");
+        }
+    }
+
     /// JARVIS AI chosen, with no key of the user's own: the recording stays
     /// on this Mac (the service has no speech of its own, and no other AI
     /// is sent the user's voice, even one whose key is saved), and the

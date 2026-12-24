@@ -144,8 +144,8 @@ fn resolve_key_with(env_var: &str, fallback: impl FnOnce() -> Option<String>) ->
 /// system prompt, counted by the app (`dates::resolved_block`).
 fn chat_request(db: &crate::db::Database, messages: Vec<(String, String)>, deeper: Option<capability::Deeper>) -> provider::ChatRequest {
     let mut system = provider::SystemPrompt::for_request(db);
-    let typed_today = dates::TYPED_TODAY.try_with(|count| *count).unwrap_or(0);
-    if let Some(block) = dates::resolved_block(&messages, typed_today, chrono::Local::now().date_naive()) {
+    let typed = dates::TYPED_TODAY.try_with(|typed| *typed).ok();
+    if let Some(block) = typed.and_then(|(count, today)| dates::resolved_block(&messages, count, today)) {
         system.dynamic.push('\n');
         system.dynamic.push_str(&block);
     }

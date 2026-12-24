@@ -294,6 +294,7 @@ async fn finish_listening(
 
     // Save user message and notify chat panel
     let (spoken, messages) = super::recordings::save_spoken_turn(&db, &text, &samples)?;
+    let spoken_today = super::recordings::spoken_today(&db);
     let _ = app_handle.emit("chat-new-message", spoken);
     let _ = app_handle.emit("chat-state", json!({"state": "thinking"}));
     let _ = app_handle.emit(
@@ -321,7 +322,8 @@ async fn finish_listening(
 
     let router = router.lock().map_err(|e| e.to_string())?.clone();
     // A spoken exchange: JARVIS AI sends it as its `voice` workload.
-    let response = match crate::ai::jarvis_proxy::voice_turn(router.send(messages, &db, &google_auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat)).await {
+    // The user's own words, so the dates they name are counted by the app (ai::dates).
+    let response = match crate::ai::dates::TYPED_TODAY.scope(spoken_today, crate::ai::jarvis_proxy::voice_turn(router.send(messages, &db, &google_auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat))).await {
         Ok(response) => response,
         Err(e) => {
             // The toast shows a sentence, not the error card's data.

@@ -17,11 +17,13 @@ use std::sync::LazyLock;
 
 tokio::task_local! {
     /// Set around a turn the user typed or spoke: how many of their newest
-    /// messages they wrote today, by the date on this Mac. "Tomorrow" in a
-    /// message of yesterday's is today. Not set, it is none: the router also
-    /// sends prompts the app wrote (a briefing, a scheduled job, a search
-    /// summary), and the date words in those are not the user's.
-    pub(crate) static TYPED_TODAY: usize;
+    /// messages they wrote today, and the date today was on this Mac when
+    /// the turn began. "Tomorrow" in a message of yesterday's is today, and
+    /// a turn still running after midnight counts from the day it was asked
+    /// on. Not set, no dates are added: the router also sends prompts the
+    /// app wrote (a briefing, a scheduled job, a search summary), and the
+    /// date words in those are not the user's.
+    pub(crate) static TYPED_TODAY: (usize, NaiveDate);
 }
 
 /// The newest messages read, the characters read of each, and the most
@@ -1515,13 +1517,12 @@ mod tests {
     #[test]
     fn a_typed_turns_request_ends_its_system_prompt_with_the_dates_of_the_users_words() {
         let db = crate::db::test_database();
-        let request = |text: &str| TYPED_TODAY.sync_scope(1, || crate::ai::chat_request(&db, vec![user("how about 後日?"), user(text)], None));
-        let block = |day: NaiveDate| resolved_block(&[user("book lunch tomorrow at 1pm")], 1, day).unwrap();
-        let before = chrono::Local::now().date_naive();
+        // The day the turn began on, not the clock when the request is built.
+        let began = thursday();
+        let request = |text: &str| TYPED_TODAY.sync_scope((1, began), || crate::ai::chat_request(&db, vec![user("how about 後日?"), user(text)], None));
+        let block = resolved_block(&[user("book lunch tomorrow at 1pm")], 1, began).unwrap();
         let dynamic = request("book lunch tomorrow at 1pm").system.dynamic;
-        // The day may turn while the request is built.
-        let blocks = [before, chrono::Local::now().date_naive()].map(block);
-        assert!(blocks.iter().any(|block| dynamic.ends_with(&format!("\n{block}"))), "{dynamic}");
+        assert!(dynamic.ends_with(&format!("\n{block}")), "{dynamic}");
         let plain = request("hello");
         assert!(!plain.system.dynamic.contains("Dates for the words in the user's messages"));
         assert_eq!(plain.messages, [user("how about 後日?"), user("hello")], "the messages are sent as they were");
@@ -1535,7 +1536,7 @@ mod tests {
         let db = crate::db::test_database();
         let as_before = || crate::ai::provider::SystemPrompt::for_request(&db).joined();
         let request = || crate::ai::chat_request(&db, vec![user("Here is the inbox: lunch tomorrow, 後日 review")], None).system.joined();
-        for sent in [&request as &dyn Fn() -> String, &|| TYPED_TODAY.sync_scope(0, request)] {
+        for sent in [&request as &dyn Fn() -> String, &|| TYPED_TODAY.sync_scope((0, thursday()), request)] {
             // The clock in the prompt may move on while the request is built.
             let (before, sent, after) = (as_before(), sent(), as_before());
             assert!(sent == before || sent == after, "{sent}");
@@ -1557,7 +1558,7 @@ mod tests {
             let server = serve(vec![Reply::json(400, serde_json::json!({}))]).await;
             let _base = point_at(&server.base);
             let turn = run_turn(&router, entry.clone(), &[("user", "Lunch tomorrow at 1pm")], &db, crate::ai::Workload::Tools, false);
-            TYPED_TODAY.scope(typed_today, crate::ai::jarvis_proxy::voice_turn(turn)).await;
+            TYPED_TODAY.scope((typed_today, thursday()), crate::ai::jarvis_proxy::voice_turn(turn)).await;
             let system = server.seen()[0].body["system"].to_string();
             assert!(system.contains("JARVIS"), "{system}");
             assert_eq!(system.contains("Dates for the words in the user's messages"), typed_today > 0, "{system}");

@@ -381,8 +381,11 @@ async fn send_scoped(
     let db_arc = db.clone();
     let msg_clone = message.clone();
     let history_session = session_id.clone();
-    let (history, context_messages, message_id, held_back) =
-        crate::ai::capability::spawn_blocking(move || begin_turn(&db_arc, &history_session, &msg_clone, retrying)).await??;
+    // Counted once the message is saved, so that it is among them.
+    let ((history, context_messages, message_id, held_back), typed_today) = crate::ai::capability::spawn_blocking(move || {
+        begin_turn(&db_arc, &history_session, &msg_clone, retrying).map(|turn| (turn, typed_today(&db_arc, &history_session)))
+    })
+    .await??;
     if let Some(blocked) = held_back {
         blocked.raise("chat");
     }
@@ -525,7 +528,10 @@ async fn send_scoped(
     };
     let tts_tx = Some(streaming_tts.sender());
 
-    let done = answered(db, &session_id, async {
+    // The user's own words, so the dates they name are counted by the app
+    // (ai::dates). The history search above sends a prompt the app wrote
+    // around old messages, and gets none.
+    let done = crate::ai::dates::TYPED_TODAY.scope(typed_today, answered(db, &session_id, async {
         let sent = if untrusted_context {
             until_stopped(stop, router.send_with_untrusted_context(messages, &db, &google_auth, &app_handle, tts_tx, selected_workload, Feature::Chat)).await
         } else {
@@ -541,7 +547,7 @@ async fn send_scoped(
             let _ = app_handle.emit("chat-state", json!({"state": "idle"}));
         }
         sent
-    })
+    }))
     .await?;
 
     // Unconditional: the HUD must return to idle here regardless of whether
@@ -628,6 +634,29 @@ fn history_through(conn: &rusqlite::Connection, session_id: &str, withheld_throu
         .map_err(|e| e.to_string())?;
     messages.reverse();
     Ok(messages)
+}
+
+/// What a turn in this session sets `ai::dates::TYPED_TODAY` to: how many of
+/// the user's messages in it were written today, the one just saved
+/// included, and today's date on this Mac. The date words in those are
+/// counted from today: "tomorrow" in a message of yesterday's was another
+/// day.
+pub(crate) fn typed_today(db: &Database, session_id: &str) -> (usize, chrono::NaiveDate) {
+    let today = chrono::Local::now().date_naive();
+    (written_on(db, session_id, today), today)
+}
+
+/// How many of the user's messages in this session were written on `day`, by
+/// the time on this Mac: `created_at` is stored in UTC. None when the
+/// database cannot be read, and then no dates are added.
+fn written_on(db: &Database, session_id: &str, day: chrono::NaiveDate) -> usize {
+    let Ok(conn) = db.conn.lock() else { return 0 };
+    conn.query_row(
+        "SELECT COUNT(*) FROM conversations WHERE session_id = ?1 AND role = 'user' AND date(created_at, 'localtime') = ?2",
+        rusqlite::params![session_id, day.format("%Y-%m-%d").to_string()],
+        |row| row.get::<_, i64>(0),
+    )
+    .map_or(0, |count| usize::try_from(count).unwrap_or(0))
 }
 
 /// `save_turn` for a request sent again from the error card (P06): the
@@ -1300,6 +1329,76 @@ mod tests {
         drop(conn);
         let (_, history) = save_turn(&db, "s1", "And tomorrow?").unwrap();
         assert_eq!(contents(history), ["What is on my calendar?", "Hi.", "你好。", "Hello.", "And tomorrow?"]);
+    }
+
+    /// A message is counted on the day it was written by the time on this
+    /// Mac. `created_at` is in UTC, so 23:30 is already the next day east of
+    /// Greenwich and 00:30 still the day before west of it; each day's count
+    /// is what chrono makes of the same three times, whatever the time zone
+    /// this test runs in. The assistant's replies and other conversations
+    /// are not counted.
+    #[test]
+    fn the_users_messages_are_counted_on_the_day_they_were_written_by_local_time() {
+        use chrono::TimeZone;
+        let db = crate::db::test_database();
+        let written = ["2026-06-10 12:00:00", "2026-06-10 23:30:00", "2026-06-11 00:30:00"];
+        {
+            let conn = db.conn.lock().unwrap();
+            for at in written {
+                conn.execute("INSERT INTO conversations (role, content, session_id, created_at) VALUES ('user', 'lunch tomorrow', 's1', ?1)", [at]).unwrap();
+                conn.execute("INSERT INTO conversations (role, content, session_id, created_at) VALUES ('assistant', 'Booked.', 's1', ?1)", [at]).unwrap();
+                conn.execute("INSERT INTO conversations (role, content, session_id, created_at) VALUES ('user', 'in another conversation', 's2', ?1)", [at]).unwrap();
+            }
+        }
+        let local_day = |at: &str| chrono::Utc.from_utc_datetime(&chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S").unwrap()).with_timezone(&chrono::Local).date_naive();
+        let mut counted = 0;
+        for day in chrono::NaiveDate::from_ymd_opt(2026, 6, 9).unwrap().iter_days().take(4) {
+            let expected = written.iter().filter(|at| local_day(at) == day).count();
+            assert_eq!(written_on(&db, "s1", day), expected, "{day}");
+            counted += expected;
+        }
+        assert_eq!(counted, 3, "every message falls on one of the four days");
+        assert_eq!(written_on(&db, "no such conversation", chrono::NaiveDate::from_ymd_opt(2026, 6, 10).unwrap()), 0);
+    }
+
+    /// A turn counts the message it just saved among today's, and not one
+    /// written on an earlier day: the date words in that one were counted
+    /// from another day. A message sent again from the error card is the
+    /// same row, so one written yesterday stays yesterday's.
+    #[test]
+    fn a_turn_counts_the_message_it_saved_among_todays_and_no_older_one() {
+        let db = crate::db::test_database();
+        db.conn.lock().unwrap().execute("INSERT INTO conversations (role, content, session_id, created_at) VALUES ('user', 'book lunch tomorrow', 's1', datetime('now', '-2 days'))", []).unwrap();
+        let before = chrono::Local::now().date_naive();
+        assert_eq!(typed_today(&db, "s1").0, 0, "only a message of two days ago");
+        let (again, _) = save_retried_turn(&db, "s1", "book lunch tomorrow").unwrap();
+        assert_eq!(typed_today(&db, "s1").0, 0, "sent again, it is still the message of two days ago");
+        let (saved, _) = save_turn(&db, "s1", "and dinner the day after").unwrap();
+        assert_ne!(again, saved);
+        let (count, today) = typed_today(&db, "s1");
+        // The day may turn between the save and the count.
+        assert!(count == 1 || today != before, "{count} on {today}");
+    }
+
+    /// The turn the user typed is marked as theirs, with the count read once
+    /// their message is saved, so the dates they name are counted by the app
+    /// (`ai::dates`). The history search is not: its prompt is written by
+    /// the app around earlier messages, whose date words were counted from
+    /// other days. Read in the source, because `send_scoped` needs the
+    /// running app.
+    #[test]
+    fn only_the_typed_turn_has_the_dates_of_the_users_words_counted() {
+        let shipped = include_str!("chat.rs").split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let start = shipped.find("\nasync fn send_scoped(").expect("send_scoped");
+        let body = &shipped[start..];
+        let body = &body[..body.find("\n}\n").expect("the end of send_scoped")];
+        assert_eq!(body.matches("TYPED_TODAY").count(), 1, "one turn is marked");
+        let marked = body.find("crate::ai::dates::TYPED_TODAY.scope(typed_today, answered(db, &session_id, async {").expect("the typed turn is marked");
+        let search = body.find("router.send_with_untrusted_context(search_messages,").expect("the history search");
+        assert!(search < marked, "the history search is sent before the mark, outside it");
+        assert!(body[marked..].contains("router.send(messages,") && body[marked..].contains("router.send_with_untrusted_context(messages,"), "both sends of the typed turn are inside the mark");
+        let begun = body.find("begin_turn(&db_arc, &history_session, &msg_clone, retrying).map(|turn| (turn, typed_today(&db_arc, &history_session)))").expect("counted once the message is saved");
+        assert!(begun < marked);
     }
 
     /// Both reply paths of `send_scoped` (web search and the normal turn)
