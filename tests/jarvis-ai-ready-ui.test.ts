@@ -32,7 +32,8 @@ Object.assign(globalThis, {
 });
 Object.assign(document.documentElement, { dataset: {} });
 
-const { UiLocaleProvider } = await import('../src/i18n/index.tsx');
+const { UiLocaleProvider, setUiLocale } = await import('../src/i18n/index.tsx');
+const { disclosure } = await import('../src/lib/jarvis-ai-service.ts');
 const { SettingsProvider } = await import('../src/settings/SettingsContext.tsx');
 const { default: JarvisAiReadyNotice } = await import('../src/components/JarvisAiReadyNotice.tsx');
 const { default: SidebarAccount } = await import('../src/components/SidebarAccount.tsx');
@@ -89,6 +90,24 @@ test('approved account with no AI: JARVIS AI is chosen and the notice says so', 
   // keepChosen: an AI the user chooses while the test request runs is kept.
   assert.deepEqual(chose[0].args, { choice: { provider: 'jarvis_ai' }, keepChosen: true });
   assert.deepEqual(calls.find(call => call.command === 'jarvis_ai_status')?.args, { refresh: true });
+});
+
+test('the notice says where requests now go, in the words the user would have read before choosing JARVIS AI', async () => {
+  const says = {
+    en: ['JARVIS AI is ready', disclosure((en: string) => en)],
+    'zh-HK': ['JARVIS AI 已可使用', disclosure((_en: string, zh: string) => zh)],
+  };
+  try {
+    for (const locale of ['en', 'zh-HK'] as const) {
+      const page = show({ get_settings: { values: { ui_locale: locale } }, current_ai: null, jarvis_ai_status: approved, choose_ai: jarvis });
+      await until(() => (page.textContent ?? '').includes(says[locale][0]), `the notice appears (${locale})`);
+      assert.ok((page.textContent ?? '').includes(says[locale][1]), `with the disclosure (${locale})`);
+      closeAll();
+    }
+  } finally {
+    // The interface language is kept outside the page: the tests after this one are in English again.
+    void setUiLocale('en');
+  }
 });
 
 test('an AI already chosen: nothing is chosen, the server is not asked, no notice', async () => {

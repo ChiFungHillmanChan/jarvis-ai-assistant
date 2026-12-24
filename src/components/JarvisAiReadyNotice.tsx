@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { useUiLocale } from '../i18n';
 import { onAccountSignedIn } from '../lib/account';
 import { READY_CHECK_INTERVAL_MS, chooseJarvisAiIfReady } from '../lib/jarvis-ai-ready';
+import { disclosure } from '../lib/jarvis-ai-service';
 import { useSettingsDialog } from '../settings/SettingsContext';
 
 /**
@@ -50,6 +51,8 @@ export default function JarvisAiReadyNotice() {
     <div className="update-toast-body">
       <strong>{text('JARVIS AI is ready', 'JARVIS AI 已可使用')}</strong>
       <span className="tool-approval-detail">{text('Your JARVIS AI credit is active, so JARVIS now uses JARVIS AI. No API key is needed.', '你的 JARVIS AI 額度已經生效，JARVIS 現已改用 JARVIS AI，無須 API 密鑰。')}</span>
+      {/* Nobody picked this AI, so nobody has read what the setup and Settings say beside it. */}
+      <span className="tool-approval-detail" style={{ fontSize: 11 }}>{disclosure(text)}</span>
       <div className="tool-approval-actions">
         <button type="button" className="update-toast-action" onClick={() => { dismiss(); openSettings('usage'); }}>{text('See credit left', '查看剩餘額度')}</button>
         <button type="button" className="tool-approval-decline" onClick={dismiss}>{text('OK', '知道了')}</button>
