@@ -225,7 +225,7 @@ pub fn get_tool_definitions() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "date_from": { "type": "string", "description": "Start date in YYYY-MM-DD format (default: today)" },
-                    "date_to": { "type": "string", "description": "End date in YYYY-MM-DD format (default: 7 days from today)" }
+                    "date_to": { "type": "string", "description": "End date in YYYY-MM-DD format (default: 7 days after the start date)" }
                 }
             }),
         },
@@ -705,22 +705,9 @@ fn execute_memory_tool(
                     Ok(_) => format!("Forgot memory entry #{}.", id),
                     Err(e) => format!("Memory error: {}", e),
                 }
-            } else if let Some(keyword) = args["keyword"].as_str().filter(|k| !k.trim().is_empty()) {
-                // An empty keyword is `LIKE '%%'`, which matches every row.
-                let pattern = format!("%{}%", keyword);
-                match conn.execute(
-                    "DELETE FROM user_memory WHERE content LIKE ?1 AND id > ?2",
-                    rusqlite::params![pattern, withheld.memories],
-                ) {
-                    Ok(0) => format!("No memory entry matched '{}'.", keyword),
-                    Ok(n) => format!(
-                        "Forgot {} memory entr{}.",
-                        n,
-                        if n == 1 { "y" } else { "ies" }
-                    ),
-                    Err(e) => format!("Memory error: {}", e),
-                }
             } else {
+                // By keyword, execute_tool_inner looks up what matches first
+                // (memories_to_forget) and deletes with forget_entries.
                 "Need either an id or a keyword to forget.".to_string()
             }
         }
@@ -746,6 +733,77 @@ fn execute_memory_tool(
         }
         _ => format!("Unknown memory tool: {}", name),
     }
+}
+
+/// The most entries one `forget` by keyword deletes: as many as the approval
+/// card lists.
+const FORGET_AT_ONCE: usize = 5;
+
+/// What `forget` by keyword would delete, as (id, text), oldest first, or the
+/// sentence the model gets when that is nothing or more than a card lists.
+/// The tool description asks for a keyword that matches one entry, which the
+/// model cannot check, and the delete used to take every entry that contained
+/// it. Entries withheld from this AI never match (see execute_memory_tool).
+fn memories_to_forget(args: &serde_json::Value, db: &crate::db::Database) -> Result<Vec<(i64, String)>, String> {
+    // An empty keyword is `LIKE '%%'`, which matches every row.
+    let Some(keyword) = args["keyword"].as_str().filter(|k| !k.trim().is_empty()) else {
+        return Err("Need either an id or a keyword to forget.".to_string());
+    };
+    // Read before the lock below: `withheld` takes it too.
+    let withheld = crate::ai::mail_policy::withheld_shown(db, "memory");
+    let conn = db.conn.lock().map_err(|e| format!("Memory error: {}", e))?;
+    let found: Vec<(i64, String)> = conn
+        .prepare("SELECT id, content FROM user_memory WHERE content LIKE ?1 AND id > ?2 ORDER BY id")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map(rusqlite::params![format!("%{}%", keyword), withheld.memories], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        })
+        .map_err(|e| format!("Memory error: {}", e))?;
+    match found.len() {
+        0 => Err(format!("No memory entry matched '{}'.", keyword)),
+        n if n > FORGET_AT_ONCE => Err(format!(
+            "{} memory entries match '{}'. Nothing was deleted: that is too many to delete at once. Use a more specific keyword, or ask the user which entries to remove and pass their ids from list_memories.",
+            n, keyword
+        )),
+        _ => Ok(found),
+    }
+}
+
+/// What the approval card shows for `forget` by keyword: the one entry, as
+/// `forget` by id shows it, or each of several, numbered, so the user sees how
+/// many would go and which. A long entry is cut so the card stays on screen.
+fn forget_detail(found: &[(i64, String)]) -> String {
+    match found {
+        [(_, text)] => format!("\u{201c}{text}\u{201d}"),
+        several => several
+            .iter()
+            .enumerate()
+            .map(|(n, (_, text))| {
+                let shown: String = text.chars().take(120).collect();
+                let cut = if shown.len() < text.len() { "\u{2026}" } else { "" };
+                format!("{}. \u{201c}{}{}\u{201d}", n + 1, shown, cut)
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// Delete exactly the entries `memories_to_forget` found. The model is told
+/// which went, so its reply can name them and the user can catch a wrong one.
+fn forget_entries(found: &[(i64, String)], db: &crate::db::Database) -> String {
+    let conn = match db.conn.lock() {
+        Ok(c) => c,
+        Err(e) => return format!("Memory error: {}", e),
+    };
+    found
+        .iter()
+        .map(|(id, text)| match conn.execute("DELETE FROM user_memory WHERE id = ?1", [id]) {
+            Ok(0) => format!("No memory entry with id {}.", id),
+            Ok(_) => format!("Forgot memory entry #{}: {}", id, text),
+            Err(e) => format!("Memory error: {}", e),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Truncate tool results to avoid blowing up context windows.
@@ -1061,7 +1119,7 @@ async fn execute_calendar_tool(
     use crate::integrations::calendar;
     match name {
         "list_events" => {
-            let (date_from, date_to, time_min, time_max) = event_window(args);
+            let (date_from, date_to, time_min, time_max) = event_window(args, &chrono::Local::now())?;
             let events = calendar::fetch_events(token, &time_min, &time_max).await?;
             crate::chat_session::tool_result(name, json!({"view":"calendar","accountId":"legacy-google","dateRange":{"from":date_from,"to":date_to}}), json!({"events":events}));
             if events.is_empty() {
@@ -1136,25 +1194,41 @@ async fn execute_calendar_tool(
     }
 }
 
-/// list_events' days (YYYY-MM-DD) and the local-time window they span.
-fn event_window(args: &serde_json::Value) -> (String, String, String, String) {
-    let now = chrono::Local::now();
-    let tz_offset = now.format("%:z").to_string();
-    let date_from = args["date_from"]
-        .as_str()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
-    let date_to = args["date_to"]
-        .as_str()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            (now + chrono::TimeDelta::days(7))
-                .format("%Y-%m-%d")
-                .to_string()
-        });
-    let time_min = format!("{}T00:00:00{}", date_from, tz_offset);
-    let time_max = format!("{}T23:59:59{}", date_to, tz_offset);
-    (date_from, date_to, time_min, time_max)
+/// What the calendar tools return while Google is linked without the Calendar
+/// permission: it is a box on Google's consent page that starts unticked.
+/// The tools called Google regardless, and the model was told only "403
+/// Forbidden". As with GMAIL_TOOLS_OFF, the model is told how the user allows
+/// it, not to keep trying.
+pub(crate) const CALENDAR_TOOLS_OFF: &str = "Google is connected without the Calendar permission, so events in the main Google account cannot be listed, created, changed or deleted. Tell the user they can allow it with Allow Calendar in Settings > Assistant Google, then ticking \"View and edit events on all your calendars\" on Google's page. Do not retry for the main account unless the user says they allowed it.";
+
+/// list_events' days (YYYY-MM-DD) and the local-time window they span: from
+/// today when no start is given, and for a week from the start when no end
+/// is. The end used to default to a week from today, so a start later than
+/// that gave a window that ended before it began, which Google refuses. Each
+/// bound carries the UTC offset `now`'s zone is on that day, as
+/// `with_local_offset` does; both used to carry today's.
+fn event_window<Tz>(args: &serde_json::Value, now: &chrono::DateTime<Tz>) -> Result<(String, String, String, String), String>
+where
+    Tz: chrono::TimeZone,
+    Tz::Offset: std::fmt::Display,
+{
+    let day = |key: &str| -> Result<Option<chrono::NaiveDate>, String> {
+        Ok(date_arg(args, key)?.and_then(|date| chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok()))
+    };
+    let from = day("date_from")?.unwrap_or_else(|| now.date_naive());
+    let to = day("date_to")?.unwrap_or(from + chrono::TimeDelta::days(7));
+    if to < from {
+        return Err(format!("date_to ({to}) is before date_from ({from}). Give both dates, the earlier one as date_from."));
+    }
+    let stamp = |wall: chrono::NaiveDateTime| {
+        // A wall clock the changeover skips has no offset of its own: today's.
+        let offset = now.timezone().offset_from_local_datetime(&wall).earliest().map_or_else(|| now.offset().to_string(), |offset| offset.to_string());
+        format!("{}{}", wall.format("%Y-%m-%dT%H:%M:%S"), offset)
+    };
+    let midnight = |date: chrono::NaiveDate| date.and_time(chrono::NaiveTime::MIN);
+    let time_min = stamp(midnight(from));
+    let time_max = stamp(midnight(to) + chrono::TimeDelta::seconds(86_399));
+    Ok((from.to_string(), to.to_string(), time_min, time_max))
 }
 
 /// The main account's answer followed by the additional accounts' lines.
@@ -1379,26 +1453,39 @@ async fn google_token_or_err(
     google_auth: &std::sync::Arc<crate::auth::google::GoogleAuth>,
     service: &str,
 ) -> Result<String, String> {
-    google_auth.ensure_access_token().await.map_err(|_| {
-        format!(
-            "Google account not connected. Please connect in Settings to use {} tools.",
-            service
-        )
-    })
+    google_auth.ensure_access_token().await.map_err(|e| google_token_failure(google_auth, &e, service))
 }
 
 async fn refresh_google_token(
     google_auth: &std::sync::Arc<crate::auth::google::GoogleAuth>,
+    service: &str,
 ) -> Result<String, String> {
-    google_auth.refresh_access_token().await.map_err(|e| {
-        format!(
-            "Google token refresh failed: {}. Please re-connect in Settings.",
-            e
-        )
-    })?;
+    google_auth.refresh_access_token().await.map_err(|e| google_token_failure(google_auth, &e, service))?;
     google_auth
         .get_access_token()
         .ok_or_else(|| "Token refresh succeeded but no token available.".to_string())
+}
+
+/// What the model is told when no Google token could be had, by cause, as
+/// each has its own remedy: connect, reconnect, or only try again. Every one
+/// used to read "not connected" (after a 401, "re-connect"), which sent a
+/// user who was offline to connect an account that was connected.
+fn google_token_failure(google_auth: &crate::auth::google::GoogleAuth, error: &str, service: &str) -> String {
+    if !google_auth.has_refresh_token() {
+        format!(
+            "Google account not connected. Please connect in Settings to use {} tools.",
+            service
+        )
+    } else if error == crate::auth::google::REVOKED || error.ends_with("invalid_grant") {
+        // Google refused the saved sign-in; `refresh_access_token` reports it
+        // with Google's own code, `ensure_access_token` as REVOKED.
+        crate::auth::google::REVOKED.to_string()
+    } else {
+        format!(
+            "The Google sign-in could not be renewed just now, so the {} tools did not run. The account is still connected: this is usually the internet connection. Tell the user to try again in a moment; reconnecting is not needed.",
+            service
+        )
+    }
 }
 
 /// macOS `open` dispatches its argument by URL scheme, so an unconstrained
@@ -1533,10 +1620,8 @@ fn approval_detail(name: &str, args: &serde_json::Value, db: &crate::db::Databas
             .map(|(summary, start)| event_label(&summary, &start, &chrono::Local))
         }
         "update_follow_up" => lookup("SELECT '\u{201c}' || title || '\u{201d}' FROM mail_items WHERE id = ?1", &id("item_id")),
-        "forget" => match args["keyword"].as_str() {
-            Some(keyword) => Some(format!("\u{201c}{keyword}\u{201d}")),
-            None => lookup("SELECT '\u{201c}' || content || '\u{201d}' FROM user_memory WHERE id = ?1", &id("id")),
-        },
+        // By id. By keyword the card names the entries found: forget_detail.
+        "forget" => lookup("SELECT '\u{201c}' || content || '\u{201d}' FROM user_memory WHERE id = ?1", &id("id")),
         "create_notion_page" => args["title"].as_str().map(|title| format!("\u{201c}{title}\u{201d}")),
         "open_file" => args["path"].as_str().map(str::to_string),
         "open_app" => args["name"].as_str().map(str::to_string),
@@ -1567,6 +1652,16 @@ where
         .map(|t| t.with_timezone(tz).format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|_| start.to_string());
     format!("\u{201c}{summary}\u{201d} {when}")
+}
+
+tokio::task_local! {
+    /// Whether the user has refused an action among the calls of the round
+    /// in progress (`provider::chat` runs each round's calls inside it). The
+    /// cards of a round are asked one after another, each waiting up to two
+    /// minutes, and a refusal did not stop the next: five actions whose card
+    /// nobody saw held the assistant for ten minutes. Once one is refused, or
+    /// left unanswered, the rest of the round is not asked.
+    pub(crate) static REFUSED_IN_ROUND: std::cell::Cell<bool>;
 }
 
 async fn execute_tool_inner(
@@ -1600,14 +1695,34 @@ async fn execute_tool_inner(
         return GMAIL_TOOLS_OFF.to_string();
     }
 
+    // `forget` by keyword: what it matches is looked up before anything is
+    // asked or deleted, so the card names each entry and only those go.
+    let forgetting = if name == "forget" && args["id"].as_i64().is_none() {
+        match memories_to_forget(&args, db) {
+            Ok(found) => Some(found),
+            Err(nothing_to_delete) => return truncate_result(nothing_to_delete),
+        }
+    } else {
+        None
+    };
+
     // A crafted email can ask the model to change the user's data: these wait
-    // for the user's click (see tool_approval).
+    // for the user's click (see tool_approval). So does `forget` with a keyword
+    // that matches several memories, on any turn.
     if crate::tool_approval::NEEDS_APPROVAL.contains(&name)
+        || forgetting.as_ref().is_some_and(|found| found.len() > 1)
         || (ledger.saw_untrusted_read() && crate::tool_approval::NEEDS_APPROVAL_AFTER_UNTRUSTED_READ.contains(&name))
     {
-        let detail = approval_detail(name, &args, db);
+        if REFUSED_IN_ROUND.try_with(|refused| refused.get()).unwrap_or(false) {
+            return format!("The user did not allow an earlier action in the same batch of calls, so {name} was not asked for and nothing was changed. Tell the user it was left undone; do not try again unless the user asks.");
+        }
+        let detail = match &forgetting {
+            Some(found) => forget_detail(found),
+            None => approval_detail(name, &args, db),
+        };
         let status = args["status"].as_str().filter(|_| name == "update_follow_up");
         if !crate::tool_approval::confirm(name, detail, status).await {
+            let _ = REFUSED_IN_ROUND.try_with(|refused| refused.set(true));
             return format!("The user did not allow {name}, so nothing was changed. Do not try again unless the user asks.");
         }
     }
@@ -1680,7 +1795,7 @@ async fn execute_tool_inner(
             if let (true, Some(account)) = (name == "read_email", account) {
                 let id = args["email_id"].as_str().unwrap_or("");
                 if let Some(result) = crate::mail::additional::read_message(db, account, id).await {
-                    return result.unwrap_or_else(|e| format!("Gmail error: {}", e));
+                    return truncate_result(result.unwrap_or_else(|e| format!("Gmail error: {}", e)));
                 }
             }
             let main = async {
@@ -1695,7 +1810,7 @@ async fn execute_tool_inner(
                 }
                 match execute_gmail_tool(name, &args, &token).await {
                     Ok(r) => r,
-                    Err(e) if e.contains("UNAUTHORIZED") => match refresh_google_token(google_auth).await {
+                    Err(e) if e.contains("UNAUTHORIZED") => match refresh_google_token(google_auth, "Gmail").await {
                         Ok(t) => execute_gmail_tool(name, &args, &t).await.unwrap_or_else(|e| format!("Gmail error: {}", e)),
                         Err(e) => e,
                     },
@@ -1716,9 +1831,14 @@ async fn execute_tool_inner(
                     Ok(t) => t,
                     Err(msg) => return msg,
                 };
+                // Additional accounts read their own calendars and are still
+                // listed below.
+                if !google_auth.calendar_granted() {
+                    return CALENDAR_TOOLS_OFF.to_string();
+                }
                 match execute_calendar_tool(name, &args, &token, db).await {
                     Ok(r) => r,
-                    Err(e) if e.contains("UNAUTHORIZED") => match refresh_google_token(google_auth).await {
+                    Err(e) if e.contains("UNAUTHORIZED") => match refresh_google_token(google_auth, "Calendar").await {
                         Ok(t) => execute_calendar_tool(name, &args, &t, db).await.unwrap_or_else(|e| format!("Calendar error: {}", e)),
                         Err(e) => e,
                     },
@@ -1727,8 +1847,11 @@ async fn execute_tool_inner(
             }
             .await;
             if name == "list_events" {
-                let (_, _, time_min, time_max) = event_window(&args);
-                with_other_accounts(main, crate::mail::additional::event_lines(db, &time_min, &time_max).await)
+                match event_window(&args, &chrono::Local::now()) {
+                    Ok((_, _, time_min, time_max)) => with_other_accounts(main, crate::mail::additional::event_lines(db, &time_min, &time_max).await),
+                    // The dates come first: no account can be asked without them.
+                    Err(e) => format!("Calendar error: {}", e),
+                }
             } else {
                 main
             }
@@ -1764,7 +1887,10 @@ async fn execute_tool_inner(
             format!("[STATUS:{}|{}]", status_type, serde_json::to_string(data).unwrap_or_default())
         }
         "remember" => execute_memory_tool("remember", &args, db),
-        "forget" => execute_memory_tool("forget", &args, db),
+        "forget" => match &forgetting {
+            Some(found) => forget_entries(found, db),
+            None => execute_memory_tool("forget", &args, db),
+        },
         "list_memories" => execute_memory_tool("list_memories", &args, db),
         _ => format!("Unknown tool: {}", name),
     };
@@ -1953,7 +2079,6 @@ mod injection_tests {
             "render_chart" => (false, false),
             "render_status" => (false, false),
             "remember" => (false, false),
-            "forget" => (false, false),
             "archive_email" => (false, false),
             "delete_event" => (false, false),
 
@@ -1972,6 +2097,8 @@ mod injection_tests {
             "search_notes" => (true, false),
             "read_note" => (true, false),
             "list_memories" => (true, false),
+            // By keyword it tells the model the text of what it deleted.
+            "forget" => (true, false),
             "list_follow_ups" => (true, false),
             "list_inbox_triage" => (true, false),
             "list_tasks" => (true, false),
@@ -2418,7 +2545,7 @@ mod memory_tests {
         // Dropping a fact and reading back what is stored plant nothing.
         let db = memory_db();
         execute_memory_tool("remember", &serde_json::json!({ "content": "fact A" }), &db);
-        execute_memory_tool("forget", &serde_json::json!({ "keyword": "fact A" }), &db);
+        execute_memory_tool("forget", &serde_json::json!({ "id": 1 }), &db);
         // The approval card one layer up (execute_tool) is what asks first.
         assert_eq!(count(&db), 0, "forget is not refused here");
         assert_eq!(
@@ -2442,17 +2569,118 @@ mod memory_tests {
         assert_eq!(count(&db), 1);
     }
 
+    /// Once the user refuses one action of a round, the rest of that round is
+    /// not asked: the third card here would have been allowed. A call that
+    /// needs no card still runs, and the next round asks again.
+    #[tokio::test]
+    async fn after_a_refusal_the_rest_of_the_round_is_not_asked() {
+        let db = memory_db();
+        let auth = std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty());
+        let ledger = crate::ai::SideEffectLedger::new();
+        let remember = |fact: &'static str, allowed: bool| {
+            let (db, auth, ledger) = (&db, &auth, &ledger);
+            async move {
+                let args = serde_json::json!({ "content": fact }).to_string();
+                crate::tool_approval::TEST_ANSWER.scope(allowed, execute_tool("remember", &args, db, auth, ledger)).await
+            }
+        };
+        let round = async {
+            assert!(remember("First fact", true).await.starts_with("Remembered"));
+            assert!(remember("Second fact", false).await.starts_with("The user did not allow remember"));
+            assert_eq!(
+                remember("Third fact", true).await,
+                "The user did not allow an earlier action in the same batch of calls, so remember was not asked for and nothing was changed. Tell the user it was left undone; do not try again unless the user asks."
+            );
+            let listed = execute_tool("list_memories", "{}", &db, &auth, &ledger).await;
+            assert!(listed.contains("First fact") && !listed.contains("Third fact"), "{listed}");
+        };
+        REFUSED_IN_ROUND.scope(std::cell::Cell::new(false), round).await;
+
+        let next_round = async { assert!(remember("Third fact", true).await.starts_with("Remembered")) };
+        REFUSED_IN_ROUND.scope(std::cell::Cell::new(false), next_round).await;
+        assert_eq!(stored(&db), ["First fact", "Third fact"]);
+    }
+
     /// `LIKE '%%'` matches every row, so an empty keyword used to wipe the
     /// whole memory in one call.
-    #[test]
-    fn forget_with_an_empty_keyword_deletes_nothing() {
+    #[tokio::test]
+    async fn forget_with_an_empty_keyword_deletes_nothing() {
         let db = memory_db();
         execute_memory_tool("remember", &serde_json::json!({ "content": "fact A" }), &db);
         for keyword in ["", "   "] {
-            let out = execute_memory_tool("forget", &serde_json::json!({ "keyword": keyword }), &db);
+            let out = forget(&db, serde_json::json!({ "keyword": keyword }), &crate::ai::SideEffectLedger::new()).await;
             assert_eq!(out, "Need either an id or a keyword to forget.");
         }
         assert_eq!(count(&db), 1);
+    }
+
+    async fn forget(db: &Database, args: serde_json::Value, ledger: &crate::ai::SideEffectLedger) -> String {
+        let auth = std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty());
+        execute_tool("forget", &args.to_string(), db, &auth, ledger).await
+    }
+
+    fn stored(db: &Database) -> Vec<String> {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT content FROM user_memory ORDER BY id").unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// The tool description asks for a keyword that matches one entry, and the
+    /// model cannot check that: "Kenny" deleted every fact that names him, on
+    /// the user's own turn, with no card. Several matches wait for the click.
+    #[tokio::test]
+    async fn forget_by_keyword_deletes_several_entries_only_after_the_user_allows_it() {
+        let db = memory_db();
+        for fact in ["Kenny is my accountant", "Prefers tea", "Kenny's birthday is 3 May"] {
+            execute_memory_tool("remember", &serde_json::json!({ "content": fact }), &db);
+        }
+        let clean = crate::ai::SideEffectLedger::new();
+        let args = serde_json::json!({ "keyword": "kenny" });
+        let out = crate::tool_approval::TEST_ANSWER.scope(false, forget(&db, args.clone(), &clean)).await;
+        assert!(out.starts_with("The user did not allow forget"), "{out}");
+        assert_eq!(count(&db), 3, "a declined card leaves every entry");
+        let out = crate::tool_approval::TEST_ANSWER.scope(true, forget(&db, args, &clean)).await;
+        assert_eq!(out, "Forgot memory entry #1: Kenny is my accountant\nForgot memory entry #3: Kenny's birthday is 3 May");
+        assert_eq!(stored(&db), ["Prefers tea"]);
+    }
+
+    /// One match is what the description promises: it goes without a card on
+    /// the user's own turn, as `forget` by id does, and the model is told
+    /// which entry went, so its reply can name it.
+    #[tokio::test]
+    async fn forget_by_keyword_deletes_a_single_match_and_says_which() {
+        let db = memory_db();
+        for fact in ["Kenny is my accountant", "Prefers tea"] {
+            execute_memory_tool("remember", &serde_json::json!({ "content": fact }), &db);
+        }
+        let clean = crate::ai::SideEffectLedger::new();
+        // No window in tests, so a card would come back as "did not allow".
+        let out = forget(&db, serde_json::json!({ "keyword": "accountant" }), &clean).await;
+        assert_eq!(out, "Forgot memory entry #1: Kenny is my accountant");
+        assert_eq!(stored(&db), ["Prefers tea"]);
+        assert_eq!(forget(&db, serde_json::json!({ "keyword": "dentist" }), &clean).await, "No memory entry matched 'dentist'.");
+
+        // After an email was read, one entry waits for the click too.
+        let read = crate::ai::SideEffectLedger::new();
+        read.note("read_email");
+        let out = forget(&db, serde_json::json!({ "keyword": "tea" }), &read).await;
+        assert!(out.starts_with("The user did not allow forget"), "{out}");
+        assert_eq!(stored(&db), ["Prefers tea"]);
+    }
+
+    /// A keyword such as "the" matches more entries than one card can list.
+    /// Nothing is asked and nothing is deleted: the model is told to narrow it.
+    #[tokio::test]
+    async fn forget_by_keyword_leaves_more_entries_than_a_card_lists_alone() {
+        let db = memory_db();
+        for n in 1..=6 {
+            execute_memory_tool("remember", &serde_json::json!({ "content": format!("fact {n}") }), &db);
+        }
+        let clean = crate::ai::SideEffectLedger::new();
+        let out = crate::tool_approval::TEST_ANSWER.scope(true, forget(&db, serde_json::json!({ "keyword": "fact" }), &clean)).await;
+        assert!(out.starts_with("6 memory entries match 'fact'") && out.contains("Nothing was deleted"), "{out}");
+        assert_eq!(count(&db), 6);
     }
 }
 
@@ -2603,7 +2831,16 @@ mod outbound_approval_tests {
         let db = db();
         let detail = |name: &str, args: serde_json::Value| approval_detail(name, &args, &db);
         assert_eq!(detail("forget", serde_json::json!({"id": 7})), "\u{201c}Accountant is Kenny\u{201d}");
-        assert_eq!(detail("forget", serde_json::json!({"keyword": "Kenny"})), "\u{201c}Kenny\u{201d}");
+        // By keyword the card shows the entry that would go, not the keyword.
+        let by_keyword = |db: &crate::db::Database| forget_detail(&memories_to_forget(&serde_json::json!({"keyword": "Kenny"}), db).unwrap());
+        assert_eq!(by_keyword(&db), "\u{201c}Accountant is Kenny\u{201d}");
+        // Several are numbered, and one too long for the card is cut.
+        let long = "Kenny ".repeat(30);
+        db.conn.lock().unwrap().execute("INSERT INTO user_memory (id, content) VALUES (9, ?1)", [&long]).unwrap();
+        assert_eq!(
+            by_keyword(&db),
+            format!("1. \u{201c}Accountant is Kenny\u{201d} 2. \u{201c}{}\u{2026}\u{201d}", &long[..120])
+        );
         // The start is shown in the Mac's time zone; event_label's own test
         // pins the formatting with a fixed zone.
         assert_eq!(
@@ -2998,6 +3235,37 @@ mod local_time_tests {
         assert!(local_day_window("not a time", "2026-11-19", &hk).is_none());
     }
 
+    /// "What is on from 10 June?", asked on 1 March. The end defaulted to a
+    /// week from today, so the window ended three months before it began and
+    /// Google answered 400; and both ends carried March's offset in June.
+    #[test]
+    fn list_events_window_runs_a_week_from_its_start_on_that_days_offset() {
+        let now = Eastern.with_ymd_and_hms(2026, 3, 1, 9, 0, 0).unwrap();
+        let window = |args: serde_json::Value| event_window(&args, &now);
+        let days = |from: &str, to: &str, min: &str, max: &str| Ok((from.to_string(), to.to_string(), min.to_string(), max.to_string()));
+
+        // No dates: today and the week after it, as before.
+        assert_eq!(window(serde_json::json!({})), days("2026-03-01", "2026-03-08", "2026-03-01T00:00:00-05:00", "2026-03-08T23:59:59-05:00"));
+        assert_eq!(
+            window(serde_json::json!({"date_from": "2026-06-10"})),
+            days("2026-06-10", "2026-06-17", "2026-06-10T00:00:00-04:00", "2026-06-17T23:59:59-04:00")
+        );
+        // Across the changeover each end is on its own day's offset.
+        assert_eq!(
+            window(serde_json::json!({"date_from": "2026-03-25", "date_to": "2026-04-05"})),
+            days("2026-03-25", "2026-04-05", "2026-03-25T00:00:00-05:00", "2026-04-05T23:59:59-04:00")
+        );
+        assert_eq!(
+            window(serde_json::json!({"date_to": "2026-03-03"})),
+            days("2026-03-01", "2026-03-03", "2026-03-01T00:00:00-05:00", "2026-03-03T23:59:59-05:00")
+        );
+
+        // The model is told what to send again, where Google said only 400.
+        assert_eq!(window(serde_json::json!({"date_from": "next Monday"})), Err("date_from must be a date in YYYY-MM-DD format.".to_string()));
+        let backwards = window(serde_json::json!({"date_from": "2026-03-10", "date_to": "2026-03-01"})).unwrap_err();
+        assert!(backwards.starts_with("date_to (2026-03-01) is before date_from (2026-03-10)"), "{backwards}");
+    }
+
     #[test]
     fn with_local_offset_appends_only_when_missing() {
         let hk = hong_kong();
@@ -3227,6 +3495,71 @@ mod local_data_tests {
         ] {
             let out = execute_tool(tool, &args.to_string(), &db, &calendar_only, &crate::ai::SideEffectLedger::new()).await;
             assert!(out.starts_with(GMAIL_TOOLS_OFF), "{tool}: {out}");
+        }
+    }
+
+    /// A message in a Mail-page mailbox is returned ahead of the cap at the
+    /// end of execute_tool_inner, so a long one (a newsletter) reached the
+    /// model whole. Reading one takes that mailbox's live Google session, so
+    /// this pins the return itself.
+    #[test]
+    fn a_message_from_a_mail_page_mailbox_is_capped_where_it_is_returned() {
+        let code = include_str!("tools.rs");
+        let read = code.split_once("crate::mail::additional::read_message(db, account, id).await {").unwrap().1;
+        let returned = read.split_once(';').unwrap().0;
+        assert!(returned.trim_start().starts_with("return truncate_result("), "{returned}");
+    }
+
+    /// Each cause has its own remedy. Every failure to get a token read "not
+    /// connected", so a user who was offline, or whose sign-in Google had
+    /// dropped, was sent to connect an account that was connected.
+    #[tokio::test]
+    async fn google_tools_say_why_no_token_could_be_had() {
+        use crate::auth::google::{GoogleAuth, GMAIL_SCOPE, REVOKED};
+        let db = mail_db();
+        let never_connected = Arc::new(GoogleAuth::new_empty());
+        let revoked = Arc::new(GoogleAuth::signed_in_for_tests(&["https://www.googleapis.com/auth/calendar.events", GMAIL_SCOPE]));
+        revoked.refuse_for_tests();
+        // Linked, with a token to renew. An empty session has no OAuth client,
+        // so the renewal fails before anything is sent to Google.
+        let not_renewed = Arc::new(GoogleAuth::new_empty());
+        *not_renewed.refresh_token.lock().unwrap() = Some("1//test".to_string());
+
+        for (tool, args, service) in [
+            ("list_events", serde_json::json!({}), "Calendar"),
+            ("search_emails", serde_json::json!({"query": "invoice"}), "Gmail"),
+        ] {
+            let run = |auth: &Arc<GoogleAuth>| {
+                let (auth, args) = (auth.clone(), args.to_string());
+                let db = &db;
+                async move { execute_tool(tool, &args, db, &auth, &crate::ai::SideEffectLedger::new()).await }
+            };
+            let out = run(&never_connected).await;
+            assert!(out.starts_with(&format!("Google account not connected. Please connect in Settings to use {service} tools.")), "{tool}: {out}");
+            let out = run(&revoked).await;
+            assert!(out.starts_with(REVOKED), "{tool}: {out}");
+            let out = run(&not_renewed).await;
+            assert!(out.starts_with("The Google sign-in could not be renewed just now") && out.contains("still connected"), "{tool}: {out}");
+        }
+    }
+
+    /// Calendar is a box on Google's consent page that starts unticked. Linked
+    /// without it, the calendar tools called Google all the same and the model
+    /// was told "Calendar API error: 403 Forbidden". They now say how the
+    /// user allows it, before any call to Google.
+    #[tokio::test]
+    async fn calendar_tools_point_to_allow_calendar_without_the_calendar_permission() {
+        let db = mail_db();
+        let gmail_only = Arc::new(crate::auth::google::GoogleAuth::signed_in_for_tests(&[crate::auth::google::GMAIL_SCOPE]));
+        for (tool, args) in [
+            ("list_events", serde_json::json!({})),
+            ("create_event", serde_json::json!({"title": "Lunch", "start": "2026-11-03T12:00:00", "end": "2026-11-03T13:00:00"})),
+            ("update_event", serde_json::json!({"event_id": "evt16", "start": "2026-11-03T12:00:00"})),
+            ("delete_event", serde_json::json!({"event_id": "evt16"})),
+        ] {
+            let (args, ledger) = (args.to_string(), crate::ai::SideEffectLedger::new());
+            let out = crate::tool_approval::TEST_ANSWER.scope(true, execute_tool(tool, &args, &db, &gmail_only, &ledger)).await;
+            assert!(out.starts_with(CALENDAR_TOOLS_OFF), "{tool}: {out}");
         }
     }
 
@@ -3517,7 +3850,7 @@ mod withheld_tests {
     fn a_withheld_memory_cannot_be_matched_or_deleted_by_the_ai() {
         let db = db();
         let kept = |db: &crate::db::Database| db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM user_memory WHERE id = 1", [], |row| row.get::<_, i64>(0)).unwrap();
-        assert_eq!(execute_memory_tool("forget", &json!({ "keyword": "Kenny" }), &db), "No memory entry matched 'Kenny'.");
+        assert_eq!(memories_to_forget(&json!({ "keyword": "Kenny" }), &db), Err("No memory entry matched 'Kenny'.".to_string()));
         assert_eq!(execute_memory_tool("forget", &json!({ "id": 1 }), &db), "No memory entry with id 1.");
         assert_eq!(kept(&db), 1);
 
