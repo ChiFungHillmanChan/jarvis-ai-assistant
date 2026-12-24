@@ -73,8 +73,26 @@ test('a failed Google sign-in is worded in the interface language', () => {
   for (const reason of ['OAuth timeout: x', 'Google OAuth denied: x', 'Failed to open browser: x', 'anything else']) assert.doesNotMatch(googleSignInError(reason, zh), /[嘅咗唔係冇啲喺嚟]/);
 });
 
+// The one sign-in reason the backend words in the interface language itself
+// (credential_not_saved in src-tauri/src/commands/google_auth.rs).
+test('a Keychain that refused the sign-in is explained, with what to do, in whichever language the backend said it', () => {
+  const advice = {
+    en: 'You are signed in to Google, but the sign-in could not be saved to your Keychain, so you will have to sign in again the next time JARVIS opens. Check Keychain access, then connect again.',
+    zh: '已登入 Google，但未能將登入憑證儲存至鑰匙圈，下次開啟 JARVIS 時需要重新登入。請檢查鑰匙圈存取權限後再次連接。',
+  };
+  const rust = read('../src-tauri/src/commands/google_auth.rs');
+  for (const sentence of [
+    'Signed in to Google, but the credential could not be saved to your Keychain ({error}). You will have to sign in again next launch.',
+    '已登入 Google，但未能將憑證儲存至鑰匙圈（{error}）。下次啟動時需要重新登入。',
+  ]) {
+    assert.ok(rust.includes(`format!("${sentence}")`), `the backend still says: ${sentence}`);
+    const reason = sentence.replace('{error}', 'denied');
+    assert.equal(googleSignInError(reason, en), advice.en);
+    assert.equal(googleSignInError(reason, zh), advice.zh);
+  }
+});
+
 test("the sign-in sentences worded above are still the backend's", () => {
-  // The Keychain sentence (commands/google_auth.rs) is left out: reworded there, it is shown after the general line.
   const rust = read('../src-tauri/src/auth/google.rs');
   for (const sentence of ['"OAuth timeout: no response within 10 minutes. Please try again."', '"Google sign-in did not finish. Please try again."', '"Google OAuth denied: {}"', '"Failed to open browser: {}"',
     '"Google sign-in is not configured for this build. Please contact support."', '"Google did not respond within 30 seconds while exchanging the authorization code. \\', 'pub const SIGN_IN_CANCELLED: &str = "Google sign-in cancelled";']) {
