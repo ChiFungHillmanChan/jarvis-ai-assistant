@@ -13,7 +13,7 @@ const SHOWN = 3;
 
 export interface OverviewProps {
   replies: MailItem[];
-  /** False when Google is connected without Gmail: the column says where to turn it on. */
+  /** False when no mailbox is connected in Mail and Google is connected without Gmail: the column says where to turn it on. */
   gmail: boolean;
   /** Task follow-ups and mail tasks due today or overdue, overdue first (overviewFollowUps). */
   followUps: FollowUpRow[];
