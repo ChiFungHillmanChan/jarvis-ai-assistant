@@ -88,7 +88,7 @@ pub async fn send_message(
     let _ = app_handle.emit("chat-state", json!({"state":"idle"}));
     result
     }));
-    let ended = caught(turn, || {
+    let ended = caught(&db, turn, || {
         // The kind of failure only: a panic message can quote the chat.
         log::error!("A chat turn panicked and was ended with an error");
         let _ = app_handle.emit("chat-state", json!({"state":"idle"}));
@@ -213,9 +213,18 @@ fn stopped_answer(db: &Database, session_id: &str, run_id: &str) -> Result<ChatM
 /// when its future returns, so after a panic the window waited for an answer
 /// that never came and refused every later message until the app was
 /// relaunched.
-async fn caught<T>(turn: impl std::future::Future<Output = Result<T, String>>, panicked: impl FnOnce() -> String) -> Result<T, String> {
+async fn caught<T>(db: &Database, turn: impl std::future::Future<Output = Result<T, String>>, panicked: impl FnOnce() -> String) -> Result<T, String> {
     use futures_util::FutureExt;
-    match std::panic::AssertUnwindSafe(turn).catch_unwind().await {
+    let ended = std::panic::AssertUnwindSafe(turn).catch_unwind().await;
+    if !matches!(ended, Ok(Ok(_))) {
+        // A panic under the database lock poisons it, and every later turn
+        // was then refused until JARVIS was reopened. A panic on a blocking
+        // thread (`begin_turn`) arrives as an error, not as a panic, so any
+        // error clears it. The connection itself is sound: see the same step
+        // in `scheduler::engine`.
+        db.conn.clear_poison();
+    }
+    match ended {
         Ok(ended) => ended,
         Err(_) => Err(panicked()),
     }
@@ -1456,12 +1465,13 @@ mod tests {
             panic!("byte index 18 is out of range")
         }
         // As send_message holds them: the gate, the record, then the turn.
+        let db = crate::db::test_database();
         let gate = tokio::sync::Mutex::new(());
         let ended = async {
             let _guard = gate.try_lock().unwrap();
             let _running = Running::begin("run-c");
             assert!(gate.try_lock().is_err());
-            caught(a_turn_that_panics(), || "It failed. Send it again.".to_string()).await
+            caught(&db, a_turn_that_panics(), || "It failed. Send it again.".to_string()).await
         }
         .await;
         assert_eq!(ended.err().as_deref(), Some("It failed. Send it again."));
@@ -1469,8 +1479,50 @@ mod tests {
         assert!(!stop_run("run-c"), "the turn is off the record");
 
         // A turn that does not panic ends as it would have.
-        assert_eq!(caught(async { Ok::<_, String>(1) }, || unreachable!()).await, Ok(1));
-        assert_eq!(caught(async { Err::<i32, _>("The provider refused the request.".to_string()) }, || unreachable!()).await, Err("The provider refused the request.".to_string()));
+        assert_eq!(caught(&db, async { Ok::<_, String>(1) }, || unreachable!()).await, Ok(1));
+        assert_eq!(caught(&db, async { Err::<i32, _>("The provider refused the request.".to_string()) }, || unreachable!()).await, Err("The provider refused the request.".to_string()));
+    }
+
+    /// A panic under the database lock poisons it. The turn ended with an
+    /// error that asked to send again, but every later turn was then refused
+    /// ("poisoned lock") until the app was relaunched. The panic can be in
+    /// the turn itself or on the blocking thread where a turn begins, which
+    /// reaches the turn as an error.
+    #[tokio::test]
+    async fn the_turn_after_one_that_panicked_holding_the_database_is_answered() {
+        use crate::ai::bedrock::UiLanguage;
+        let db = Arc::new(crate::db::test_database());
+        db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
+
+        let in_the_turn: Result<ChatMessage, String> = caught(
+            &db,
+            async {
+                let _held = db.conn.lock().unwrap();
+                panic!("byte index 18 is out of range")
+            },
+            || turn_panicked(UiLanguage::read(&db)),
+        )
+        .await;
+        assert_eq!(in_the_turn.err(), Some(turn_panicked(UiLanguage::ZhHk)), "told in the interface language, which is read from the database");
+        save_turn(&db, "s1", "What is on my calendar?").unwrap();
+        assert_eq!(answered(&db, "s1", async { Ok("Hi.".to_string()) }).await.unwrap().content, "Hi.");
+
+        let held = db.clone();
+        let on_a_blocking_thread: Result<ChatMessage, String> = caught(
+            &db,
+            async {
+                crate::ai::capability::spawn_blocking(move || {
+                    let _held = held.conn.lock().unwrap();
+                    panic!("byte index 18 is out of range")
+                })
+                .await?
+            },
+            || unreachable!("the blocking thread's panic is an error here"),
+        )
+        .await;
+        assert!(on_a_blocking_thread.is_err());
+        save_turn(&db, "s1", "And tomorrow?").unwrap();
+        assert_eq!(answered(&db, "s1", async { Ok("Nothing.".to_string()) }).await.unwrap().content, "Nothing.");
     }
 
     /// What a second request, or clearing a conversation, is told while a
@@ -1498,7 +1550,7 @@ mod tests {
             &body[..body.find("\n}\n").expect("the end of the function")]
         };
         let command = function("\npub async fn send_message(");
-        for step in ["let running = Running::begin(&run_id);", "retrying, &running.stop).await", "caught(turn, ||", "Err(error) if error == STOPPED => stopped_answer(&db, &session_id, &run_id)"] {
+        for step in ["let running = Running::begin(&run_id);", "retrying, &running.stop).await", "caught(&db, turn, ||","Err(error) if error == STOPPED => stopped_answer(&db, &session_id, &run_id)"] {
             assert!(command.contains(step), "send_message is missing: {step}");
         }
         let turn = function("\nasync fn send_scoped(");
