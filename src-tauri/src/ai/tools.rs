@@ -1216,7 +1216,11 @@ where
         Ok(date_arg(args, key)?.and_then(|date| chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok()))
     };
     let from = day("date_from")?.unwrap_or_else(|| now.date_naive());
-    let to = day("date_to")?.unwrap_or(from + chrono::TimeDelta::days(7));
+    let to = match day("date_to")? {
+        Some(to) => to,
+        // None only at the end of the calendar, about the year 262,000.
+        None => from.checked_add_signed(chrono::TimeDelta::days(7)).ok_or("date_from must be a date in YYYY-MM-DD format.")?,
+    };
     if to < from {
         return Err(format!("date_to ({to}) is before date_from ({from}). Give both dates, the earlier one as date_from."));
     }
@@ -3291,6 +3295,24 @@ mod local_time_tests {
         assert_eq!(window(serde_json::json!({"date_from": "next Monday"})), Err("date_from must be a date in YYYY-MM-DD format.".to_string()));
         let backwards = window(serde_json::json!({"date_from": "2026-03-10", "date_to": "2026-03-01"})).unwrap_err();
         assert!(backwards.starts_with("date_to (2026-03-01) is before date_from (2026-03-10)"), "{backwards}");
+    }
+
+    /// A date is read with any year the calendar library holds. A week after
+    /// the last of them does not exist, and adding it panicked, which ended
+    /// the whole turn.
+    #[test]
+    fn a_year_at_the_end_of_the_calendar_is_refused_or_used_and_never_panics() {
+        let now = chrono::Local::now();
+        let refused = event_window(&serde_json::json!({"date_from": "+262142-12-31"}), &now);
+        assert_eq!(refused, Err("date_from must be a date in YYYY-MM-DD format.".to_string()));
+        for (args, days) in [
+            // With an end given no week is added.
+            (serde_json::json!({"date_from": "+262142-12-31", "date_to": "+262142-12-31"}), ("+262142-12-31", "+262142-12-31")),
+            (serde_json::json!({"date_from": "-262143-01-01"}), ("-262143-01-01", "-262143-01-08")),
+        ] {
+            let (from, to, _, _) = event_window(&args, &now).unwrap();
+            assert_eq!((from.as_str(), to.as_str()), days);
+        }
     }
 
     #[test]
