@@ -91,7 +91,7 @@ const SIGN_IN_CODES = {
   sign_in_browser_failed: ['JARVIS could not open your browser for the sign-in. Check that your Mac has a default web browser set, then sign in again.', '未能開啟瀏覽器以進行登入。請確認此 Mac 已設定預設網頁瀏覽器，然後再登入。'],
 } as const;
 
-/** The hook as ChooseAi mounts it: the first status read is answered with `first`. */
+/** The hook as ChooseAi mounts it: the first status read is answered with `first`, in a build that offers JARVIS AI unless it is the free build's answer. */
 async function mount(first: JarvisAiStatus | 'unreadable') {
   const used: CurrentAi[] = [], failed: unknown[] = [], during: JarvisAiStep[] = [];
   let now!: ReturnType<typeof useJarvisAiSetup>;
@@ -100,11 +100,12 @@ async function mount(first: JarvisAiStatus | 'unreadable') {
   flushSync(() => root.render(createElement(Probe)));
   assert.equal(now.offered, false, 'nothing is offered before the status is read');
   if (first === 'unreadable') await refuse('jarvis_ai_status', 'no such command'); else await answer('jarvis_ai_status', first);
+  if (first === 'unreadable' || !first.offered) await answer('jarvis_ai_in_build', first !== NOT_OFFERED);
   return { used, failed, during, hook: () => now, unmount: () => flushSync(() => root.unmount()) };
 }
 
 test('first-run setup, Settings and the service module give one answer to "is JARVIS AI offered"', async () => {
-  for (const [name, answered] of [['the free build', NOT_OFFERED], ['signed out', SIGNED_OUT], ['signed in', SIGNED_IN], ['no JARVIS AI for the account', NONE_FOR_ACCOUNT]] as const) {
+  for (const [name, answered] of [['the free build', NOT_OFFERED], ['signed out', SIGNED_OUT], ['signed in', SIGNED_IN]] as const) {
     const screen = await mount(answered);
     const service = offered(); await answer('jarvis_ai_status', answered);
     const settings = status(); await answer('jarvis_ai_status', answered);
@@ -113,17 +114,40 @@ test('first-run setup, Settings and the service module give one answer to "is JA
     assert.equal(jarvisAiAvailable(await settings), answered.offered, name);
     screen.unmount();
   }
-  // A status that cannot be read is no offer, everywhere.
-  const screen = await mount('unreadable');
+  // One that could not be read, on this Mac or on the server (it then answers for the account without JARVIS AI), is
+  // no offer to act on, but the option keeps its place on both screens and says it can be read again.
+  for (const first of ['unreadable', NONE_FOR_ACCOUNT] as const) {
+    const screen = await mount(first);
+    assert.deepEqual([screen.hook().offered, screen.hook().unread], [true, true]);
+    screen.unmount();
+  }
   const service = offered(); await refuse('jarvis_ai_status', 'no such command');
-  assert.equal(screen.hook().offered, false);
   assert.equal(await service, false);
   assert.equal(jarvisAiAvailable(NOT_OFFERED), false);
-  screen.unmount();
   // One rule, not two copies of it.
   assert.match(source('../src/hooks/useJarvisAiSetup.ts'), /offered: jarvisAiAvailable\(status\)/);
   assert.match(source('../src/settings/sections/YourAi.tsx'), /const jarvis = jarvisAiAvailable\(jarvisAi\)/);
   assert.ok(!existsSync(new URL('../src/lib/jarvis-ai-offered.ts', import.meta.url)), 'the placeholder answer is gone');
+});
+
+test('a status that could not be read: the button reads it again from the server, and signs nobody in until it is read', async () => {
+  const screen = await mount(NONE_FOR_ACCOUNT);
+  for (const [again, unread] of [[NONE_FOR_ACCOUNT, true], [SIGNED_IN, false]] as const) {
+    void screen.hook().use();
+    await settle();
+    assert.deepEqual([screen.hook().checking, screen.hook().step], [true, null], 'the button waits for the answer');
+    assert.deepEqual(args('jarvis_ai_status'), { refresh: true }, 'not the answer the app holds for a minute');
+    await answer('jarvis_ai_status', again);
+    if (!again.offered) await answer('jarvis_ai_in_build', true);
+    assert.deepEqual([screen.hook().offered, screen.hook().unread, screen.hook().checking], [true, unread, false]);
+  }
+  assert.deepEqual([count('account_sign_in'), count('choose_ai'), screen.failed], [0, 0, []]);
+  // Read: the next press uses JARVIS AI.
+  void screen.hook().use();
+  await settle();
+  assert.equal(screen.hook().step, 'test');
+  screen.unmount();
+  pending.length = 0;
 });
 
 test('not offered: the option is not drawn, and asking anyway signs nobody in and chooses nothing', async () => {
@@ -201,7 +225,8 @@ test('a refusal chooses nothing, tells the wizard nothing and leaves the screen 
   assert.deepEqual([none.failed, none.during], [[NOT_AVAILABLE], ['sign-in']]);
   assert.deepEqual(warned.splice(0), [['JARVIS AI setup failed', NOT_AVAILABLE]], 'what failed can be found in a tester\'s report');
   await answer('jarvis_ai_status', NONE_FOR_ACCOUNT);
-  assert.equal(none.hook().offered, false, 'the option leaves with the offer; the line stays with the screen');
+  await answer('jarvis_ai_in_build', true);
+  assert.deepEqual([none.hook().offered, none.hook().unread], [true, true], 'the option stays, to be read again');
   none.unmount();
 
   // The test request is refused: no credit for this account (a new account on a day no more is handed out, too).
@@ -344,7 +369,7 @@ test('a sign-in that failed reads as not finished in the interface language, nev
     pending.length = 0;
   }
   // No JARVIS AI for the account that signed in is not a sign-in that failed.
-  assert.equal(setupFailureLine(NOT_AVAILABLE, zh, 'sign-in'), '這個帳戶目前未能使用 JARVIS AI。');
+  assert.equal(setupFailureLine(NOT_AVAILABLE, zh, 'sign-in'), '目前未能讀取 JARVIS AI 的狀態，請再試一次。');
 });
 
 test('a sign-in that ran out of time, found its ports taken or could not open a browser says which, and what to do', async () => {
@@ -463,8 +488,8 @@ test('a screen that was left reports nothing, and a sign-in it was waiting for i
 });
 
 test('every refusal has its line in both languages, and none sends a first-run user to Settings', () => {
-  assert.equal(setupFailureLine(NOT_AVAILABLE, en, 'sign-in'), 'JARVIS AI is not available for this account right now.');
-  assert.equal(setupFailureLine(NOT_AVAILABLE, zh, 'sign-in'), '這個帳戶目前未能使用 JARVIS AI。');
+  assert.equal(setupFailureLine(NOT_AVAILABLE, en, 'sign-in'), 'The status of JARVIS AI could not be read just now. Please try again.');
+  assert.equal(setupFailureLine(NOT_AVAILABLE, zh, 'sign-in'), '目前未能讀取 JARVIS AI 的狀態，請再試一次。');
   // Not finished, and ended by another control: the same line.
   for (const reason of ['not_signed_in', 'sign_in_cancelled']) {
     assert.equal(setupFailureLine(reason, en, 'sign-in'), 'Sign-in did not finish. Please try again.');
@@ -525,7 +550,7 @@ test('the option is drawn only when offered, once, above the services a key is b
   assert.ok(option.includes('<h3 id="choose-ai-jarvis-name">JARVIS AI</h3>'));
   // A button of its own, not one more radio of the key list.
   // Unavailable while an own key is tested; while its own work runs it is dimmed and keeps the keyboard focus.
-  assert.match(option, /<button ref=\{jarvisButton\} type="button" className="setup-primary" disabled=\{!!ownBusy\} aria-disabled=\{!!jarvis\.step \|\| jarvis\.checking \|\| undefined\} aria-describedby="choose-ai-jarvis-about" onClick=\{chooseJarvisAi\}>\{actionLabel\(jarvis\.signedIn, text\)\}<\/button>/);
+  assert.match(option, /<button ref=\{jarvisButton\} type="button" className="setup-primary" disabled=\{!!ownBusy\} aria-disabled=\{!!jarvis\.step \|\| jarvis\.checking \|\| undefined\} aria-describedby="choose-ai-jarvis-about" onClick=\{chooseJarvisAi\}>\{jarvis\.unread \? text\('Retry', '重試'\) : actionLabel\(jarvis\.signedIn, text\)\}<\/button>/);
   assert.doesNotMatch(option, /type="radio"/);
   assert.match(option, /<p className="setup-hint" role="note">\{disclosure\(text\)\}<\/p>/, 'what it sends where, in the service module\'s words');
   // Waiting for the browser can be given up; nothing else can.

@@ -84,9 +84,11 @@ export interface JarvisAiStatus {
   in_use: boolean;
   /** Null when the server has not reported it (signed out, offline). */
   credit: JarvisAiCredit | null;
+  /** Set by optionStatus alone: this build offers JARVIS AI, but the status could not be read just now. */
+  unread?: boolean;
 }
 
-/** signInAndUse rejects with this when JARVIS AI is not offered: by this build, or by the server for this account. */
+/** signInAndUse rejects with this when JARVIS AI is not offered: by this build, or by the server for this account, which then could not read it. */
 export const NOT_AVAILABLE = 'jarvis_ai_not_available';
 
 /**
@@ -123,6 +125,18 @@ export async function offered(): Promise<boolean> {
  */
 export async function inBuild(): Promise<boolean> {
   try { return await invoke<boolean>('jarvis_ai_in_build'); } catch { return false; }
+}
+
+/**
+ * The status for the screens that draw the JARVIS AI option (first-run setup
+ * and Settings > Your AI); never rejects. In a build that offers JARVIS AI,
+ * one that says "not offered" is a read that failed, here or on the server
+ * (GET /me then answers without JARVIS AI): `unread` is set, and the option
+ * stays on the screen and offers to read it again.
+ */
+export async function optionStatus(refresh = false): Promise<JarvisAiStatus> {
+  const now = await status(refresh).catch(() => NOT_OFFERED);
+  return now.offered || !(await inBuild()) ? now : { ...now, unread: true };
 }
 
 /**
@@ -180,7 +194,7 @@ export function signInCancelled(error: unknown): boolean {
  */
 export function refusalLine(error: unknown, text: Text): string | null {
   const reason = String(error);
-  if (reason === NOT_AVAILABLE) return text('JARVIS AI is not available for this account right now.', '這個帳戶目前未能使用 JARVIS AI。');
+  if (reason === NOT_AVAILABLE) return text('The status of JARVIS AI could not be read just now. Please try again.', '目前未能讀取 JARVIS AI 的狀態，請再試一次。');
   if (reason === NOT_SIGNED_IN) return text('Sign-in did not finish. Please try again.', '登入未完成，請再試一次。');
   if (reason === SIGN_IN_TIMED_OUT) return text('Sign-in ran out of time before you finished in the browser. If you created an account there, it was saved. Please sign in again.', '登入已逾時，未能及時在瀏覽器完成登入。如你剛才已建立帳戶，帳戶仍然有效，請再登入一次。');
   if (reason === SIGN_IN_PORTS_BUSY) return text('JARVIS could not start the sign-in: another program is using the ports it needs (47821 to 47823). Quit that program or restart your Mac, then sign in again.', '未能開始登入：另一個程式正在使用登入所需的連接埠（47821 至 47823）。請結束該程式或重新啟動 Mac，然後再登入。');
