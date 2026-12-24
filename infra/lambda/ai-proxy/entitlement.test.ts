@@ -497,12 +497,12 @@ test('an account that has had a grant of any kind and has none valid now is told
   const monthly = stored({ grantId: 'g0', type: 'complimentary_pro', validUntil: '2026-10-01T00:00:00Z', validFrom: '2026-09-01T00:00:00Z', createdAt: '2026-09-01T00:00:00Z' });
   const cases: [string, any[], string][] = [
     ['an expired trial', [expired], '2026-11-10T00:00:00.000Z'],
-    // A revoked grant keeps the validUntil it was written with.
-    ['a revoked trial', [revoked], '2026-12-31T00:00:00.000Z'],
+    // A revoked grant ended when it was revoked, not at the validUntil it was written with (still in the future here).
+    ['a revoked trial', [revoked], '2026-11-05T00:00:00.000Z'],
     ['an expired monthly grant', [monthly], '2026-10-01T00:00:00.000Z'],
     // The newest grant is the one created last, whatever order the rows come in.
-    ['several, newest last', [monthly, expired, revoked], '2026-12-31T00:00:00.000Z'],
-    ['several, newest first', [revoked, monthly, expired], '2026-12-31T00:00:00.000Z'],
+    ['several, newest last', [monthly, expired, revoked], '2026-11-05T00:00:00.000Z'],
+    ['several, newest first', [revoked, monthly, expired], '2026-11-05T00:00:00.000Z'],
   ];
   for (const [label, grants, endedAt] of cases) {
     const plan = resolvePlan(undefined, grants, TRIALS_ON, now);

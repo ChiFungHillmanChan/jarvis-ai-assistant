@@ -262,8 +262,8 @@ test('an expired or revoked trial is reported as no access and is never replaced
     reset([row], true);
     const body = await me();
     assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state], [false, 'none']);
-    // Told as a trial that ended, with the end the grant row was written with.
-    assert.deepEqual([body.jarvisAi.detail, body.jarvisAi.trialEndedAt], ['trial_ended', row.validUntil]);
+    // Told as a trial that ended: at the end the grant row was written with, or when it was revoked (never the year 2999).
+    assert.deepEqual([body.jarvisAi.detail, body.jarvisAi.trialEndedAt], ['trial_ended', 'revokedAt' in row ? row.revokedAt : row.validUntil]);
     assert.equal(grantPuts.length, 0);
   }
 });

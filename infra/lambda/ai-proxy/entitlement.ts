@@ -217,15 +217,18 @@ export type NoAccess = { detail: 'trial_daily_limit' } | { detail: 'trial_ended'
  * What to tell a user whose plan is `none`, or null when there is nothing to add (any other plan included).
  * `trial_daily_limit`: no grant ever, and the automatic trial was refused in this very request because the day's
  * limit is reached (`dailyLimit`: ensureTrial said so through TrialIo.dailyLimit). `trial_ended`: the account has
- * had a grant of some kind (expired and revoked ones included) and none is valid now; `trialEndedAt` is the
- * validUntil of the newest of them, left out when the row holds no readable time.
+ * had a grant of some kind (expired and revoked ones included) and none is valid now; `trialEndedAt` is when the
+ * newest of them ended (its validUntil, or the time it was revoked when that came first), left out when the row
+ * holds no readable time.
  */
 export function noAccess(plan: Plan, grants: Grant[], dailyLimit: boolean): NoAccess | null {
   if (plan.state !== 'none') return null;
   if (dailyLimit) return { detail: 'trial_daily_limit' };
   if (grants.length === 0) return null;
   const newest = grants.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
-  const endedAt = Date.parse(newest.validUntil);
+  const until = Date.parse(newest.validUntil);
+  const revoked = Date.parse(newest.revokedAt ?? '');
+  const endedAt = revoked < until ? revoked : until;
   return { detail: 'trial_ended', ...(Number.isNaN(endedAt) ? {} : { trialEndedAt: new Date(endedAt).toISOString() }) };
 }
 
