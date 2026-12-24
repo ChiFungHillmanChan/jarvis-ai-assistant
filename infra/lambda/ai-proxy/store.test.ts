@@ -442,6 +442,33 @@ test('a direct provider that sends no answer is given up after 25 seconds and is
   }
 });
 
+test('a stored config row that fails validation pauses the service and is logged as config_invalid at every read of it, not once per container', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: AT.getTime() });
+  const db = createFakeDynamo({ config: { key: ['config'] } });
+  // A multiplier below 100% would sell below cost: parseConfig refuses the row.
+  db.seed('config', { config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, multiplierBps: 5_000 }) });
+  const { deps } = wired(t, db);
+  const log = t.mock.method(console, 'log', () => {});
+  const lines = () => log.mock.calls.map(call => call.arguments[0]);
+
+  assert.equal((await deps.loadConfig()).globalPause, true);
+  assert.deepEqual(lines(), ['{"event":"config_invalid"}']);
+  // Inside the 30 seconds the row is not read again, so nothing more is logged.
+  await deps.loadConfig();
+  assert.equal(lines().length, 1);
+  // Each later read that still finds the row invalid says so: the metric keeps counting while the fault lasts.
+  for (const count of [2, 3]) {
+    t.mock.timers.tick(30_001);
+    assert.equal((await deps.loadConfig()).globalPause, true);
+    assert.deepEqual(lines(), Array(count).fill('{"event":"config_invalid"}'));
+  }
+  // The row is repaired: the pause ends and no further line is written.
+  db.seed('config', { config: 'current', body: JSON.stringify(DEFAULT_CONFIG) });
+  t.mock.timers.tick(30_001);
+  assert.equal((await deps.loadConfig()).globalPause, false);
+  assert.equal(lines().length, 3);
+});
+
 test('the proxy reads its own env ceiling when no config row is stored', async (t) => {
   for (const [env, cap] of [['prod', 20_000_000], ['dev', 5_000_000], ['sandbox', 10_000_000]] as [string, number][]) {
     const db = createFakeDynamo({ config: { key: ['config'] } });

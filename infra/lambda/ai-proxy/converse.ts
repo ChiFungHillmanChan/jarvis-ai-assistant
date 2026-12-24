@@ -146,6 +146,7 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
   const entry: RequestLog = {
     userHash: userHash(caller.userId), workload: null, modelId: null, status: 'ok', code: null,
     inputTokens: 0, outputTokens: 0, billedMicros: 0, latencyMs: 0, meterFailed: false,
+    requestId: null, appVersion: caller.appVersion,
   };
   let streaming = false;
 
@@ -198,6 +199,7 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
     const request = parseRequest(raw);
     if (!request) return refuse('bad_request', {}, 'error');
     entry.workload = request.workload;
+    entry.requestId = request.requestId;
 
     const [{ meta, grants: stored }, config, credit, override] = await Promise.all([
       deps.loadUser(caller.userId), deps.loadConfig(), deps.credits.load(caller.userId), deps.loadOverride(caller.userId).catch(() => null),

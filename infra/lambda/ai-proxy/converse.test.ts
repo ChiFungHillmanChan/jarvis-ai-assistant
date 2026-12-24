@@ -6,7 +6,7 @@ import { loadTs } from '../../test-support/load-ts.cjs';
 const { DEFAULT_CONFIG, CATALOG } = loadTs('lambda/ai-proxy/config.ts');
 const { converse, ERROR_STATUS, RATE_PER_MINUTE, MAX_IN_FLIGHT, DAILY_ALERT_MICROS, KEEP_ALIVE_MS } = loadTs('lambda/ai-proxy/converse.ts');
 const { EMPTY_STATE } = loadTs('lambda/ai-proxy/credits.ts');
-const { userHash, writeLog, writeTrialLog, writeDailyAlarmMetric, writeGlobalCeilingMetric } = loadTs('lambda/ai-proxy/log.ts');
+const { userHash, writeLog, writeEdgeLog, writeTrialLog, writeDailyAlarmMetric, writeGlobalCeilingMetric } = loadTs('lambda/ai-proxy/log.ts');
 
 const now = new Date('2026-11-15T04:00:00Z');
 // A monthly grant by default; trial grants are counted over their whole life and are covered separately below.
@@ -111,7 +111,26 @@ test('a granted user streams and is metered from Bedrock usage', async () => {
   assert.equal(ts, now.toISOString());
   assert.equal(calls.released, 1);
   assert.equal(calls.logs.length, 1);
-  assert.deepEqual({ ...calls.logs[0], latencyMs: 0 }, { userHash: userHash('u1'), workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', status: 'ok', code: null, inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, latencyMs: 0, meterFailed: false });
+  assert.deepEqual({ ...calls.logs[0], latencyMs: 0 }, { userHash: userHash('u1'), workload: 'chat', modelId: 'qwen.qwen3-32b-v1:0', status: 'ok', code: null, inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, latencyMs: 0, meterFailed: false, requestId: ID, appVersion: '0.6.0' });
+});
+
+test('the log line names the request and the app version, null where there is none, and has no optional key that does not apply', async () => {
+  const ALWAYS = ['userHash', 'workload', 'modelId', 'status', 'code', 'inputTokens', 'outputTokens', 'billedMicros', 'latencyMs', 'meterFailed', 'requestId', 'appVersion'];
+  const runs: [string, Record<string, any>, string, any, [string, string | null, string | null]][] = [
+    ['served', {}, body(), caller, ['ok', ID, '0.6.0']],
+    ['no version header', {}, body(), { ...caller, appVersion: null }, ['ok', ID, null]],
+    ['refused', { loadUser: async () => ({ meta: { aiSuspended: true }, grants: [] }) }, body(), caller, ['denied', ID, '0.6.0']],
+    ['no model opens', { openStream: async () => { throw named('ThrottlingException'); } }, body(), caller, ['error', ID, '0.6.0']],
+    // A body that cannot be read has no request id to name.
+    ['bad body', {}, '{not json', caller, ['error', null, '0.6.0']],
+    ['unexpected failure', { loadUser: async () => { throw new Error('boom'); } }, body(), caller, ['error', ID, '0.6.0']],
+  ];
+  for (const [label, over, raw, who, expected] of runs) {
+    const { deps, calls } = fakeDeps(over);
+    await converse(deps, who, raw, fakeSink().sink);
+    assert.deepEqual(Object.keys(calls.logs[0]), ALWAYS, label);
+    assert.deepEqual([calls.logs[0].status, calls.logs[0].requestId, calls.logs[0].appVersion], expected, label);
+  }
 });
 
 test('denials return their status and never call Bedrock', async () => {
@@ -610,9 +629,11 @@ test('the log module emits only closed shapes', (t) => {
   assert.match(userHash('u1'), /^[0-9a-f]{16}$/);
   assert.notEqual(userHash('u1'), userHash('u2'));
 
-  const entry = { userHash: userHash('u1'), workload: 'chat', modelId: 'm', status: 'ok', code: null, inputTokens: 1, outputTokens: 2, billedMicros: 3, latencyMs: 4, meterFailed: false };
+  const entry = { userHash: userHash('u1'), workload: 'chat', modelId: 'm', status: 'ok', code: null, inputTokens: 1, outputTokens: 2, billedMicros: 3, latencyMs: 4, meterFailed: false, requestId: ID, appVersion: null };
   writeLog(entry);
   assert.deepEqual(JSON.parse(log.mock.calls[0].arguments[0]), { event: 'converse', ...entry });
+  // The optional keys are absent when they do not apply: never null.
+  assert.ok(!/detail|fallback/.test(log.mock.calls[0].arguments[0]));
 
   writeDailyAlarmMetric('abc123', 'prod');
   const emf = JSON.parse(log.mock.calls[1].arguments[0]);
@@ -637,6 +658,14 @@ test('the log module emits only closed shapes', (t) => {
   assert.deepEqual(Object.keys(ceiling).sort(), ['Env', 'GlobalDailyCeilingReached', '_aws']);
   assert.equal(ceiling.Env, 'sandbox');
   assert.equal(ceiling.GlobalDailyCeilingReached, 1);
+
+  // The optional keys of the request line are written when they apply.
+  const optional = { ...entry, detail: 'deadline', fallbackFrom: 'gpt-6-luna', fallbackReason: '401' };
+  writeLog(optional);
+  assert.deepEqual(JSON.parse(log.mock.calls.at(-1)!.arguments[0]), { event: 'converse', ...optional });
+  // A request that ended before converse ran: its code and nothing else.
+  writeEdgeLog('not_found');
+  assert.equal(log.mock.calls.at(-1)!.arguments[0], '{"event":"edge","code":"not_found"}');
 });
 
 // ---- automatic trial ----

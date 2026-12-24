@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { Workload } from './config';
 
-/** The only shape ever logged for a request. No prompt, reply, tool data or error text can appear in it. */
+/**
+ * The line logged for every request that reaches converse, one per request. No prompt, reply, tool data or error
+ * text can appear in it. It is not the only line of the log group: a request that ends before converse runs leaves
+ * an edge line (writeEdgeLog), and the proxy also writes `jwks_unavailable`, `config_invalid`, the trial lines
+ * (TrialLog) and the metric lines below. Every one of them is a closed shape of codes, ids, counts and amounts.
+ */
 export interface RequestLog {
   userHash: string;
   workload: Workload | null;
@@ -13,8 +18,20 @@ export interface RequestLog {
   billedMicros: number;
   latencyMs: number;
   meterFailed: boolean;
-  /** Present only when it applies. `deadline`: the request was ended ahead of the Lambda limit (see converse). */
-  detail?: 'deadline';
+  /** The request id the app sent (a UUID); null when the body could not be read. */
+  requestId: string | null;
+  /** The app's version label, as the usage row keeps it; null when the app sent none. */
+  appVersion: string | null;
+  // The three keys below are present only when they apply: the key is left out, never null.
+  /**
+   * Why, beside `code`. `trial_ended` and `trial_daily_limit` go with `not_entitled`; `deadline`: the request was
+   * ended ahead of the Lambda limit (see converse).
+   */
+  detail?: 'trial_ended' | 'trial_daily_limit' | 'deadline';
+  /** The first model that failed to open, when a later one served the request. */
+  fallbackFrom?: string;
+  /** Why it failed: the error's HTTP status when it has one, else its name. Never its message. */
+  fallbackReason?: string;
 }
 
 export function userHash(userId: string): string {
@@ -23,6 +40,11 @@ export function userHash(userId: string): string {
 
 export function writeLog(entry: RequestLog): void {
   console.log(JSON.stringify({ event: 'converse', ...entry }));
+}
+
+/** A request that ended before converse ran: a path that is not served, a bad token, or a failure nothing else answered. The code only. */
+export function writeEdgeLog(code: 'unauthenticated' | 'not_found' | 'internal_error'): void {
+  console.log(JSON.stringify({ event: 'edge', code }));
 }
 
 /** The only shapes logged about automatic trials: which event, a hash of the user id and the Hong Kong day. */

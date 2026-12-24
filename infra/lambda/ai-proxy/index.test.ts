@@ -126,6 +126,39 @@ test('a bad token stays a 401', async () => {
   verifyImpl = async () => ({ sub: 'u1' });
 });
 
+test('a request that ends before converse runs leaves one edge line holding its code and nothing else', async (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  /** Runs one request and returns its response and the lines it logged. */
+  const run = async (request: any) => {
+    responses.length = 0; callers.length = 0; log.mock.resetCalls();
+    await handler(request, {}, context);
+    assert.equal(responses.length, 1);
+    return { status: responses[0].status, body: JSON.parse(responses[0].body), lines: log.mock.calls.map(call => call.arguments[0]), reached: callers.length };
+  };
+  try {
+    // 404: any other path or method.
+    for (const request of [{ ...event(), rawPath: '/v1/other' }, { ...event(), requestContext: { http: { method: 'GET' } } }]) {
+      assert.deepEqual(await run(request), { status: 404, body: { error: 'not_found' }, lines: ['{"event":"edge","code":"not_found"}'], reached: 0 });
+    }
+    // 401: a missing or bad token.
+    verifyImpl = async () => { throw new jwtErrors.JwtExpiredError('expired', 0); };
+    assert.deepEqual(await run(event()), { status: 401, body: { error: 'unauthenticated' }, lines: ['{"event":"edge","code":"unauthenticated"}'], reached: 0 });
+    // Signing keys that cannot be fetched keep their own line and get no edge line.
+    verifyImpl = async () => { throw new jwtErrors.JwksNotAvailableInCacheError('JWKS not yet available in cache'); };
+    assert.deepEqual(await run(event()), { status: 503, body: { error: 'upstream_error' }, lines: ['{"event":"jwks_unavailable"}'], reached: 0 });
+    // 500: a failure nothing else answered. The error text (here a secret) is not logged.
+    verifyImpl = async () => ({ sub: 'u1', username: 'google_123' });
+    script = () => { throw new Error('SECRET-FAILURE'); };
+    assert.deepEqual(await run(event()), { status: 500, body: { error: 'upstream_error' }, lines: ['{"event":"edge","code":"internal_error"}'], reached: 1 });
+    // A request that converse answered has its own converse line: the handler adds none.
+    script = (sink) => { sink.fail(402, { error: 'not_entitled' }); };
+    assert.deepEqual(await run(event()), { status: 402, body: { error: 'not_entitled' }, lines: [], reached: 1 });
+  } finally {
+    script = null;
+    verifyImpl = async () => ({ sub: 'u1', username: 'google_123' });
+  }
+});
+
 test('a keep-alive is the SSE comment line ": keep-alive" and a blank line, written only while the stream is open', async (t) => {
   const printed: unknown[][] = [];
   for (const method of ['log', 'info', 'warn', 'error'] as const) t.mock.method(console, method, (...args: unknown[]) => { printed.push(args); });

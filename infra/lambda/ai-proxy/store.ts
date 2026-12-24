@@ -263,13 +263,11 @@ export function createDeps(env: Record<string, string | undefined>, sleep = (ms:
   const cognito = new CognitoIdentityProviderClient({});
 
   const bedrock = new Map<string, BedrockRuntimeClient>();
-  let configWarned = false;
   const config = cachedConfig(async () => {
     const out = await ddb.send(new GetCommand({ TableName: configTable, Key: { config: 'current' } }));
-    if (effectiveConfig(out.Item).invalid && !configWarned) {
-      configWarned = true;
-      console.log(JSON.stringify({ event: 'config_invalid' }));
-    }
+    // Written at every read that finds the row invalid (at most one per 30 seconds per container), so the metric
+    // on this line keeps counting for as long as the service is paused by a bad row.
+    if (effectiveConfig(out.Item).invalid) console.log(JSON.stringify({ event: 'config_invalid' }));
     return out.Item;
   }, Date.now, undefined, env.ENV);
   const overrides = cachedOverrides(async () => (await ddb.send(new GetCommand({ TableName: configTable, Key: { config: OVERRIDES_KEY } }))).Item, Date.now);
