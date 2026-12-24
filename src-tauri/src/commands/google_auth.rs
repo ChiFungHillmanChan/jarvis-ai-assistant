@@ -808,6 +808,25 @@ mod tests {
         assert_eq!(reconnect_target(&ConnectPlan::Fresh, false, record()), None, "a first connect may choose any account");
     }
 
+    /// The bug: Reconnect answered "Already connected" for up to an hour after
+    /// Google withdrew the connection, because the cached token's hour was not
+    /// over. It must sign the main account in again, and Settings must offer
+    /// the same.
+    #[tokio::test]
+    async fn reconnect_signs_in_again_although_the_refused_token_had_time_left() {
+        let auth = GoogleAuth::signed_in_for_tests(&[CALENDAR_EVENTS_SCOPE]);
+        assert_eq!(super::main_state(&auth).await, "connected");
+        auth.refuse_for_tests();
+
+        // As `google_connect(false)` decides.
+        let plan = connect_plan(auth.is_linked(), false);
+        assert_eq!(plan, ConnectPlan::Reuse);
+        let dead = auth.ensure_access_token().await.is_err();
+        assert!(dead, "a live grant would be answered with ALREADY_CONNECTED");
+        assert_eq!(reconnect_target(&plan, dead, Some("me@example.com".to_string())).as_deref(), Some("me@example.com"));
+        assert_eq!(super::main_state(&auth).await, "reconnect");
+    }
+
     /// Another account chosen in the browser must not become the main
     /// account: the dead grant stays as it was, and what was just granted is
     /// revoked unless a Mail mailbox still uses that account.
