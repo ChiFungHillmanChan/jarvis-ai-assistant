@@ -23,11 +23,35 @@ NOTARYTOOL_PROFILE="${NOTARYTOOL_PROFILE:-jarvis-notarytool}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${REPO_ROOT}"
 
+# A clean tree is not enough. A checkout that is behind origin/main, holds a
+# commit origin/main does not have, or sits on another branch would sign code
+# CI never tested under the new version number, and then tag it. Release only
+# the commit origin/main points at right now. The release commit this script
+# makes at its end goes onto the current branch, so that has to be main.
+require_origin_main() {
+  local branch
+  branch="$(git rev-parse --abbrev-ref HEAD)"
+  if [ "${branch}" != "main" ]; then
+    echo "Refused: a release is made from branch main, and this checkout is on ${branch}. Nothing was built."
+    exit 1
+  fi
+  if ! git fetch --quiet origin main; then
+    echo "Refused: origin/main could not be fetched, so this checkout cannot be compared with it. Nothing was built."
+    exit 1
+  fi
+  if [ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ]; then
+    echo "Refused: HEAD ($(git rev-parse --short HEAD)) is not the tip of origin/main ($(git rev-parse --short FETCH_HEAD))."
+    echo "         Bring main to exactly origin/main first: pull, or merge your commits through a pull request. Nothing was built."
+    exit 1
+  fi
+}
+
 # This script ends by committing the version bump and tagging the release
 # (see step after the reachability gate below). A dirty tree at that point
 # would either mix unrelated changes into the release commit or make the
 # commit itself fail confusingly, so refuse to start.
 [ -z "$(git status --porcelain)" ] || { echo "commit or stash first"; exit 1; }
+require_origin_main
 
 # Source .env so option_env! macros (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
 # JARVIS_PAYMENT_API, public Cognito settings and JARVIS_AI_PROXY_URL) get baked into the release binary at compile time. dotenvy
@@ -132,19 +156,30 @@ else
   echo "==> Free build: account sign-in and checkout are left out"
 fi
 
-echo "==> 0/10 Running the test suite (same command CI runs)"
+echo "==> 0/10 Running the checks CI runs"
 # release.sh builds from the local working tree, so CI green on the last push
-# says nothing about what is about to be signed and notarized. Run the suite
-# here, before anything is built, uploaded or published. `npm test` is
-# `cargo test --manifest-path src-tauri/Cargo.toml` (package.json) — the same
-# command .github/workflows/ci.yml runs. Explicit `if !` rather than relying on
-# `set -e`: this must abort, and it must say why.
-if ! npm test; then
-  echo ""
-  echo "TESTS FAILED — release aborted. Nothing was built, signed, uploaded or published."
-  echo "Fix the suite (npm test) and re-run this script."
-  exit 1
-fi
+# says nothing about what is about to be signed and notarized. Run the checks
+# .github/workflows/ci.yml blocks on, in its order, before anything is built,
+# uploaded or published: the frontend type-check and build, the frontend tests
+# (the paywall gate and the update toast among them), the Rust suite (`npm
+# test` is `cargo test --manifest-path src-tauri/Cargo.toml`, see package.json)
+# and the large futures guard. Explicit `if !` rather than relying on `set -e`:
+# a failure must abort, and it must say why.
+release_check() {
+  local label="$1"
+  shift
+  echo "--- ${label}: $*"
+  if ! "$@"; then
+    echo ""
+    echo "CHECK FAILED (${label}) — release aborted. Nothing was built, signed, uploaded or published."
+    echo "Fix it (run: $*) and re-run this script."
+    exit 1
+  fi
+}
+release_check "frontend build" npm run build
+release_check "frontend tests" npm run test:frontend
+release_check "Rust tests" npm test
+release_check "large futures guard" cargo clippy --manifest-path src-tauri/Cargo.toml -- -D unknown-lints -A clippy::all -D clippy::large_futures
 
 echo "==> 1/10 Bumping version to ${VERSION}"
 node -e 'const fs=require("fs"); const p=JSON.parse(fs.readFileSync("package.json")); p.version=process.argv[1]; fs.writeFileSync("package.json", JSON.stringify(p,null,2)+"\n");' "${VERSION}"
