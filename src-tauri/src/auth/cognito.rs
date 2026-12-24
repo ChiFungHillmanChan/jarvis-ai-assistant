@@ -1666,7 +1666,7 @@ mod tests {
     /// told to sign in again.
     #[test]
     fn a_keychain_read_that_failed_is_not_a_sign_out() {
-        let missing = KeychainStore::get("com.jarvis.account.never-saved", KEYCHAIN_ACCOUNT).unwrap_err();
+        let missing = KeychainStore::get("com.jarvis.test.account.never-saved", KEYCHAIN_ACCOUNT).unwrap_err();
         assert_eq!(refresh_token_unread(missing), AccountError::NotSignedIn);
         for failed in ["keychain get: User interaction is not allowed.", "keychain get: The user name or passphrase you entered is not correct.", "utf8: invalid utf-8 sequence of 1 bytes from index 0"] {
             assert_eq!(refresh_token_unread(failed.to_string()), AccountError::Failed(failed.to_string()), "{failed}");
