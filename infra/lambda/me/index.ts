@@ -5,7 +5,7 @@ import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCom
 import { clientInfo, meBody } from './body';
 import { readTrialDays, trialDaysFor } from '../stripe-checkout/trial';
 import { effectiveConfig } from '../ai-proxy/config';
-import { autoTrialPut, autoTrialSlotUpdate, ensureTrial, jarvisAiStatus, resolvePlan } from '../ai-proxy/entitlement';
+import { autoTrialPut, autoTrialSlotUpdate, ensureTrial, jarvisAiStatus, noAccess, resolvePlan } from '../ai-proxy/entitlement';
 import type { Grant, GrantItem } from '../ai-proxy/entitlement';
 import { creditDb } from '../ai-proxy/credit-db';
 import { loadState, readNotices } from '../ai-proxy/credit-store';
@@ -107,11 +107,14 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
     if (!reads) throw new Error('ai reads failed');
     const [stored, configRow] = reads;
     const { config } = effectiveConfig(configRow.Item);
+    /** True when this call's automatic trial was refused because the day's limit is reached. */
+    let trialDayFull = false;
     // Only where the stack runs the AI proxy: elsewhere a trial would run out before anyone could use it.
     const grants = process.env.AI_AUTO_TRIAL === 'on'
       ? await ensureTrial(sub, row.Item, stored, config, now, {
         reload: () => grantsFor(sub, true), reserve: (day, max) => reserveTrial(sub, day, max), create: createTrial,
         eligible: () => onWaitlist(process.env.WAITLIST_TABLE, { email: async () => email, has: onWaitlistTable }),
+        dailyLimit: () => { trialDayFull = true; },
       })
       : stored;
     // The period key comes only from resolvePlan, so /me and the proxy always count the same month.
@@ -124,7 +127,7 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
       readNotices(credits, sub, MAX_NOTICES_SHOWN),
     ]);
     const used = plan.periodKey ? ((period.Item?.billedMicros as number | undefined) ?? 0) : 0;
-    jarvisAi = jarvisAiWithCredit(jarvisAiStatus(plan, used, config.globalPause, row.Item), plan, credit, period.Item, notices, config, now);
+    jarvisAi = jarvisAiWithCredit(jarvisAiStatus(plan, used, config.globalPause, row.Item), plan, credit, period.Item, notices, config, now, noAccess(plan, grants, trialDayFull));
   } catch {
     console.log(JSON.stringify({ event: 'me_ai_unavailable' }));
   }

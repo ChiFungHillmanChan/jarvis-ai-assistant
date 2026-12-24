@@ -229,6 +229,8 @@ test('when the day\'s automatic trials are all given, /me reports no access and 
   const log = t.mock.method(console, 'log', () => {});
   const body = await me();
   assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state], [false, 'none']);
+  // The app is told why, so it can say "come back tomorrow" and not "no access".
+  assert.deepEqual([body.jarvisAi.detail, 'trialEndedAt' in body.jarvisAi], ['trial_daily_limit', false]);
   assert.equal(dayUpdates.length, 1);
   assert.deepEqual([grantPuts.length, grantRows.length], [0, 0]);
   const lines = log.mock.calls.map(c => JSON.parse(c.arguments[0]));
@@ -258,8 +260,40 @@ test('an expired or revoked trial is reported as no access and is never replaced
     reset([row], true);
     const body = await me();
     assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state], [false, 'none']);
+    // Told as a trial that ended, with the end the grant row was written with.
+    assert.deepEqual([body.jarvisAi.detail, body.jarvisAi.trialEndedAt], ['trial_ended', row.validUntil]);
     assert.equal(grantPuts.length, 0);
   }
+});
+
+test('`detail` and `trialEndedAt` are in jarvisAi only while its state is none and not entitled: the keys are left out otherwise, never null', async () => {
+  const old = { userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-01-01T00:00:00.000Z', validUntil: '2026-01-31T00:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z', createdBy: 'auto-trial' };
+  const without = (jarvisAi: any) => assert.ok(!('detail' in jarvisAi) && !('trialEndedAt' in jarvisAi), JSON.stringify([jarvisAi.state, jarvisAi.detail, jarvisAi.trialEndedAt]));
+  // Never had a grant, and no trial was refused for the day's limit: nothing to add.
+  reset([], false);
+  let { jarvisAi } = await me();
+  assert.deepEqual([jarvisAi.entitled, jarvisAi.state], [false, 'none']);
+  without(jarvisAi);
+  // A valid grant.
+  reset([G1], true);
+  without((await me()).jarvisAi);
+  // The trial ended, but top-up credit, a debt or a dispute decides the state shown.
+  const cases: [any[], string, boolean][] = [
+    [[account(), lotRow('cs_a', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z')], 'topup', true],
+    [[account({ debtMicros: 5 })], 'debt', false],
+    [[account({ disputes: ['dp_1'] })], 'suspended', false],
+  ];
+  for (const [rows, state, entitled] of cases) {
+    reset([old], true);
+    creditRows = rows;
+    ({ jarvisAi } = await me());
+    assert.deepEqual([jarvisAi.state, jarvisAi.entitled], [state, entitled]);
+    without(jarvisAi);
+  }
+  // With none of those, the same account is told its trial ended.
+  reset([old], true);
+  ({ jarvisAi } = await me());
+  assert.deepEqual([jarvisAi.state, jarvisAi.entitled, jarvisAi.detail, jarvisAi.trialEndedAt], ['none', false, 'trial_ended', '2026-01-31T00:00:00.000Z']);
 });
 
 test('where the stack has not switched automatic trials on, /me never writes a grant', async () => {
@@ -372,12 +406,15 @@ test('the README lists every field of jarvisAi that GET /me returns, and no othe
   const { NOTICE_KINDS } = loadTs('lambda/ai-proxy/credits.ts');
   const notice = (kind: string, i: number) => ({ pk: 'user#u1', sk: `n#2026-11-0${i + 1}T00:00:00.000Z#${kind}#x${i}`, kind, at: `2026-11-0${i + 1}T00:00:00.000Z`, ref: `x${i}`, lotId: 'cs_a', hkdCents: 100, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
   const fields = (jarvisAi: any) => paths(jarvisAi, { usage_by_feature: '<feature>' });
+  // `detail` and `trialEndedAt` are returned only while the state is `none` (tested above), which none of the
+  // responses below is: the README may list the two, and every other field it lists must be in every response.
+  const always = documented('me').filter((name: string) => name !== 'detail' && name !== 'trialEndedAt');
   // A user with only top-up credit, with a lot and one notice of every kind.
   reset([]);
   creditRows = [account(), lotRow('cs_a', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z'), ...NOTICE_KINDS.map(notice)];
   periodRow = { billedMicros: 0, billed_chat: 5, requests_chat: 1 };
   const topupOnly = (await me()).jarvisAi;
-  assert.deepEqual(fields(topupOnly), documented('me'));
+  assert.deepEqual(fields(topupOnly), always);
   assert.deepEqual(topupOnly.notices.map((n: any) => n.kind).sort(), [...NOTICE_KINDS].sort());
   assert.deepEqual(topupOnly.notices.map((n: any) => n.kind).sort(), documented('notice-kinds'));
   assert.deepEqual(Object.keys(topupOnly.usage_by_feature).sort(), ['chat', 'mail_analysis', 'mail_sort', 'voice']);
@@ -385,7 +422,7 @@ test('the README lists every field of jarvisAi that GET /me returns, and no othe
   for (const over of [{}, { debtMicros: 5 }, { disputes: ['dp_1'] }]) {
     reset();
     creditRows = [account(over), lotRow('cs_a', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z'), notice('refund', 0)];
-    assert.deepEqual(fields((await me()).jarvisAi), documented('me'), JSON.stringify(over));
+    assert.deepEqual(fields((await me()).jarvisAi), always, JSON.stringify(over));
   }
 });
 

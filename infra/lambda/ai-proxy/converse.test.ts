@@ -148,10 +148,13 @@ test('denials return their status and never call Bedrock', async () => {
       [{ loadUser: async () => ({ meta, grants: [] }), loadConfig: async () => NO_TRIALS }, 402, { error: 'not_entitled' }] as [Record<string, any>, number, Record<string, unknown>]),
     // A Pro subscriber whose HK$50 is used up, with no top-up credit, is stopped: nothing is billed past the allowance.
     [{ loadUser: async () => ({ meta: PRO, grants: [] }), periodUsed: async () => 6_410_256 }, 402, { error: 'cap_reached', capMicros: 6_410_256, periodEndsAt: PRO.periodEndsAt }],
-    // A trial that is used up or has expired is refused, and no second trial is written.
+    // A trial that is used up or has expired is refused, and no second trial is written. One that has ended says so.
     [{ loadUser: async () => ({ meta: undefined, grants: [TRIAL] }), periodUsed: async () => 1_000_000 }, 402, { error: 'trial_credit_used' }],
-    [{ loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, validUntil: '2026-11-15T04:00:00.000Z' }] }) }, 402, { error: 'not_entitled' }],
-    [{ loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, revokedAt: '2026-11-10T00:00:00.000Z' }] }) }, 402, { error: 'not_entitled' }],
+    [{ loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, validUntil: '2026-11-15T04:00:00.000Z' }] }) }, 402, { error: 'not_entitled', detail: 'trial_ended' }],
+    [{ loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, revokedAt: '2026-11-10T00:00:00.000Z' }] }) }, 402, { error: 'not_entitled', detail: 'trial_ended' }],
+    // An expired monthly grant, and a subscription that lapsed after a trial: a grant of some kind, none valid now.
+    [{ loadUser: async () => ({ meta: undefined, grants: [grant({ validUntil: '2026-11-10T00:00:00Z' })] }) }, 402, { error: 'not_entitled', detail: 'trial_ended' }],
+    [{ loadUser: async () => ({ meta: { tier: 'free', subscriptionStatus: 'canceled' }, grants: [{ ...TRIAL, validUntil: '2026-11-10T00:00:00.000Z' }] }) }, 402, { error: 'not_entitled', detail: 'trial_ended' }],
     // A suspended or paused new user is refused without a trial being written.
     [{ loadUser: async () => ({ meta: { aiSuspended: true }, grants: [] }) }, 403, { error: 'suspended' }],
     [{ loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => ({ ...DEFAULT_CONFIG, globalPause: true }) }, 402, { error: 'not_entitled' }],
@@ -170,6 +173,8 @@ test('denials return their status and never call Bedrock', async () => {
     assert.equal(calls.logs.length, 1);
     assert.equal(calls.logs[0].status, 'denied');
     assert.equal(calls.logs[0].code, expected.error);
+    // The log line says the same as the body: the detail when there is one, no key otherwise.
+    assert.deepEqual(['detail' in calls.logs[0], calls.logs[0].detail], ['detail' in expected, expected.detail]);
   }
 });
 
@@ -809,13 +814,34 @@ test('a trial user is still stopped by the global daily ceiling and by the kill 
   assert.equal(killed.calls.meter.length, 0);
 });
 
-test('when the day\'s automatic trials are all given, a new user is answered 402 not_entitled: no trial row, no model call', async () => {
+test('when the day\'s automatic trials are all given, a new user is answered 402 not_entitled with the detail trial_daily_limit: no trial row, no model call', async () => {
   const { deps, calls } = fakeDeps({ ...NEW_USER, reserveTrial: async (...args: any[]) => { calls.reserved.push(args); return false; } }); const { out, sink } = fakeSink();
   await converse(deps, caller, body(), sink);
-  assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled' }]);
+  assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled', detail: 'trial_daily_limit' }]);
   assert.deepEqual(calls.reserved, [['u1', '2026-11-15', 5]]);
   assert.deepEqual([calls.trials.length, calls.opened.length, calls.meter.length], [0, 0, 0]);
-  assert.deepEqual(calls.logs.map((l: any) => [l.status, l.code]), [['denied', 'not_entitled']]);
+  assert.deepEqual(calls.logs.map((l: any) => [l.status, l.code, l.detail]), [['denied', 'not_entitled', 'trial_daily_limit']]);
+});
+
+test('the detail goes only with not_entitled: a user whose trial ended and who has top-up credit is refused or served on the credit alone', async () => {
+  const ended = { loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, validUntil: '2026-11-10T00:00:00.000Z' }] }), loadConfig: async () => NO_TRIALS, periodUsed: async () => 0 };
+  // Credit below the request's maximum: the refusal is about the credit.
+  const short = creditFixture([['cs_a', 100, '2026-11-01T00:00:00.000Z']]);
+  const refused = fakeDeps({ ...ended, credits: short.credits }); const r = fakeSink();
+  await converse(refused.deps, caller, body(), r.sink);
+  assert.deepEqual([r.out.status, r.out.body], [402, { error: 'insufficient_credit', balanceMicros: 100, requiredMicros: MAX_COST }]);
+  assert.ok(!('detail' in refused.calls.logs[0]));
+  // Enough credit: served, and nothing about the ended trial is logged.
+  const funded = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  const served = fakeDeps({ ...ended, credits: funded.credits }); const s = fakeSink();
+  await converse(served.deps, caller, body(), s.sink);
+  assert.equal(s.out.events.at(-1).type, 'done');
+  assert.deepEqual([served.calls.logs[0].status, 'detail' in served.calls.logs[0]], ['ok', false]);
+  // A debt is answered as a debt, whatever happened to the trial.
+  const owing = creditFixture([], { debtMicros: 5 });
+  const debt = fakeDeps({ ...ended, credits: owing.credits }); const d = fakeSink();
+  await converse(debt.deps, caller, body(), d.sink);
+  assert.deepEqual(d.out.body, { error: 'settle_balance', debtMicros: 5 });
 });
 
 test('the day\'s limit comes from the config row, and a user with a grant never takes one of the day\'s trials', async () => {
@@ -870,7 +896,7 @@ test('a trial that is used up and expired answers not_entitled without reading u
   const { deps, calls } = fakeDeps({ loadUser: async () => ({ meta: undefined, grants: [expired] }), periodUsed: async () => { usageReads++; return 5_000_000; } });
   const { out, sink } = fakeSink();
   await converse(deps, caller, body(), sink);
-  assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled' }]);
+  assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled', detail: 'trial_ended' }]);
   assert.deepEqual([usageReads, calls.trialReads, calls.trials.length, calls.opened.length], [0, 0, 0, 0]);
 });
 

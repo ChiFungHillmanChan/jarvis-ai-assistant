@@ -3,7 +3,7 @@ import type { AiConfig, CatalogEntry, Workload } from './config';
 import type { Reserved } from './credit-store';
 import { admit } from './credits';
 import type { CreditState, Reservation, ReserveRequest, Split } from './credits';
-import { ensureTrial, resolvePlan } from './entitlement';
+import { ensureTrial, noAccess, resolvePlan } from './entitlement';
 import type { Grant, GrantItem } from './entitlement';
 import { userHash } from './log';
 import type { RequestLog } from './log';
@@ -215,11 +215,14 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
       deps.loadUser(caller.userId), deps.loadConfig(), deps.credits.load(caller.userId), deps.loadOverride(caller.userId).catch(() => null),
     ]);
     const now = deps.now();
+    /** True when this request's automatic trial was refused because the day's limit is reached. */
+    let trialDayFull = false;
     const grants = await ensureTrial(caller.userId, meta, stored, config, now, {
       reload: () => deps.loadGrants(caller.userId),
       reserve: (day, max) => deps.reserveTrial(caller.userId, day, max),
       create: deps.createTrial,
       eligible: () => deps.trialEligible(caller.username),
+      dailyLimit: () => { trialDayFull = true; },
     });
     const plan = resolvePlan(meta, grants, config, now);
     const used = plan.periodKey ? await deps.periodUsed(caller.userId, plan.periodKey) : 0;
@@ -237,6 +240,12 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
       if (code === 'cap_reached') return refuse(code, { capMicros: plan.capMicros, periodEndsAt: plan.periodEndsAt });
       if (code === 'settle_balance') return refuse(code, { debtMicros: credit.debtMicros });
       if (code === 'insufficient_credit') return refuse(code, { balanceMicros: admission.balanceMicros, requiredMicros: admission.requiredMicros });
+      // Where the server knows why there is no access, the app is told, and the log line says the same.
+      const why = code === 'not_entitled' ? noAccess(plan, grants, trialDayFull) : null;
+      if (why) {
+        entry.detail = why.detail;
+        return refuse(code, { detail: why.detail });
+      }
       return refuse(code);
     }
 

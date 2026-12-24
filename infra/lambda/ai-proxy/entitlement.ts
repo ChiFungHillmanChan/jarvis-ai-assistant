@@ -170,6 +170,8 @@ export interface TrialIo {
   create(item: GrantItem): Promise<boolean>;
   /** True when this account may get an automatic trial at all (waitlist.ts: on the waitlist where one is configured). Never throws. */
   eligible(): Promise<boolean>;
+  /** Called when the trial was refused because the day's limit is reached, so the caller can tell the user why (noAccess). */
+  dailyLimit?(): void;
 }
 
 /**
@@ -196,12 +198,35 @@ export async function ensureTrial(userId: string, meta: Record<string, unknown> 
   // Only now, with no grant row of any kind and an eligible account, does the user count towards the day's limit.
   if (!(await io.reserve(day, config.autoTrialMaxPerDay))) {
     writeTrialLog({ event: 'auto_trial_refused', reason: 'daily_limit', userHash: userHash(userId), hkDay: day });
+    io.dailyLimit?.();
     return fresh;
   }
   // Losing the conditional write means a parallel request created the trial: use that row.
   if (!(await io.create(item))) return io.reload();
   writeTrialLog({ event: 'auto_trial_created', userHash: userHash(userId), hkDay: day });
   return [item];
+}
+
+/**
+ * Why an account with no access has none, where the server can tell. Sent as `detail` beside a `not_entitled`
+ * refusal, and in `jarvisAi` of GET /me with `trialEndedAt` (ISO 8601).
+ */
+export type NoAccess = { detail: 'trial_daily_limit' } | { detail: 'trial_ended'; trialEndedAt?: string };
+
+/**
+ * What to tell a user whose plan is `none`, or null when there is nothing to add (any other plan included).
+ * `trial_daily_limit`: no grant ever, and the automatic trial was refused in this very request because the day's
+ * limit is reached (`dailyLimit`: ensureTrial said so through TrialIo.dailyLimit). `trial_ended`: the account has
+ * had a grant of some kind (expired and revoked ones included) and none is valid now; `trialEndedAt` is the
+ * validUntil of the newest of them, left out when the row holds no readable time.
+ */
+export function noAccess(plan: Plan, grants: Grant[], dailyLimit: boolean): NoAccess | null {
+  if (plan.state !== 'none') return null;
+  if (dailyLimit) return { detail: 'trial_daily_limit' };
+  if (grants.length === 0) return null;
+  const newest = grants.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
+  const endedAt = Date.parse(newest.validUntil);
+  return { detail: 'trial_ended', ...(Number.isNaN(endedAt) ? {} : { trialEndedAt: new Date(endedAt).toISOString() }) };
 }
 
 export interface JarvisAiStatus {
