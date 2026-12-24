@@ -8,10 +8,10 @@ import { createRoot } from 'react-dom/client';
 import type { MailAccount, MailItem } from '../src/lib/mail.ts';
 
 // The pages a new user meets during and right after setup, rendered for real:
-// Home after the setup guide connected a mailbox, and the guide's Gmail step.
-// The Tauri bridge is replaced as in ./google-reconnect-ui.test.ts: a command
-// listed in `answers` is answered at once, any other waits until the test
-// answers it.
+// Home after the setup guide connected a mailbox, the guide's Gmail step and
+// Quick setup's Google step. The Tauri bridge is replaced as in
+// ./google-reconnect-ui.test.ts: a command listed in `answers` is answered at
+// once, any other waits until the test answers it.
 interface Call { command: string; args: Record<string, unknown>; resolve(value: unknown): void; reject(error: unknown): void }
 const calls: Call[] = [];
 let answers: Record<string, unknown> = {};
@@ -44,6 +44,7 @@ const { WorkspaceProvider } = await import('../src/workspace/WorkspaceContext.ts
 const { ChatProvider } = await import('../src/hooks/ChatContext.tsx');
 const { default: AutomationOverview } = await import('../src/workspace/AutomationOverview.tsx');
 const { default: OnboardingWizard } = await import('../src/pages/OnboardingWizard.tsx');
+const { default: QuickSetup } = await import('../src/pages/QuickSetup.tsx');
 
 /** Wait until `check` holds: a fixed pause is not enough for React on a busy machine. */
 async function until(check: () => boolean, what: string) {
@@ -243,4 +244,57 @@ test('a second mailbox without Pro gets the upgrade line in the mail guide', asy
   await until(() => page.said('alert').includes('Additional Google mailboxes are part of JARVIS Pro'), 'the plan is the reason, and it is said');
   assert.ok(!page.text().includes(AI_TEST_LINE) && !page.said('alert').includes('pro_required'));
   page.close();
+});
+
+// ---- Quick setup, step 2: Google Calendar ----
+
+/** Quick setup on its Google step, with a sign-in waiting for the browser. */
+async function signingIn() {
+  const page = show(createElement(QuickSetup, { onDone() {}, onMailSetup() {} }), { google_accounts: google('not_connected'), current_ai: ai });
+  await until(() => page.canClick('Continue'), 'step 1 has read the AI in use');
+  page.click('Continue');
+  await until(() => page.canClick('Connect Google'), 'step 2 is on screen');
+  page.click('Connect Google');
+  await until(() => sent('google_connect').length === 1, 'the sign-in starts');
+  assert.deepEqual(sent('google_connect')[0].args, { force: false });
+  return page;
+}
+
+test('Cancel on the Quick setup Google step is a notice, not a red error', async () => {
+  const page = await signingIn();
+  await until(() => page.has('Cancel'), 'the wait can be cancelled');
+  page.click('Cancel');
+  await until(() => sent('google_cancel_connect').length === 1, 'Cancel stops the wait');
+  sent('google_connect')[0].reject('Google sign-in cancelled');
+  await until(() => page.said('status').includes('Google sign-in cancelled.'), 'the cancel is said as a notice');
+  assert.equal(page.said('alert'), '', 'the user cancelled on purpose: nothing failed');
+  assert.ok(page.canClick('Connect Google') && page.canClick('Skip for now'), 'the step can be tried again or skipped');
+  // Trying again clears the notice, and a real failure after that is an error.
+  page.click('Connect Google');
+  await until(() => sent('google_connect').length === 2 && page.said('status') === '', 'the second sign-in starts, without the old notice');
+  sent('google_connect')[1].reject('Google sign-in did not finish. Please try again.');
+  await until(() => page.said('alert').includes('Google sign-in did not finish. Please try again.'), 'a failure is still an error');
+  assert.equal(page.said('status'), '');
+  page.close();
+});
+
+test('a Google sign-in that fails on Quick setup is worded for the user, not shown as the backend sent it', async () => {
+  const denied = await signingIn();
+  sent('google_connect')[0].reject('Google OAuth denied: access_denied');
+  await until(() => denied.said('alert').includes('Google did not allow the sign-in, so nothing was connected.'), 'declining on Google\'s page is explained');
+  assert.ok(!denied.said('alert').includes('Google OAuth denied'), 'not the raw sentence');
+  assert.equal(denied.said('status'), '');
+  denied.close();
+
+  const late = await signingIn();
+  sent('google_connect')[0].reject('OAuth timeout: no response within 10 minutes. Please try again.');
+  await until(() => late.said('alert').includes('The Google sign-in was not finished within 10 minutes'), 'a sign-in left too long is explained');
+  assert.ok(!late.said('alert').includes('OAuth timeout'));
+  late.close();
+
+  // Another account chosen on a reconnect keeps its own explanation.
+  const other = await signingIn();
+  sent('google_connect')[0].reject('Another Google account was chosen');
+  await until(() => other.said('alert').includes('Another Google account was chosen, so the connection was not restored'), 'unchanged');
+  other.close();
 });
