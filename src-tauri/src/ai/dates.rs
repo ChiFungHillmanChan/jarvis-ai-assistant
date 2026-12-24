@@ -16,10 +16,12 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 tokio::task_local! {
-    /// Set to true around a turn the user typed or spoke. Off otherwise: the
-    /// router also sends prompts the app wrote (a briefing, a scheduled job, a
-    /// search summary), and the date words in those are not the user's.
-    pub(crate) static TYPED_TURN: bool;
+    /// Set around a turn the user typed or spoke: how many of their newest
+    /// messages they wrote today, by the date on this Mac. "Tomorrow" in a
+    /// message of yesterday's is today. Not set, it is none: the router also
+    /// sends prompts the app wrote (a briefing, a scheduled job, a search
+    /// summary), and the date words in those are not the user's.
+    pub(crate) static TYPED_TODAY: usize;
 }
 
 /// The newest messages read, the characters read of each, and the most
@@ -33,15 +35,16 @@ const PHRASES: usize = 10;
 const PUT_IN_BY_THE_APP: [&str; 2] = ["[CONTEXT]", "[OBSIDIAN NOTES]"];
 
 /// The lines for the date words in the newest messages the user typed, under
-/// a header that says how to use them. None when there are none.
-pub(crate) fn resolved_block(messages: &[(String, String)], today: NaiveDate) -> Option<String> {
+/// a header that says how to use them. None when there are none. Only the
+/// newest `typed_today` were written today (`TYPED_TODAY`); no other is read.
+pub(crate) fn resolved_block(messages: &[(String, String)], typed_today: usize, today: NaiveDate) -> Option<String> {
     let mut block = format!(
         "Dates for the words in the user's messages, counted by JARVIS from today ({}). Use these dates as given instead of working them out again. If a line gives two dates and the conversation does not settle which one is meant, ask the user before creating or changing anything. If a word is quoted from an email or a document written on another day, count from that day instead.",
         today.format("%Y-%m-%d, %A")
     );
     let mut listed = HashSet::new();
     let typed = |(role, text): &&(String, String)| role == "user" && !PUT_IN_BY_THE_APP.iter().any(|start| text.starts_with(start));
-    let newest = messages.iter().rev().filter(typed).take(MESSAGES);
+    let newest = messages.iter().rev().filter(typed).take(typed_today.min(MESSAGES));
     for (phrase, says) in newest.flat_map(|(_, text)| phrases(text, today)) {
         if listed.len() < PHRASES && listed.insert(phrase.to_ascii_lowercase()) {
             block.push_str(&format!("\n{phrase}{says}"));
@@ -718,15 +721,21 @@ fn days_of_a_month() -> Vec<Rule> {
 }
 
 fn day_number_alone(found: &Found) -> Reading {
-    const NOT_A_DAY: [&str; 18] = ["風球", "波", "巴士", "線", "樓", "舖", "鋪", "室", "房", "碼", "車", "月台", "风球", "线", "楼", "铺", "码", "车"];
+    const NOT_A_DAY: [&str; 33] = [
+        "風球", "波", "巴士", "線", "樓", "舖", "鋪", "室", "房", "碼", "車", "月台", "风球", "线", "楼", "铺", "码", "车",
+        "會議室", "枱", "檯", "桌", "閘", "館", "廳", "倉", "出口", "入口", "会议室", "闸", "馆", "厅", "仓",
+    ];
+    // Words that begin like one of those and can follow a day: 3號館長到訪.
+    const STILL_A_DAY: [&str; 8] = ["館長", "廳長", "桌球", "檯球", "倉務", "馆长", "厅长", "仓务"];
     // 第5號 and A5號 are labels, 一百零五號 is a longer number.
     static LABEL: LazyLock<Regex> = LazyLock::new(|| regex("(?:(?:^|[^a-z])[a-z]|[第百千零〇])$"));
     // 每月5號, and the 8號 of 3月5號至8號.
     static OF_A_MONTH: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"^月{ZH_OF}(?:{ZH_NUMBER}[號日]?\s*(?:[至到~～、,，–—-]|同埋|同|及|和|或者?)\s*)*$")));
     let month = found.before.rfind('月').map_or("", |at| &found.before[at..]);
     let after = found.after.trim_start();
+    let begins = |words: &[&str]| words.iter().any(|word| after.starts_with(word));
     match number(found.group("date")) {
-        Some(day) if !NOT_A_DAY.iter().any(|word| after.starts_with(word)) && !LABEL.is_match(found.before) && !OF_A_MONTH.is_match(month) => every_month(found.today, day),
+        Some(day) if (!begins(&NOT_A_DAY) || begins(&STILL_A_DAY)) && !LABEL.is_match(found.before) && !OF_A_MONTH.is_match(month) => every_month(found.today, day),
         _ => Reading::Silent,
     }
 }
@@ -811,8 +820,13 @@ mod tests {
         ("user".to_string(), text.to_string())
     }
 
+    /// The block's lines when every message was written today.
     fn lines_of(messages: &[(String, String)], today: NaiveDate) -> Vec<String> {
-        resolved_block(messages, today).map(|block| block.lines().skip(1).map(str::to_string).collect()).unwrap_or_default()
+        lines_when(messages, messages.len(), today)
+    }
+
+    fn lines_when(messages: &[(String, String)], typed_today: usize, today: NaiveDate) -> Vec<String> {
+        resolved_block(messages, typed_today, today).map(|block| block.lines().skip(1).map(str::to_string).collect()).unwrap_or_default()
     }
 
     fn lines(today: NaiveDate, text: &str) -> Vec<String> {
@@ -857,10 +871,10 @@ mod tests {
 
     #[test]
     fn the_block_is_the_header_then_one_line_for_each_phrase() {
-        let block = resolved_block(&[user("聽日 or next Monday?")], thursday()).unwrap();
+        let block = resolved_block(&[user("聽日 or next Monday?")], 1, thursday()).unwrap();
         assert_eq!(block, format!("{HEADER_ON_24_DECEMBER}\n聽日 = 2026-12-25 (Friday)\nnext Monday = 2026-12-28 (Monday)"));
-        assert_eq!(resolved_block(&[user("hello")], thursday()), None);
-        assert_eq!(resolved_block(&[], thursday()), None);
+        assert_eq!(resolved_block(&[user("hello")], 1, thursday()), None);
+        assert_eq!(resolved_block(&[], 1, thursday()), None);
     }
 
     /// Class A, every word on every kind of today.
@@ -1168,6 +1182,13 @@ mod tests {
         for after in ["風球", "波", "巴士", "線", "樓", "舖", "鋪", "室", "房", "碼", "車", "月台"] {
             assert_eq!(lines(thursday(), &format!("8號{after}")), [""; 0], "{after}");
         }
+        for place in ["3號會議室開會", "3号会议室", "3號枱", "3號檯", "3號桌", "3號閘", "3号闸", "3號館", "3号馆", "3號廳", "3号厅", "3號倉", "3号仓", "3號出口", "3號入口"] {
+            assert_eq!(lines(thursday(), &format!("喺{place}等")), [""; 0], "{place}");
+        }
+        // What follows the number only begins like a place.
+        for day in ["3號會議改期", "3號機場接機", "3號門診", "3號館長到訪", "3號廳長到訪", "3號桌球比賽", "3號檯球比賽", "3號倉務盤點"] {
+            assert_eq!(lines(thursday(), day), ["3號: the coming one is 2027-01-03 (Sunday); the last one was 2026-12-03 (Thursday)"], "{day}");
+        }
         for after in ["floor", "time", "day", "week", "month", "year", "anniversary", "birthday", "page", "line", "row", "column", "item", "step", "place", "grade", "street", "avenue", "edition", "version", "attempt", "round", "quarter"] {
             assert_eq!(lines(thursday(), &format!("on the 5th {after}")), [""; 0], "{after}");
         }
@@ -1416,7 +1437,23 @@ mod tests {
             "聽日 = 2026-12-25 (Friday)",
             "後日 = 2026-12-26 (Saturday)",
         ]);
-        assert_eq!(resolved_block(&[assistant("tomorrow")], thursday()), None);
+        assert_eq!(resolved_block(&[assistant("tomorrow")], 1, thursday()), None);
+    }
+
+    /// A session has no time limit: "tomorrow" in a message of yesterday's
+    /// is not counted from today.
+    #[test]
+    fn only_the_messages_written_today_are_read() {
+        let context = user("[CONTEXT] Calendar: dentist next Friday");
+        let messages = [user("yesterday"), user("後日"), user("聽日"), user("hello"), context, user("today")];
+        let today = "today = 2026-12-24 (Thursday)";
+        let tomorrow = "聽日 = 2026-12-25 (Friday)";
+        assert_eq!(resolved_block(&messages, 0, thursday()), None);
+        assert_eq!(lines_when(&messages, 1, thursday()), [today]);
+        // What the app put in is not one of them.
+        assert_eq!(lines_when(&messages, 2, thursday()), [today]);
+        assert_eq!(lines_when(&messages, 3, thursday()), [today, tomorrow]);
+        assert_eq!(lines_when(&messages, 5, thursday()), [today, tomorrow], "three at most");
     }
 
     /// Chat puts the day's status and the notes it found in front of the
@@ -1426,7 +1463,7 @@ mod tests {
     fn a_message_the_app_put_in_for_the_user_is_not_read_or_counted() {
         let context = user("[CONTEXT] Calendar: dentist tomorrow | Tasks: rent due next Monday");
         let notes = user("[OBSIDIAN NOTES]\n- plan.md 後日 launch");
-        assert_eq!(resolved_block(&[context.clone(), notes.clone()], thursday()), None);
+        assert_eq!(resolved_block(&[context.clone(), notes.clone()], 2, thursday()), None);
         assert_eq!(lines_of(&[user("聽日"), context, user("hello"), notes, user("yesterday")], thursday()), [
             "yesterday = 2026-12-23 (Wednesday)",
             "聽日 = 2026-12-25 (Friday)",
@@ -1466,7 +1503,7 @@ mod tests {
         texts.push("next\u{2028}Monday the\u{85}day\u{b}after\u{c}tomorrow".to_string());
         for text in &texts {
             for today in todays().into_iter().chain([NaiveDate::MIN, NaiveDate::MAX]) {
-                if let Some(block) = resolved_block(&[user(text)], today) {
+                if let Some(block) = resolved_block(&[user(text)], 1, today) {
                     assert!(block.lines().count() <= 11 && !block.chars().any(|c| c.is_control() && c != '\n'), "{block:?}");
                 }
             }
@@ -1478,8 +1515,8 @@ mod tests {
     #[test]
     fn a_typed_turns_request_ends_its_system_prompt_with_the_dates_of_the_users_words() {
         let db = crate::db::test_database();
-        let request = |text: &str| TYPED_TURN.sync_scope(true, || crate::ai::chat_request(&db, vec![user(text)], None));
-        let block = |day: NaiveDate| resolved_block(&[user("book lunch tomorrow at 1pm")], day).unwrap();
+        let request = |text: &str| TYPED_TODAY.sync_scope(1, || crate::ai::chat_request(&db, vec![user("how about 後日?"), user(text)], None));
+        let block = |day: NaiveDate| resolved_block(&[user("book lunch tomorrow at 1pm")], 1, day).unwrap();
         let before = chrono::Local::now().date_naive();
         let dynamic = request("book lunch tomorrow at 1pm").system.dynamic;
         // The day may turn while the request is built.
@@ -1487,7 +1524,7 @@ mod tests {
         assert!(blocks.iter().any(|block| dynamic.ends_with(&format!("\n{block}"))), "{dynamic}");
         let plain = request("hello");
         assert!(!plain.system.dynamic.contains("Dates for the words in the user's messages"));
-        assert_eq!(plain.messages, [user("hello")], "the messages are sent as they were");
+        assert_eq!(plain.messages, [user("how about 後日?"), user("hello")], "the messages are sent as they were");
         assert!(!plain.system.cacheable.contains("Dates for the words"));
     }
 
@@ -1498,7 +1535,7 @@ mod tests {
         let db = crate::db::test_database();
         let as_before = || crate::ai::provider::SystemPrompt::for_request(&db).joined();
         let request = || crate::ai::chat_request(&db, vec![user("Here is the inbox: lunch tomorrow, 後日 review")], None).system.joined();
-        for sent in [&request as &dyn Fn() -> String, &|| TYPED_TURN.sync_scope(false, request)] {
+        for sent in [&request as &dyn Fn() -> String, &|| TYPED_TODAY.sync_scope(0, request)] {
             // The clock in the prompt may move on while the request is built.
             let (before, sent, after) = (as_before(), sent(), as_before());
             assert!(sent == before || sent == after, "{sent}");
@@ -1515,22 +1552,22 @@ mod tests {
         let mut router = crate::ai::AiRouter::new("gemini_primary");
         router.set_claude_key("sk-ant-fixture-not-real");
         let entry = crate::ai::ProviderChainEntry { position: 0, provider_type: "claude".into(), endpoint_id: None, model_id: None, enabled: true, base_url: None };
-        for typed in [true, false] {
+        for typed_today in [1, 0] {
             // What was asked is read, so the answer may be a refusal.
             let server = serve(vec![Reply::json(400, serde_json::json!({}))]).await;
             let _base = point_at(&server.base);
             let turn = run_turn(&router, entry.clone(), &[("user", "Lunch tomorrow at 1pm")], &db, crate::ai::Workload::Tools, false);
-            TYPED_TURN.scope(typed, crate::ai::jarvis_proxy::voice_turn(turn)).await;
+            TYPED_TODAY.scope(typed_today, crate::ai::jarvis_proxy::voice_turn(turn)).await;
             let system = server.seen()[0].body["system"].to_string();
             assert!(system.contains("JARVIS"), "{system}");
-            assert_eq!(system.contains("Dates for the words in the user's messages"), typed, "{system}");
+            assert_eq!(system.contains("Dates for the words in the user's messages"), typed_today > 0, "{system}");
         }
     }
 
     /// For comparing this module with another resolver: reads the cases in
-    /// the file JARVIS_DATES_CASES (the date, then the user messages oldest
-    /// first, separated by tabs; `\n` in a message is a line break) and
-    /// writes one JSON object for each to JARVIS_DATES_OUT.
+    /// the file JARVIS_DATES_CASES (the date, then the user messages of that
+    /// day oldest first, separated by tabs; `\n` in a message is a line
+    /// break) and writes one JSON object for each to JARVIS_DATES_OUT.
     #[test]
     #[ignore]
     fn dump_for_cross_check() {
@@ -1541,7 +1578,7 @@ mod tests {
             let today = fields.next().unwrap();
             let messages: Vec<String> = fields.map(|message| message.replace("\\n", "\n")).collect();
             let typed: Vec<_> = messages.iter().map(|message| user(message)).collect();
-            let block = resolved_block(&typed, today.parse().unwrap());
+            let block = resolved_block(&typed, typed.len(), today.parse().unwrap());
             dumped.push_str(&format!("{}\n", serde_json::json!({"today": today, "messages": messages, "block": block})));
         }
         std::fs::write(out, dumped).unwrap();
