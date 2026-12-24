@@ -118,7 +118,7 @@ export function onAccountSignedIn(listener: () => void): () => void {
   return () => window.removeEventListener(SIGNED_IN_EVENT, listener);
 }
 
-export type TierKey ='tierFree' | 'tierPro' | 'tierTeam' | 'tierUnknown';
+export type TierKey = 'tierFree' | 'tierPro' | 'tierTeam' | 'tierUnknown';
 
 /** Anything the server did not clearly say reads as unknown, never as a paid plan. */
 export function tierKey(tier: string | null | undefined): TierKey {
