@@ -68,10 +68,14 @@ fi
 # before this mode existed, whatever the .env holds.
 #
 # Every mode is published to the same place, so an accounts build reaches ALL
-# existing users through auto-update, not only testers. The script says so,
-# names the three hosts the build was configured against, and goes on only
-# when the operator types the confirmation at a terminal. With no terminal
-# attached it stops: this mode cannot be run unattended.
+# existing users through auto-update, not only testers. It is therefore built
+# only when every account and JARVIS AI setting is the production value pinned
+# in scripts/release-billing-config.mjs: that check prints the hosts it looked
+# at (host names only) and stops the script on anything else, such as the
+# sandbox account API that the dev .env holds. The script then says who
+# receives the build and goes on only when the operator types the confirmation
+# at a terminal. With no terminal attached it stops: this mode cannot be run
+# unattended.
 RELEASE_MODES=0
 # The version is MAJOR.MINOR.PATCH with an optional -prerelease, nothing else
 # ("v1.0.1" is refused): the free-build rule below compares it as numbers.
@@ -96,15 +100,11 @@ if [ "${JARVIS_RELEASE_BILLING:-}" = "1" ]; then
 elif [ "${JARVIS_RELEASE_ACCOUNTS:-}" = "1" ]; then
   export JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID JARVIS_AI_PROXY_URL
   export JARVIS_ACCOUNTS_ONLY=1
+  # Prints the host of each setting it checked, never the setting (a path or
+  # an id is not shown), and fails unless every one is the production value.
   node scripts/release-billing-config.mjs accounts
-  # The host of a setting, never the setting: a path or an id is not shown.
-  host_of() { node -e 'const value = process.argv[1]; console.log(new URL(value.includes("://") ? value : `https://${value}`).host)' "$1"; }
   echo "WARNING: an accounts build is published where every release is published."
   echo "         ALL existing users will receive it through auto-update, not only testers."
-  echo "         It is configured against these hosts:"
-  echo "           account sign-in  $(host_of "${JARVIS_COGNITO_DOMAIN}")"
-  echo "           account API      $(host_of "${JARVIS_PAYMENT_API}")"
-  echo "           JARVIS AI        $(host_of "${JARVIS_AI_PROXY_URL}")"
   if [ ! -t 0 ]; then
     echo "No terminal is attached, so this cannot be confirmed. Nothing was built."
     exit 1
