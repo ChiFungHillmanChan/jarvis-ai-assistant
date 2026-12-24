@@ -1,20 +1,27 @@
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { byTag, document, Element } from './dom.ts';
 import './tsx.ts';
-import { createElement, type ReactNode } from 'react';
+import { createElement, useEffect, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import type { MailAccount, MailItem } from '../src/lib/mail.ts';
+import type { CalendarEventView } from '../src/lib/types.ts';
+import { dayKey } from '../src/lib/calendar-layout.ts';
+import { GOOGLE_REVOKED } from '../src/lib/google-reconnect.ts';
 
 // The pages a new user meets during and right after setup, rendered for real:
-// Home after the setup guide connected a mailbox, the guide's Gmail step and
-// Quick setup's Google step. The Tauri bridge is replaced as in
-// ./google-reconnect-ui.test.ts: a command listed in `answers` is answered at
-// once, any other waits until the test answers it.
+// Home after the setup guide connected a mailbox, the guide's Gmail step,
+// Quick setup's Google step and the Calendar page Quick setup lands on. The
+// Tauri bridge is replaced as in ./google-reconnect-ui.test.ts: a command
+// listed in `answers` is answered at once, any other waits until the test
+// answers it.
 interface Call { command: string; args: Record<string, unknown>; resolve(value: unknown): void; reject(error: unknown): void }
 const calls: Call[] = [];
 let answers: Record<string, unknown> = {};
+// Window events are delivered: the Calendar page reads again when the window comes back to the front.
+const windowEvents = new EventTarget();
 Object.assign(globalThis, {
   __TAURI_INTERNALS__: {
     // The setup screens draw the window buttons, which ask which window this is.
@@ -25,7 +32,7 @@ Object.assign(globalThis, {
       if (command in answers) resolve(answers[command]);
     }),
   },
-  addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true,
+  addEventListener: windowEvents.addEventListener.bind(windowEvents), removeEventListener: windowEvents.removeEventListener.bind(windowEvents), dispatchEvent: windowEvents.dispatchEvent.bind(windowEvents),
 });
 // What these pages touch that ./dom.ts leaves out.
 Object.assign(document.documentElement, { dataset: {} });
@@ -38,13 +45,14 @@ document.createElement = (tag: string) => {
   return element;
 };
 
-const { UiLocaleProvider } = await import('../src/i18n/index.tsx');
+const { UiLocaleProvider, setUiLocale } = await import('../src/i18n/index.tsx');
 const { SettingsProvider } = await import('../src/settings/SettingsContext.tsx');
-const { WorkspaceProvider } = await import('../src/workspace/WorkspaceContext.tsx');
+const { WorkspaceProvider, WorkspaceTabScope, useWorkspace } = await import('../src/workspace/WorkspaceContext.tsx');
 const { ChatProvider } = await import('../src/hooks/ChatContext.tsx');
 const { default: AutomationOverview } = await import('../src/workspace/AutomationOverview.tsx');
 const { default: OnboardingWizard } = await import('../src/pages/OnboardingWizard.tsx');
 const { default: QuickSetup } = await import('../src/pages/QuickSetup.tsx');
+const { default: CalendarPage } = await import('../src/pages/CalendarPage.tsx');
 
 /** Wait until `check` holds: a fixed pause is not enough for React on a busy machine. */
 async function until(check: () => boolean, what: string) {
@@ -297,4 +305,227 @@ test('a Google sign-in that fails on Quick setup is worded for the user, not sho
   sent('google_connect')[0].reject('Another Google account was chosen');
   await until(() => other.said('alert').includes('Another Google account was chosen, so the connection was not restored'), 'unchanged');
   other.close();
+});
+
+// ---- The Calendar page, where Quick setup lands ----
+
+/** The Calendar page on its own tab, in front: where "Open my calendar" lands. */
+function CalendarTab() {
+  const { open, ready, state } = useWorkspace();
+  useEffect(() => { if (ready) open('calendar'); }, [ready]);
+  const tab = state.tabs.find(tab => tab.view === 'calendar');
+  return tab ? createElement(WorkspaceTabScope, { id: tab.id }, createElement(CalendarPage)) : null;
+}
+const nothingSaved = { get_events: [], mail_list_items: [], get_tasks: [] };
+const calendar = (commands: Record<string, unknown>) => show(createElement(CalendarTab), { ...nothingSaved, ...commands });
+const today = dayKey(new Date());
+// What the Today panel states about a calendar it holds nothing for.
+const EMPTY_FACTS = ['0 events', 'No events today.', 'Nothing else scheduled today.'];
+const pause = () => new Promise(resolve => setTimeout(resolve, 50));
+
+test('the Calendar page says Google Calendar is not connected and offers to connect it, instead of "No events today."', async () => {
+  const page = calendar({ google_accounts: google('not_connected') });
+  await until(() => page.canClick('Connect Google'), 'the page offers the sign-in Quick setup offers');
+  assert.ok(page.text().includes('Google Calendar is not connected'));
+  for (const fact of EMPTY_FACTS) assert.ok(!page.text().includes(fact), `nothing is known about the calendar: ${fact}`);
+  assert.ok(page.has('Sync calendar') && !page.canClick('Sync calendar'), 'there is nothing to sync from');
+  assert.equal(sent('sync_calendar').length, 0, 'and Google is not asked');
+
+  // Cancel is the user's own choice: a notice, not an error.
+  page.click('Connect Google');
+  await until(() => sent('google_connect').length === 1 && page.has('Cancel'), 'the sign-in starts and can be cancelled');
+  assert.deepEqual(sent('google_connect')[0].args, { force: false });
+  page.click('Cancel');
+  await until(() => sent('google_cancel_connect').length === 1, 'Cancel stops the wait');
+  sent('google_connect')[0].reject('Google sign-in cancelled');
+  await until(() => page.said('status').includes('Google sign-in cancelled.'), 'said as a notice');
+  assert.equal(page.said('alert'), '');
+
+  // A sign-in Google refused is explained in the interface language.
+  await until(() => page.canClick('Connect Google'), 'the sign-in can be started again');
+  page.click('Connect Google');
+  await until(() => sent('google_connect').length === 2, 'a second sign-in starts');
+  sent('google_connect')[1].reject('Google OAuth denied: access_denied');
+  await until(() => page.said('alert').includes('Google did not allow the sign-in, so nothing was connected.'), 'the refusal is explained');
+  assert.ok(!page.text().includes('Google OAuth denied'));
+  page.close();
+});
+
+test('with Google connected but Calendar not allowed, the Calendar page says so and offers Allow Calendar', async () => {
+  const connected = google('connected');
+  const page = calendar({ google_accounts: { ...connected, main: { ...connected.main, calendar: false } } });
+  await until(() => page.canClick('Allow Calendar'), 'the page offers to allow Calendar');
+  assert.ok(page.text().includes('Calendar access was not allowed, so JARVIS cannot see your calendar.'));
+  for (const fact of EMPTY_FACTS) assert.ok(!page.text().includes(fact), fact);
+  assert.equal(sent('sync_calendar').length, 0);
+  page.click('Allow Calendar');
+  await until(() => sent('google_connect').length === 1, 'the same sign-in, which asks for Calendar again');
+  assert.deepEqual(sent('google_connect')[0].args, { force: false });
+  page.close();
+});
+
+test('the not-connected Calendar page is in written Chinese when the interface is', async () => {
+  const page = calendar({ google_accounts: google('not_connected'), get_settings: { values: { ui_locale: 'zh-HK' } } });
+  try {
+    await until(() => page.canClick('連接 Google'), 'the connect action, in Chinese');
+    assert.ok(page.text().includes('尚未連接 Google 日曆，因此 JARVIS 沒有活動可在此顯示。'));
+    assert.doesNotMatch(page.text(), /Google Calendar is not connected|No events today|今天沒有活動/);
+    page.click('連接 Google');
+    await until(() => sent('google_connect').length === 1, 'the sign-in starts');
+    sent('google_connect')[0].reject('Google OAuth denied: access_denied');
+    await until(() => page.said('alert').includes('Google 未允許此次登入，因此沒有連接任何帳戶。'), 'a refused sign-in is explained in Chinese');
+    assert.doesNotMatch(page.said('alert'), /Google OAuth denied|Google did not allow/);
+  } finally {
+    // The interface language is kept outside the page: the tests after this one are in English again.
+    void setUiLocale('en');
+    page.close();
+  }
+});
+
+test('connecting Google on the Calendar page fetches the days on screen, and only then states what the calendar holds', async () => {
+  const page = calendar({ google_accounts: google('not_connected') });
+  await until(() => page.canClick('Connect Google'), 'not connected');
+  page.click('Connect Google');
+  await until(() => sent('google_connect').length === 1, 'the sign-in starts');
+  answers.google_accounts = google('connected');
+  sent('google_connect')[0].resolve('Connected to Google');
+  await until(() => sent('sync_calendar').length === 1, 'the days on screen are fetched without Sync calendar being pressed');
+  const { dateFrom, dateTo } = sent('sync_calendar')[0].args as { dateFrom: string; dateTo: string };
+  assert.ok(dateFrom <= today && today <= dateTo && dateFrom < dateTo, 'the whole week on screen, not only the days from now on');
+  // Until Google answers, the empty saved copy is not stated as the calendar.
+  await until(() => page.text().includes('Syncing your calendar with Google…'), 'the page says it is fetching');
+  for (const fact of EMPTY_FACTS) assert.ok(!page.text().includes(fact), fact);
+  assert.ok(!page.has('Connect Google') && !page.canClick('Sync calendar'), 'connected, and one fetch at a time');
+  sent('sync_calendar')[0].resolve('Synced 0 events');
+  await until(() => page.text().includes('No events today.'), 'what Google answered is stated');
+  assert.ok(page.text().includes('Synced with Google at'), 'with when it was fetched');
+  assert.ok(!page.text().includes('Calendar synced.'), "the page's own fetch is quiet");
+  page.close();
+});
+
+test('Google connected elsewhere while the Calendar page is open: back in front, the page fetches and stops asking to connect', async () => {
+  const page = calendar({ google_accounts: google('not_connected') });
+  await until(() => page.canClick('Connect Google'), 'not connected');
+  // Settings connected the account; the sign-in brings the window back to the front.
+  answers.google_accounts = google('connected');
+  window.dispatchEvent(new Event('focus'));
+  await until(() => sent('sync_calendar').length === 1, 'the page reads the account again and fetches');
+  sent('sync_calendar')[0].resolve('Synced 0 events');
+  await until(() => !page.has('Connect Google') && page.text().includes('No events today.'), 'and states what Google answered');
+  page.close();
+});
+
+test('a Calendar page that is not in front does not ask Google for events', async () => {
+  const page = show(createElement(CalendarPage), { ...nothingSaved, google_accounts: google('connected') });
+  await until(() => sent('google_accounts').length > 0, 'the account is read');
+  await pause();
+  assert.equal(sent('sync_calendar').length, 0);
+  page.close();
+});
+
+test("a Mail mailbox's calendar is a calendar to show, and New event asks for Google Calendar itself", async () => {
+  const page = calendar({ google_accounts: google('not_connected', [box()]), sync_calendar: 'Synced 0 events' });
+  await until(() => sent('sync_calendar').length === 1 && page.text().includes('No events today.'), "the mailbox's calendar is fetched and stated");
+  assert.ok(!page.has('Connect Google'), 'the calendar has a source');
+  // The mailbox's calendar is read-only: an event is created on the main account.
+  page.click('New event');
+  await until(() => page.canClick('Connect Google'), 'the form that could only fail is not offered');
+  assert.ok(page.text().includes('Creating an event needs Google Calendar.'));
+  assert.ok(!page.has('Create personal event'));
+  page.close();
+});
+
+test('when its own fetch fails the Calendar page says the saved copy may be incomplete, and offers Reconnect when Google refused the account', async () => {
+  const page = calendar({ google_accounts: google('connected') });
+  await until(() => sent('sync_calendar').length === 1, 'the days on screen are fetched');
+  sent('sync_calendar')[0].reject('error sending request');
+  await until(() => page.said('status').includes('JARVIS could not get everything from Google Calendar just now'), 'said calmly, with what to do');
+  assert.ok(page.said('status').includes('Choose Sync calendar to try again.'));
+  assert.equal(page.said('alert'), '', 'not a red error: nothing the user did failed');
+  assert.ok(!page.text().includes('error sending request'));
+  await pause();
+  assert.equal(sent('sync_calendar').length, 1, 'and it is not tried again at once');
+  // Sync calendar is the retry.
+  page.click('Sync calendar');
+  await until(() => sent('sync_calendar').length === 2, 'the retry');
+  sent('sync_calendar')[1].resolve('Synced 0 events');
+  await until(() => page.text().includes('Calendar synced.') && !page.text().includes('JARVIS could not get everything'), 'a fetch that worked takes the line away');
+  // On other days Google cannot be reached: "Calendar synced." does not stay on screen to contradict that.
+  page.click('Next week');
+  await until(() => sent('sync_calendar').length === 3, 'the days now on screen are fetched');
+  sent('sync_calendar')[2].reject('error sending request');
+  await until(() => page.said('status').includes('JARVIS could not get everything') && !page.text().includes('Calendar synced.'), 'the earlier notice gives way');
+  page.close();
+
+  const refused = calendar({ google_accounts: google('reconnect') });
+  await until(() => sent('sync_calendar').length === 1, 'the days on screen are fetched');
+  sent('sync_calendar')[0].reject(GOOGLE_REVOKED);
+  await until(() => refused.has('Reconnect'), 'Reconnect is offered without Sync calendar being pressed');
+  assert.ok(refused.text().includes('Google no longer accepts this connection. Reconnect to sync your calendar.'));
+  refused.close();
+});
+
+test('a fetch that left an account out is not stated as synced', async () => {
+  // What the backend answers while a mail operation holds the other accounts' calendars back.
+  const held = 'Synced 0 events (其他帳戶的日曆會在郵件操作完成後同步。)';
+  const page = calendar({ google_accounts: google('not_connected', [box()]), sync_calendar: held });
+  await until(() => page.said('status').includes('JARVIS could not get everything from Google Calendar just now'), 'said, with what to do');
+  assert.ok(!page.text().includes('Synced with Google at'));
+  await pause();
+  assert.equal(sent('sync_calendar').length, 1, 'and it is not tried again at once');
+  page.click('Sync calendar');
+  await until(() => sent('sync_calendar').length === 2, 'Sync calendar tries again');
+  await pause();
+  assert.ok(!page.text().includes('Calendar synced.') && !page.text().includes('Synced with Google at'), 'a partial fetch is not called synced');
+  page.close();
+
+  // The same answer with no other account connected: no calendar was left out.
+  const alone = calendar({ google_accounts: google('connected'), sync_calendar: held });
+  await until(() => alone.text().includes('Synced with Google at'), 'the one calendar there is was fetched');
+  assert.ok(!alone.text().includes('JARVIS could not get everything'));
+  alone.close();
+
+  // A mailbox connected on the Mail page while the fetch was running: its calendar was left out.
+  const joined = calendar({ google_accounts: google('connected') });
+  await until(() => sent('sync_calendar').length === 1, 'the days on screen are fetched');
+  const reads = sent('google_accounts').length;
+  answers.google_accounts = google('connected', [box()]);
+  window.dispatchEvent(new Event('focus'));
+  await until(() => sent('google_accounts').length > reads, 'the accounts are read again');
+  await pause();
+  sent('sync_calendar')[0].resolve(held);
+  await until(() => joined.said('status').includes('JARVIS could not get everything from Google Calendar just now'), 'said for the account that joined');
+  assert.ok(!joined.text().includes('Synced with Google at'));
+  joined.close();
+});
+
+test('the sync summary the Calendar page reads still ends with the accounts that did not sync, in brackets', () => {
+  const rust = readFileSync(new URL('../src-tauri/src/commands/calendar.rs', import.meta.url), 'utf8');
+  assert.ok(rust.includes('let mut summary = format!("Synced {} events", main + others);'));
+  assert.ok(rust.includes('summary.push_str(&format!(" ({})", problems.join(" ")));'));
+});
+
+// Last: useTauriCommand keeps answers for 30 seconds across pages, so only this test puts an event on screen.
+test('landing on the Calendar page with Google connected, the page fetches the week by itself and draws it when the fetch ends', async () => {
+  const page = calendar({ google_accounts: google('connected') });
+  await until(() => sent('sync_calendar').length === 1, 'the first fetch starts when the page opens');
+  await until(() => page.text().includes('Syncing your calendar with Google…'), 'and the page says so');
+  for (const fact of EMPTY_FACTS) assert.ok(!page.text().includes(fact), fact);
+
+  const now = new Date();
+  const standup: CalendarEventView = {
+    id: 7, google_id: 'g-7', summary: 'Standup with Dana', description: null, location: null, attendees: '', status: 'confirmed', account: null,
+    start_time: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0).toISOString(), end_time: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 30).toISOString(),
+  };
+  answers.get_events = [standup];
+  sent('sync_calendar')[0].resolve('Synced 1 events');
+  await until(() => page.text().includes('Standup with Dana'), 'the page draws what the fetch saved');
+  assert.ok(page.text().includes('1 event') && page.text().includes('Synced with Google at'));
+  // Back in front a moment later: the account is read again, the same days are not fetched again.
+  const reads = sent('google_accounts').length;
+  window.dispatchEvent(new Event('focus'));
+  await until(() => sent('google_accounts').length > reads, 'the account is read again');
+  await pause();
+  assert.equal(sent('sync_calendar').length, 1);
+  page.close();
 });
