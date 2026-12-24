@@ -1,3 +1,4 @@
+use crate::ai::bedrock::UiLanguage;
 use crate::ai::{cost::Feature, AiRouter, Workload};
 use crate::db::Database;
 use crate::voice::tts::StreamingTts;
@@ -5,6 +6,51 @@ use crate::voice::{VoiceEngine, VoiceState};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, State};
+
+/// What the voice button tells the user when a press does not become a
+/// request, in the interface language. The first three used to end the
+/// recording with no message at all; the other two were written in one
+/// language only.
+#[derive(Clone, Copy)]
+enum Notice {
+    /// Nothing came from the microphone, or only silence.
+    NoSound,
+    /// Under half a second: usually a second press straight after the first.
+    TooShort,
+    /// There was sound, but the transcription holds no words.
+    NoWords,
+    /// macOS gives an app silence until the user allows it the microphone.
+    MicrophoneDenied,
+    /// Another task holds the assistant.
+    AssistantBusy,
+}
+
+impl Notice {
+    fn text(self, language: UiLanguage) -> String {
+        match self {
+            Notice::NoSound => language.pick(
+                "JARVIS did not hear anything. Speak after you press, or check the microphone, then try again.",
+                "未能聽到任何聲音。請在按下後說話，或檢查麥克風，然後再試一次。",
+            ),
+            Notice::TooShort => language.pick(
+                "That recording was too short. Press once, say your request, then press again to finish.",
+                "錄音太短。請按一下開始，說出要求後再按一下完成。",
+            ),
+            Notice::NoWords => language.pick(
+                "JARVIS could not make out any words. Say it again, or type your request.",
+                "未能辨識本次內容，請重說一次或輸入文字。",
+            ),
+            Notice::MicrophoneDenied => language.pick(
+                "Microphone permission denied. Grant access in System Settings > Privacy & Security > Microphone.",
+                "尚未取得麥克風權限。請到「系統設定」>「私隱與保安」>「麥克風」允許 JARVIS 使用麥克風。",
+            ),
+            Notice::AssistantBusy => language.pick(
+                "Another assistant task is running. Try again when it finishes.",
+                "另一個助理任務進行中，請等完成後再試。",
+            ),
+        }
+    }
+}
 
 #[tauri::command]
 pub async fn start_listening(engine: State<'_, Arc<VoiceEngine>>) -> Result<String, String> {
@@ -24,7 +70,10 @@ pub async fn start_listening(engine: State<'_, Arc<VoiceEngine>>) -> Result<Stri
         if !router.is_alive() {
             log::warn!("AudioRouter stream not alive, reconnecting...");
             router.reconnect().map_err(|e| {
-                let error = format!("Microphone unavailable: {}", e);
+                let error = UiLanguage::read(&engine.db).pick(
+                    format!("The microphone could not be started ({e}). Check that one is connected, then try again."),
+                    format!("未能啟用麥克風（{e}）。請確認已連接麥克風，然後再試一次。"),
+                );
                 engine.set_state_and_emit(VoiceState::Error(error.clone()));
                 error
             })?;
@@ -125,9 +174,12 @@ pub async fn stop_listening(
         rms
     );
 
+    // Read only where a reason is given: it takes the database lock.
+    let language = || UiLanguage::read(&db);
+
     if samples.is_empty() {
         log::warn!("PTT returned empty buffer -- audio stream may have died");
-        return Ok(String::new());
+        return Err(Notice::NoSound.text(language()));
     }
 
     if samples.len() < 8000 {
@@ -135,24 +187,24 @@ pub async fn stop_listening(
             "Audio too short ({:.2}s), skipping transcription",
             duration_secs
         );
-        return Ok(String::new());
+        return Err(Notice::TooShort.text(language()));
     }
 
     if rms < 0.001 {
         log::warn!("Audio is silence (RMS {:.6}), skipping transcription", rms);
         if rms == 0.0 && samples.len() > 16000 {
-            let error = "Microphone permission denied. Grant access in System Settings > Privacy & Security > Microphone.".to_string();
+            let error = Notice::MicrophoneDenied.text(language());
             end.state = VoiceState::Error(error.clone());
             let _ = app_handle.emit("voice-error", json!({"error": error}));
             return Err(error);
         }
-        return Ok(String::new());
+        return Err(Notice::NoSound.text(language()));
     }
 
     _assistant_guard = match crate::chat_session::FOREGROUND.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
-            return Err("另一個助理任務進行中，請等完成後再試。".into());
+            return Err(Notice::AssistantBusy.text(language()));
         }
     };
 
@@ -170,7 +222,7 @@ pub async fn stop_listening(
     let text = engine.transcribe_command(&samples).await?;
 
     if text.is_empty() {
-        return Ok(String::new());
+        return Err(Notice::NoWords.text(language()));
     }
 
     // Save user message and notify chat panel
@@ -358,7 +410,7 @@ pub struct VoiceSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{TurnEnd, VoiceEngine, VoiceState};
+    use super::{Notice, TurnEnd, UiLanguage, VoiceEngine, VoiceState};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -438,5 +490,35 @@ mod tests {
         let cleared = at("end.status_shown = true;");
         assert!(status < cleared && cleared < at("engine.transcribe_command(&samples)"), "cleared from the first step that can fail");
         assert!(!body.contains("engine.set_state_and_emit(VoiceState::Idle)"), "no way out resets the state by hand and so none can forget to");
+    }
+
+    /// A recording with no sound, one under half a second and one with no
+    /// words in it used to end with no message: the user spoke and nothing
+    /// happened. Each now says what happened and what to do next. Those
+    /// reasons, and the ones that were written in one language only (no
+    /// microphone access, another task running, the microphone not
+    /// starting), are in the interface language.
+    #[test]
+    fn a_press_that_does_not_become_a_request_says_why_in_the_interface_language() {
+        let body = stop_path();
+        assert_eq!(body.matches("return Ok(String::new())").count(), 1, "only a stop with no recording in progress ends without a word");
+        for (notice, name) in [
+            (Notice::NoSound, "Notice::NoSound"),
+            (Notice::TooShort, "Notice::TooShort"),
+            (Notice::NoWords, "Notice::NoWords"),
+            (Notice::MicrophoneDenied, "Notice::MicrophoneDenied"),
+            (Notice::AssistantBusy, "Notice::AssistantBusy"),
+        ] {
+            assert!(body.contains(&format!("{name}.text(language())")), "the stop path gives {name} in the interface language");
+            let (english, chinese) = (notice.text(UiLanguage::En), notice.text(UiLanguage::ZhHk));
+            assert!(english.is_ascii() && english.ends_with('.'), "{english}");
+            assert!(chinese.ends_with('。') && !chinese.contains(['.', ',', '!', '?', ':', ';']), "written Chinese, full-width punctuation: {chinese}");
+        }
+        assert_eq!(Notice::NoWords.text(UiLanguage::ZhHk), "未能辨識本次內容，請重說一次或輸入文字。", "the copybook's sentence");
+        assert!(Notice::MicrophoneDenied.text(UiLanguage::ZhHk).starts_with("尚未取得麥克風權限。"), "the copybook's sentence, then where to allow it");
+
+        let code = include_str!("commands.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(!code.contains("Microphone unavailable: "), "a microphone that does not start is reported in the interface language too");
+        assert!(code.contains("未能啟用麥克風（{e}）。"));
     }
 }
