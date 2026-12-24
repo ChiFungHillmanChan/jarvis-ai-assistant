@@ -722,6 +722,18 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// What a refresh token that could not be read from the Keychain means.
+/// Only "no such item" is nobody signed in. Any other failure (a locked
+/// Keychain, a refused read) is reported as a failure, so a signed-in user
+/// is not told to sign in again.
+fn refresh_token_unread(error: String) -> AccountError {
+    if KeychainStore::is_not_found(&error) {
+        AccountError::NotSignedIn
+    } else {
+        AccountError::Failed(error)
+    }
+}
+
 pub async fn bind_first_free(ports: &[u16]) -> Option<(TcpListener, u16)> {
     for &port in ports {
         if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
@@ -1000,8 +1012,7 @@ impl CognitoSession {
         if let Some(token) = self.live_access_token() {
             return Ok(token);
         }
-        let refresh = KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-            .map_err(|_| AccountError::NotSignedIn)?;
+        let refresh = KeychainStore::get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(refresh_token_unread)?;
         match self
             .token_request(&[
                 ("grant_type", "refresh_token"),
@@ -1626,6 +1637,19 @@ mod tests {
         let status = session.status(false).await;
         assert!(status.available);
         assert!(!status.signed_in);
+    }
+
+    /// Only a Keychain with no such item means nobody is signed in. A read
+    /// that failed for another reason (a locked Keychain, a refused read)
+    /// is a failure to report: the account is still there, and nobody is
+    /// told to sign in again.
+    #[test]
+    fn a_keychain_read_that_failed_is_not_a_sign_out() {
+        let missing = KeychainStore::get("com.jarvis.account.never-saved", KEYCHAIN_ACCOUNT).unwrap_err();
+        assert_eq!(refresh_token_unread(missing), AccountError::NotSignedIn);
+        for failed in ["keychain get: User interaction is not allowed.", "keychain get: The user name or passphrase you entered is not correct.", "utf8: invalid utf-8 sequence of 1 bytes from index 0"] {
+            assert_eq!(refresh_token_unread(failed.to_string()), AccountError::Failed(failed.to_string()), "{failed}");
+        }
     }
 
     #[tokio::test]
