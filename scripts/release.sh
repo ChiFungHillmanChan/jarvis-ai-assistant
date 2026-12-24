@@ -194,7 +194,20 @@ else
   echo "==> Free build: account sign-in and checkout are left out"
 fi
 
-echo "==> 0/10 Checking the release notes, then running the checks CI runs"
+echo "==> 0/10 Checking the version and the release notes, then running the checks CI runs"
+# A release that completed is tagged, at the very end of this script. One that
+# stopped earlier left no tag and put its version bump back (step 1), so it can
+# be run again as it is. Refusing a tagged version here keeps it so: the tag is
+# the one thing this script does after its release commit, and it must not be
+# able to fail there. It also keeps a released version from being built a
+# second time, which would upload over the files the live manifest points at.
+require_untagged_version() {
+  if git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; then
+    echo "Refused: v${VERSION} is already tagged, so that release was completed. Choose the next version. Nothing was built."
+    exit 1
+  fi
+}
+require_untagged_version
 # RELEASE_NOTES.md becomes "notes" in latest.json: the update toast and the
 # Chinese download page. Its first line has to name this version, as the
 # first line of RELEASE_NOTES.en.md has to for the English notes (step 9), so
@@ -232,6 +245,23 @@ release_check "Rust tests" npm test
 release_check "large futures guard" cargo clippy --manifest-path src-tauri/Cargo.toml -- -D unknown-lints -A clippy::all -D clippy::large_futures
 
 echo "==> 1/10 Bumping version to ${VERSION}"
+# From here until the release commit near the end, the tree holds the new
+# version in files git tracks (the build adds Cargo.lock to them). If the
+# script stops in between, for whatever reason (a failed build, a rejected
+# notarization, "N" at step 7, a failed upload, Ctrl-C), they are put back, so
+# that the clean tree check at the top lets the release be run again as it is.
+# The script still ends with the status it stopped with.
+VERSION_FILES=(package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock)
+undo_version_bump() {
+  echo ""
+  echo "The release stopped before its release commit. Restoring the version files, so that it can be run again:"
+  if git checkout HEAD -- "${VERSION_FILES[@]}"; then
+    echo "  restored: ${VERSION_FILES[*]}"
+  else
+    echo "  WARNING: they could not be restored. Run: git checkout HEAD -- ${VERSION_FILES[*]}"
+  fi
+}
+trap undo_version_bump EXIT
 node -e 'const fs=require("fs"); const p=JSON.parse(fs.readFileSync("package.json")); p.version=process.argv[1]; fs.writeFileSync("package.json", JSON.stringify(p,null,2)+"\n");' "${VERSION}"
 node -e 'const fs=require("fs"); const f="src-tauri/tauri.conf.json"; const p=JSON.parse(fs.readFileSync(f)); p.version=process.argv[1]; fs.writeFileSync(f, JSON.stringify(p,null,2)+"\n");' "${VERSION}"
 sed -i.bak -E "s/^(version = )\"[^\"]+\"$/\1\"${VERSION}\"/" src-tauri/Cargo.toml
@@ -431,8 +461,10 @@ fi
 
 echo ""
 echo "==> Committing release artifacts and tagging v${VERSION}"
-git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock RELEASE_NOTES.md
+git add "${VERSION_FILES[@]}" RELEASE_NOTES.md
 git commit -m "release: v${VERSION}"
+# The version files are committed: nothing is put back from here on.
+trap - EXIT
 git tag "v${VERSION}"
 
 echo ""

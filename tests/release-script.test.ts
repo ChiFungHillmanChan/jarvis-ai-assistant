@@ -310,6 +310,114 @@ test('a failing check stops the release before anything is built, and says which
   }
 });
 
+/** A checkout holding the files a release rewrites, committed at version 1.0.2. */
+function versionedCheckout(t: TestContext): string {
+  const work = join(scratch(t), 'work');
+  mkdirSync(join(work, 'src-tauri'), { recursive: true });
+  git(work, 'init', '-q', '-b', 'main');
+  writeFileSync(join(work, 'package.json'), `${JSON.stringify({ name: 'jarvis', version: '1.0.2' }, null, 2)}\n`);
+  writeFileSync(join(work, 'src-tauri/tauri.conf.json'), `${JSON.stringify({ productName: 'JARVIS', version: '1.0.2' }, null, 2)}\n`);
+  writeFileSync(join(work, 'src-tauri/Cargo.toml'), '[package]\nname = "jarvis"\nversion = "1.0.2"\n\n[dependencies]\nserde = { version = "1.0.2" }\n');
+  writeFileSync(join(work, 'src-tauri/Cargo.lock'), '[[package]]\nname = "jarvis"\nversion = "1.0.2"\n');
+  writeFileSync(join(work, 'RELEASE_NOTES.md'), 'JARVIS v9.9.9\n');
+  git(work, 'add', '.');
+  git(work, 'commit', '-q', '-m', 'release: v1.0.2');
+  return work;
+}
+
+/** Step 1 of release.sh for version 9.9.9 in such a checkout, followed by `ending`: what the rest of the script did. */
+function bumpThen(t: TestContext, ending: string) {
+  const work = versionedCheckout(t);
+  const block = part('echo "==> 1/10', 'echo "==> 2/10');
+  const run = spawnSync('bash', ['-c', `set -euo pipefail\nVERSION=9.9.9\n${block}\n${ending}`], { cwd: work, encoding: 'utf8', env: gitEnv });
+  return { work, status: run.status, out: run.stdout + run.stderr, dirty: git(work, 'status', '--porcelain'), version: JSON.parse(readFileSync(join(work, 'package.json'), 'utf8')).version };
+}
+
+// The bump reached all three files it writes.
+const bumped = `grep -q '"version": "9.9.9"' package.json && grep -q '"version": "9.9.9"' src-tauri/tauri.conf.json && grep -q '^version = "9.9.9"$' src-tauri/Cargo.toml && echo BUMPED`;
+
+test('a release that stops after the version bump puts the version files back, so it can be run again', t => {
+  for (const [stopped, status] of [
+    ['false', 1],                                                         // a failed build or a rejected notarization
+    ['exit 7', 7],                                                        // "N" at step 7, an unreachable download
+    ['echo \'version = "9.9.9"\' >> src-tauri/Cargo.lock; false', 1],     // the build had rewritten Cargo.lock
+    ['git add package.json src-tauri/Cargo.toml; false', 1],              // the release commit itself failed
+  ] as const) {
+    const run = bumpThen(t, `${bumped}\n${stopped}\necho NOT-REACHED`);
+    assert.match(run.out, /BUMPED/, `${stopped}: the version was bumped first: ${run.out}`);
+    assert.doesNotMatch(run.out, /NOT-REACHED/);
+    assert.equal(run.status, status, `${stopped}: the script still ends with the status it stopped with`);
+    assert.equal(run.dirty, '', `${stopped}: the tree is clean again, so the next run is not refused`);
+    assert.equal(run.version, '1.0.2');
+    assert.match(run.out, /The release stopped before its release commit\. Restoring the version files, so that it can be run again:/);
+  }
+});
+
+test('a release that completes keeps its version: it is committed and tagged, and nothing is put back', t => {
+  const commit = part('echo "==> Committing release artifacts', 'git tag "v${VERSION}"\n', true);
+  const run = bumpThen(t, `${commit}\necho REACHED-THE-END`);
+  assert.equal(run.status, 0, run.out);
+  assert.match(run.out, /REACHED-THE-END/);
+  assert.doesNotMatch(run.out, /Restoring the version files/);
+  assert.equal(run.dirty, '');
+  assert.equal(git(run.work, 'log', '-1', '--format=%s'), 'release: v9.9.9');
+  assert.equal(git(run.work, 'tag', '--points-at', 'HEAD'), 'v9.9.9');
+  assert.equal(JSON.parse(git(run.work, 'show', 'HEAD:package.json')).version, '9.9.9');
+  assert.match(git(run.work, 'show', 'HEAD:src-tauri/Cargo.toml'), /^version = "9\.9\.9"$/m);
+  assert.match(git(run.work, 'show', 'HEAD:src-tauri/Cargo.toml'), /serde = \{ version = "1\.0\.2" \}/, 'a dependency that happens to share the old version is left alone');
+});
+
+/** The tag check of release.sh for `version`, run in `work`. */
+function tagCheck(work: string, version: string) {
+  const block = part('require_untagged_version() {', '\nrequire_untagged_version\n', true);
+  const run = spawnSync('bash', ['-c', `set -euo pipefail\nVERSION=${version}\n${block}\necho TAG-CHECK-PASSED`], { cwd: work, encoding: 'utf8', env: gitEnv });
+  return { passed: run.status === 0 && run.stdout.includes('TAG-CHECK-PASSED'), status: run.status, out: run.stdout + run.stderr };
+}
+
+test('a version that is already tagged is refused before anything is built: the tag after the release commit cannot fail', t => {
+  const { work } = checkout(t);
+  git(work, 'tag', 'v1.0.2');
+  assert.ok(tagCheck(work, '1.0.3').passed);
+  const run = tagCheck(work, '1.0.2');
+  assert.deepEqual([run.passed, run.status], [false, 1], run.out);
+  assert.match(run.out, /Refused: v1\.0\.2 is already tagged, so that release was completed\. Choose the next version\. Nothing was built\./);
+});
+
+test('everything that can refuse a release comes before the version bump, and the bump is undone until the release commit', () => {
+  const order = [
+    '\nrequire_origin_main\n',
+    '\nexport_build_settings "${REPO_ROOT}/.env"\n',
+    'RELEASE_MODES=0',
+    '\nrequire_untagged_version\n',
+    '\nrequire_release_notes\n',
+    '\nrelease_check "large futures guard"',
+    'echo "==> 1/10',
+    '\ntrap undo_version_bump EXIT\n',
+    '\nnode -e ',
+    '\nnpm run tauri build',
+    'echo "==> 7/10',
+    'echo "==> 8/10',
+    '\ngit commit -m "release: v${VERSION}"\n',
+    '\ntrap - EXIT\n',
+    '\ngit tag "v${VERSION}"\n',
+  ];
+  const at = order.map(marker => script.indexOf(marker));
+  assert.deepEqual(order.filter((_, index) => at[index] < 0), [], 'each of these is in release.sh');
+  assert.deepEqual(at, [...at].sort((a, b) => a - b), 'in this order');
+  assert.equal(script.split('\ntrap ').length - 1, 2, 'the restore is armed once and removed once');
+});
+
+test('release.sh is the only script that publishes a build', () => {
+  // A second script that notarizes or uploads would go round every check
+  // above. The one there was, for finishing a failed release by hand, has
+  // gone: a release that stops is now simply run again.
+  const scripts = new URL('../scripts/', import.meta.url);
+  for (const name of readdirSync(scripts)) {
+    if (name === 'release.sh' || !/\.(sh|mjs)$/.test(name)) continue;
+    assert.doesNotMatch(readFileSync(new URL(name, scripts), 'utf8'), /notarytool submit|aws s3 cp/, `scripts/${name} publishes a build without the checks of release.sh`);
+  }
+});
+
 const builtApp = 'bundle/macos/JARVIS.app';
 const builtDmg = 'bundle/dmg/JARVIS_9.9.9_aarch64.dmg';
 // What spctl prints for the released app and DMG (on stderr).
