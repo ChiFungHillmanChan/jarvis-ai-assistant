@@ -122,3 +122,52 @@ test('a stopped run is not sent again, while one that only failed still can be',
   await until(() => sent('send_message').length === 2, 'a failed run is sent again when asked');
   assert.equal(sent('send_message')[1].args.retryOf, failed.args.runId);
 });
+
+/** What Settings reports for the assistant's Google account. */
+const google = (state: string, gmail: boolean) => ({ google_accounts: { main: { state, name: null, email: null, gmail, calendar: state !== 'not_connected' }, others: [] } });
+
+/** What a suggestion leaves in the composer. */
+async function suggested(page: ReturnType<typeof show>, name: string) {
+  const before = page.draft();
+  page.click(name);
+  await until(() => page.draft() !== before, `"${name}" fills the composer`);
+  return page.draft();
+}
+
+test('a first-chat suggestion types its request in the interface language', async () => {
+  const english = show(google('connected', true));
+  await until(() => english.has('Find email to follow up'), 'both suggestions, with Gmail connected');
+  assert.equal(await suggested(english, 'Review my calendar'), 'What is on my calendar today?');
+  assert.equal(await suggested(english, 'Find email to follow up'), 'Show the email waiting for a reply in my connected Google account.');
+
+  const chinese = show(google('connected', true), 'zh-HK');
+  await until(() => chinese.text().includes('需要處理甚麼工作？') && chinese.has('尋找待跟進郵件'), 'the panel is in Chinese');
+  assert.equal(await suggested(chinese, '查看我的日曆'), '我今天有甚麼安排？');
+  assert.equal(await suggested(chinese, '尋找待跟進郵件'), '列出我已連接的 Google 帳戶中待回覆的郵件。');
+});
+
+test('the mail suggestion is offered only when the assistant can read Gmail', async () => {
+  // The default setup connects Calendar and no mail (pages/QuickSetup.tsx).
+  const afterSetup = show(google('connected', false));
+  await until(() => afterSetup.text().includes('What would you like to get done?') && sent('google_accounts').length === 1, 'the connection has been read');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(afterSetup.has('Review my calendar'), 'the calendar suggestion works right after setup');
+  assert.ok(!afterSetup.has('Find email to follow up'), 'no mail suggestion without Gmail');
+
+  // A grant that has to be renewed cannot read mail either.
+  const lapsed = show(google('reconnect', true));
+  await until(() => lapsed.text().includes('What would you like to get done?') && sent('google_accounts').length === 1, 'the connection has been read');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(!lapsed.has('Find email to follow up'));
+
+  // Not offered while the connection is unknown, or when it cannot be read.
+  const unknown = show();
+  await until(() => unknown.text().includes('What would you like to get done?') && sent('google_accounts').length === 1, 'the connection is being read');
+  assert.ok(unknown.has('Review my calendar') && !unknown.has('Find email to follow up'));
+  sent('google_accounts')[0].reject('The Google account could not be read.');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(!unknown.has('Find email to follow up'));
+
+  const connected = show(google('connected', true));
+  await until(() => connected.has('Find email to follow up'), 'offered once Gmail is connected');
+});
