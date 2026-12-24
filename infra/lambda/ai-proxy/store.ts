@@ -24,11 +24,20 @@ import { onWaitlist } from './waitlist';
 export const LEASE_SECONDS = 360;
 const USAGE_TTL_DAYS = 400;
 const HK_OFFSET_MS = 8 * 3_600_000;
+/** Times the allowance meter sends its transaction while DynamoDB keeps reporting a conflict: about 0.4 s of waiting at most. */
+export const METER_ATTEMPTS = 7;
 
 type Send = (cmd: any) => Promise<any>;
 
 const isConditionFailed = (error: unknown): boolean =>
   typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'ConditionalCheckFailedException';
+
+/** DynamoDB's reason code for each write of a cancelled transaction, in the order sent; null when the error is not a cancelled transaction. */
+function cancellationCodes(error: unknown): string[] | null {
+  if (typeof error !== 'object' || error === null || (error as { name?: unknown }).name !== 'TransactionCanceledException') return null;
+  const reasons = (error as { CancellationReasons?: unknown }).CancellationReasons;
+  return Array.isArray(reasons) ? reasons.map(reason => String((reason as { Code?: unknown } | null)?.Code ?? 'None')) : [];
+}
 
 const epochSeconds = (now: Date): number => Math.floor(now.getTime() / 1000);
 
@@ -238,7 +247,8 @@ export function cachedSecret(read: () => Promise<string | undefined>): () => Pro
 /** Thrown, by name only, when a direct provider has no key: converse falls back to Bedrock. */
 const keyMissing = () => Object.assign(new Error('provider key unavailable'), { name: 'ResourceNotFoundException' });
 
-export function createDeps(env: Record<string, string | undefined>): Deps {
+/** `sleep` is the meter's wait between attempts; replaced in tests. */
+export function createDeps(env: Record<string, string | undefined>, sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))): Deps {
   const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
   const send: Send = cmd => ddb.send(cmd);
   const limitsTable = env.AI_LIMITS_TABLE!;
@@ -383,8 +393,8 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
     async meter(record) {
       // The period keeps the HK$ rate in effect when it was first used: the allowance is shown at that rate.
       const { hkdPerUsdE4 } = await config();
-      // The Put is conditional so converse's one retry with the same record cannot count the period twice.
-      await send(new TransactWriteCommand({
+      // The Put is conditional so the same record sent again (below, or by converse's one retry) cannot count the period twice.
+      const write = () => send(new TransactWriteCommand({
         TransactItems: [
           { Put: { TableName: usageTable, Item: usageItem(record), ConditionExpression: 'attribute_not_exists(sk)' } },
           {
@@ -398,6 +408,21 @@ export function createDeps(env: Record<string, string | undefined>): Deps {
           },
         ],
       }));
+      // Two of a user's requests that finish together write the same period row, and DynamoDB cancels one of the
+      // transactions with TransactionConflict. The SDK does not send a cancelled transaction again, so it is done here.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await write();
+          return;
+        } catch (error) {
+          const codes = cancellationCodes(error);
+          // The usage row (the first write) is already there: an earlier attempt was applied, so the request is recorded.
+          if (codes?.[0] === 'ConditionalCheckFailed') return;
+          if (!codes?.includes('TransactionConflict') || attempt === METER_ATTEMPTS) throw error;
+        }
+        // A short random wait, as mutate() in the credit code, keeps the two writers from colliding again.
+        await sleep(Math.floor(Math.random() * 20 * Math.min(attempt, 5)));
+      }
     },
     credits: {
       load: userId => loadState(credits, userId),
