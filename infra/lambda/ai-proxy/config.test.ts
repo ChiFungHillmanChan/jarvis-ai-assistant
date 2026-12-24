@@ -122,8 +122,9 @@ test('a row built from the shipped defaults with the two runbook overrides is va
   assert.deepEqual(config.models, DEFAULT_CONFIG.models);
 });
 
-test('automatic trials ship off (free credit is granted by the founder), with 30 days and 5 a day ready for a row that switches them on', () => {
-  assert.deepEqual([DEFAULT_CONFIG.autoTrialCreditMicros, DEFAULT_CONFIG.autoTrialDays, DEFAULT_CONFIG.autoTrialMaxPerDay], [0, 30, 5]);
+test('automatic trials ship off (free credit is granted by the founder), with 30 days and 100 a day ready for a row that switches them on', () => {
+  // 100 a day is what the live production row has held since 2026-12-24; the shipped value applies only where no row is stored.
+  assert.deepEqual([DEFAULT_CONFIG.autoTrialCreditMicros, DEFAULT_CONFIG.autoTrialDays, DEFAULT_CONFIG.autoTrialMaxPerDay], [0, 30, 100]);
   assert.deepEqual(effectiveConfig(undefined).config, DEFAULT_CONFIG, 'a missing row uses the shipped config, so no env gives automatic trials');
 });
 

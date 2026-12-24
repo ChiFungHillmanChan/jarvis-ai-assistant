@@ -3,7 +3,7 @@ import type { AiConfig, Workload } from './config';
 import { balanceMicros, centsE8, centsFromE8, formatHkd, formatRate, isExpired, lotStatus, microsToHkdCents, microsToHkdCentsUp, spendOrder } from './credits';
 import type { CreditState, HistoryEntry, HistoryKind, Lot, LotStatus, Notice, NoticeKind } from './credits';
 import { hkMonth } from './entitlement';
-import type { JarvisAiStatus, Plan } from './entitlement';
+import type { JarvisAiStatus, NoAccess, Plan } from './entitlement';
 
 /**
  * What the app is told about top-up credit. Pure: the handlers read the rows and these functions shape them.
@@ -49,11 +49,14 @@ export interface CreditFields {
   notices: NoticeView[];
 }
 
-/** The existing status fields, where `source` and `state` gain the values top-ups add. */
+/**
+ * The existing status fields, where `source` and `state` gain the values top-ups add. `detail` and `trialEndedAt`
+ * (see noAccess) are present only while `state` is `none`: the keys are left out otherwise, never null.
+ */
 export type JarvisAiWithCredit = Omit<JarvisAiStatus, 'source' | 'state'> & {
   source: JarvisAiStatus['source'] | 'topup';
   state: JarvisAiStatus['state'] | 'topup' | 'debt';
-} & CreditFields;
+} & CreditFields & { detail?: NoAccess['detail']; trialEndedAt?: string };
 
 /** Most lots listed: the spendable ones first, then the newest of the rest. */
 export const MAX_LOTS_SHOWN = 50;
@@ -100,10 +103,12 @@ export const noticeView = (notice: Notice): NoticeView => ({
 /**
  * The `jarvisAi` object of GET /me. `base` is what /me reported before top-ups and is kept as it is, except:
  * an open dispute reports `suspended`, a debt reports `debt`, and a user with no plan but with credit is entitled
- * through `topup`. `period` is the usage row of `usagePeriodKey`.
+ * through `topup`. `period` is the usage row of `usagePeriodKey`. `why` (noAccess) is reported only when the state
+ * shown is still `none` after that.
  */
 export function jarvisAiWithCredit(
   base: JarvisAiStatus, plan: Plan, state: CreditState, period: Record<string, unknown> | undefined, notices: Notice[], config: AiConfig, now: Date,
+  why: NoAccess | null = null,
 ): JarvisAiWithCredit {
   const active = spendOrder(state.lots, now);
   const others = state.lots.filter(lot => !active.includes(lot)).sort((a, b) => Date.parse(b.purchasedAt) - Date.parse(a.purchasedAt));
@@ -141,6 +146,7 @@ export function jarvisAiWithCredit(
       }];
     })) as CreditFields['usage_by_feature'],
     notices: notices.slice(0, MAX_NOTICES_SHOWN).map(noticeView),
+    ...(status.state === 'none' && why ? why : {}),
   };
 }
 

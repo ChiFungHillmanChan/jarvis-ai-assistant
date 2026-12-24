@@ -27,7 +27,7 @@
     "trialCreditMicros": 20000000,
     "autoTrialCreditMicros": 0,
     "autoTrialDays": 30,
-    "autoTrialMaxPerDay": 5,
+    "autoTrialMaxPerDay": 100,
     "globalPause": false,
     "subscriptionAccess": true,
     "globalDailyCapMicros": 10000000,

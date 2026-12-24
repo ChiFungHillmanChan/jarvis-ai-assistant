@@ -3,6 +3,7 @@ import { FetchError, JwksNotAvailableInCacheError } from 'aws-jwt-verify/error';
 import { clientInfo } from '../me/body';
 import { converse } from './converse';
 import type { Sink } from './converse';
+import { writeEdgeLog } from './log';
 import { createDeps } from './store';
 
 declare const awslambda: {
@@ -16,9 +17,14 @@ const verifier = CognitoJwtVerifier.create({
   clientId: process.env.USER_POOL_CLIENT_ID!,
 });
 const deps = createDeps(process.env);
+/**
+ * A request ends by itself this long before the Lambda limit, which would kill it without a log line, a usage row
+ * or the release of its in-flight slot. The margin is the time left for the billing writes that follow.
+ */
+const DEADLINE_MARGIN_MS = 10_000;
 
 /** Never logs the token, the request body, or error text: any of them can contain user content. */
-export const handler = awslambda.streamifyResponse(async (event, responseStream) => {
+export const handler = awslambda.streamifyResponse(async (event, responseStream, context) => {
   let out: any = null;
   let writable = true;
   let ended = false;
@@ -38,7 +44,10 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
   };
 
   try {
-    if (event.requestContext?.http?.method !== 'POST' || event.rawPath !== '/v1/converse') return fail(404, { error: 'not_found' });
+    if (event.requestContext?.http?.method !== 'POST' || event.rawPath !== '/v1/converse') {
+      writeEdgeLog('not_found');
+      return fail(404, { error: 'not_found' });
+    }
 
     const authorization: unknown = event.headers?.authorization;
     const token = typeof authorization === 'string' && authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
@@ -56,6 +65,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
         console.log(JSON.stringify({ event: 'jwks_unavailable' }));
         return fail(503, { error: 'upstream_error' });
       }
+      writeEdgeLog('unauthenticated');
       return fail(401, { error: 'unauthenticated' });
     }
 
@@ -85,9 +95,12 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       },
       end,
     };
-    await converse(deps, { userId, username, appVersion }, raw, sink);
+    await converse(deps, { userId, username, appVersion }, raw, sink, Date.now() + context.getRemainingTimeInMillis() - DEADLINE_MARGIN_MS);
   } catch {
-    if (!out) fail(500, { error: 'upstream_error' });
+    if (!out) {
+      writeEdgeLog('internal_error');
+      fail(500, { error: 'upstream_error' });
+    }
   } finally {
     end();
   }

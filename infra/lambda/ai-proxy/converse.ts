@@ -3,10 +3,10 @@ import type { AiConfig, CatalogEntry, Workload } from './config';
 import type { Reserved } from './credit-store';
 import { admit } from './credits';
 import type { CreditState, Reservation, ReserveRequest, Split } from './credits';
-import { ensureTrial, resolvePlan } from './entitlement';
+import { autoTrialGrant, ensureTrial, noAccess, resolvePlan } from './entitlement';
 import type { Grant, GrantItem } from './entitlement';
 import { userHash } from './log';
-import type { RequestLog } from './log';
+import type { GlobalLevelMetric, RequestLog } from './log';
 import { billedMicros, costMicros, estimateUsage, maxBilledMicros } from './pricing';
 import type { Usage } from './pricing';
 import { parseRequest } from './request';
@@ -26,7 +26,6 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
 
 export const RATE_PER_MINUTE: Record<Workload, number> = { chat: 30, mail_analysis: 30, mail_sort: 150, voice: 30 };
 export const MAX_IN_FLIGHT = 8;
-export const DAILY_ALERT_MICROS = 20_000_000;
 /** An open stream that has written nothing for this long gets an SSE comment line, so clients and proxies do not time out on silence. */
 export const KEEP_ALIVE_MS = 15_000;
 
@@ -124,6 +123,7 @@ export interface Deps {
   credits: CreditDeps;
   log(entry: RequestLog): void;
   dailyAlarm(userHash: string): void;
+  globalLevelAlarm(metric: GlobalLevelMetric): void;
   globalCeilingAlarm(): void;
 }
 
@@ -135,13 +135,40 @@ function codeForOpenError(error: unknown): ErrorCode {
   return 'upstream_error';
 }
 
-export async function converse(deps: Deps, caller: { userId: string; username: string; appVersion: string | null }, raw: string, sink: Sink): Promise<void> {
+/**
+ * What the log keeps of a model that failed to open: the error's HTTP status when it carries one (the Anthropic and
+ * OpenAI SDKs set `status`), else its name when that is a plain identifier. Never its message.
+ */
+function openFailure(error: unknown): string {
+  const { status, name } = (typeof error === 'object' && error !== null ? error : {}) as { status?: unknown; name?: unknown };
+  if (Number.isInteger(status)) return String(status);
+  return typeof name === 'string' && /^\w{1,64}$/.test(name) ? name : 'unknown';
+}
+
+/**
+ * `finishBy` is the time (epoch milliseconds, on the clock of deps.now()) at which the request must be finished. The
+ * Lambda kills a request at its own limit without running any `finally`: no log line, no usage row, and the in-flight
+ * slot is never given back. So at `finishBy` the request ends by itself: a model that has not opened is given up, and
+ * an open stream is left unread and billed for what it produced.
+ */
+export async function converse(deps: Deps, caller: { userId: string; username: string; appVersion: string | null }, raw: string, sink: Sink, finishBy = Infinity): Promise<void> {
   const startedAt = deps.now().getTime();
   const entry: RequestLog = {
     userHash: userHash(caller.userId), workload: null, modelId: null, status: 'ok', code: null,
     inputTokens: 0, outputTokens: 0, billedMicros: 0, latencyMs: 0, meterFailed: false,
+    requestId: null, appVersion: caller.appVersion,
   };
   let streaming = false;
+
+  let pastDeadline = false;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Resolves at `finishBy`, and never when no time was given. The timer is cleared in the last `finally` below. */
+  const deadline = new Promise<void>(resolve => {
+    if (finishBy === Infinity) return;
+    deadlineTimer = setTimeout(() => { pastDeadline = true; resolve(); }, Math.max(0, finishBy - startedAt));
+  });
+  /** True when the deadline ended the request: the model was given up before it opened, or its stream was cut. */
+  let timedOut = false;
 
   // While the stream is open and quiet (a held reply, slow reasoning, metering) a keep-alive goes out every
   // KEEP_ALIVE_MS. The timer runs only between start() and the last event (`done` or `error`); the `finally`
@@ -182,16 +209,20 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
     const request = parseRequest(raw);
     if (!request) return refuse('bad_request', {}, 'error');
     entry.workload = request.workload;
+    entry.requestId = request.requestId;
 
     const [{ meta, grants: stored }, config, credit, override] = await Promise.all([
       deps.loadUser(caller.userId), deps.loadConfig(), deps.credits.load(caller.userId), deps.loadOverride(caller.userId).catch(() => null),
     ]);
     const now = deps.now();
+    /** True when this request's automatic trial was refused because the day's limit is reached. */
+    let trialDayFull = false;
     const grants = await ensureTrial(caller.userId, meta, stored, config, now, {
       reload: () => deps.loadGrants(caller.userId),
       reserve: (day, max) => deps.reserveTrial(caller.userId, day, max),
       create: deps.createTrial,
       eligible: () => deps.trialEligible(caller.username),
+      dailyLimit: () => { trialDayFull = true; },
     });
     const plan = resolvePlan(meta, grants, config, now);
     const used = plan.periodKey ? await deps.periodUsed(caller.userId, plan.periodKey) : 0;
@@ -209,6 +240,16 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
       if (code === 'cap_reached') return refuse(code, { capMicros: plan.capMicros, periodEndsAt: plan.periodEndsAt });
       if (code === 'settle_balance') return refuse(code, { debtMicros: credit.debtMicros });
       if (code === 'insufficient_credit') return refuse(code, { balanceMicros: admission.balanceMicros, requiredMicros: admission.requiredMicros });
+      // A new account that would have been given its trial is held back only by the pause (ensureTrial writes none
+      // while paused): it is told the service is paused, not that it has no access. Trials off, or any grant row, and
+      // the answer is as before.
+      if (code === 'not_entitled' && config.globalPause && grants.length === 0 && autoTrialGrant(caller.userId, config, now) !== null) return refuse('paused');
+      // Where the server knows why there is no access, the app is told, and the log line says the same.
+      const why = code === 'not_entitled' ? noAccess(plan, grants, trialDayFull) : null;
+      if (why) {
+        entry.detail = why.detail;
+        return refuse(code, { detail: why.detail });
+      }
       return refuse(code);
     }
 
@@ -249,27 +290,63 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
         inferenceConfig: { maxTokens: request.maxTokens },
       });
 
-      // Each model in turn until one opens; the error of the last one decides the refusal.
+      // Each model in turn until one opens; the error of the last one decides the refusal. Past the deadline no
+      // model is tried, and one that has not answered by then is given up.
       let modelId = servable[0];
       let events: AsyncIterable<Record<string, any>> | null = null;
       let lastError: unknown;
+      /** The first model that failed to open, kept for the log when a later one serves the request. */
+      let firstFailure: { modelId: string; error: unknown } | null = null;
       for (const candidate of servable) {
+        if (pastDeadline) { timedOut = true; break; }
         modelId = candidate;
         try {
-          events = await deps.openStream(CATALOG[modelId], input(modelId));
+          const stream = await Promise.race([deps.openStream(CATALOG[modelId], input(modelId)), deadline]);
+          if (!stream) { timedOut = true; break; }
+          events = stream;
           break;
         } catch (error) {
           lastError = error;
+          firstFailure ??= { modelId, error };
         }
       }
-      if (events === null) return refuse(codeForOpenError(lastError), {}, 'error');
+      if (events === null) {
+        if (timedOut) entry.detail = 'deadline';
+        return refuse(timedOut ? 'upstream_error' : codeForOpenError(lastError), {}, 'error');
+      }
       entry.modelId = modelId;
+      // Without this the line of a request that fell back is an ordinary success: a dead provider key would show nowhere.
+      if (firstFailure) {
+        entry.fallbackFrom = firstFailure.modelId;
+        entry.fallbackReason = openFailure(firstFailure.error);
+      }
       const catalog = CATALOG[modelId];
+
+      /**
+       * The model's events until the deadline. Past it the stream is left unread and ends with a throw, which
+       * relay() reports as a failed stream: what was streamed is billed and the client gets the error event.
+       */
+      const untilDeadline = async function* (stream: AsyncIterable<Record<string, any>>) {
+        const iterator = stream[Symbol.asyncIterator]();
+        let ended = false;
+        try {
+          for (;;) {
+            const next = await Promise.race([iterator.next(), deadline]);
+            if (!next) { timedOut = true; throw new Error('deadline'); }
+            if (next.done) { ended = true; return; }
+            yield next.value;
+          }
+        } finally {
+          // Reading stopped before the stream ended (the deadline, or relay() met a failure): the stream is closed.
+          // Not awaited, because a stalled stream may never answer.
+          if (!ended) iterator.return?.().catch(() => {});
+        }
+      };
 
       opened = true;
       start();
       streaming = true;
-      const summary = await relay(events, { dsml: catalog.dsml, hasTools: request.tools !== null }, send);
+      const summary = await relay(untilDeadline(events), { dsml: catalog.dsml, hasTools: request.tools !== null }, send);
 
       const tokens: Usage | null = summary.usage ?? (summary.streamedChars > 0 ? estimateUsage(request.requestChars, summary.streamedChars) : null);
       let billed = 0;
@@ -314,15 +391,19 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
             try { await deps.meter(record); } catch { entry.meterFailed = true; }
           }
         }
-        // The alarm is best effort: a failing counter must not fail a request that was already served.
+        // The alarms are best effort: a failing counter must not fail a request that was already served.
+        const cap = config.globalDailyCapMicros;
+        /** True when this request's charge took a day's total from below `level` to it or past it: once per day per level. */
+        const crossed = (total: number, level: number) => total >= level && total - billed < level;
         try {
-          const dailyTotal = await limits.addDaily(caller.userId, billed, now);
-          if (dailyTotal >= DAILY_ALERT_MICROS && dailyTotal - billed < DAILY_ALERT_MICROS) deps.dailyAlarm(entry.userHash);
+          // One user spending a quarter of what the whole service may spend in a day is worth a look, whatever the ceiling is.
+          if (crossed(await limits.addDaily(caller.userId, billed, now), cap / 4)) deps.dailyAlarm(entry.userHash);
         } catch { /* best effort */ }
         try {
           const total = await limits.addGlobalDaily(billed, now);
-          const cap = config.globalDailyCapMicros;
-          if (total >= cap && total - billed < cap) deps.globalCeilingAlarm();
+          if (crossed(total, cap / 2)) deps.globalLevelAlarm('GlobalDailyHalfReached');
+          if (crossed(total, cap * 4 / 5)) deps.globalLevelAlarm('GlobalDaily80Reached');
+          if (crossed(total, cap)) deps.globalCeilingAlarm();
         } catch { /* best effort */ }
         entry.inputTokens = tokens.inputTokens;
         entry.outputTokens = tokens.outputTokens;
@@ -335,6 +416,7 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
       if (summary.failed) {
         entry.status = 'error';
         entry.code = 'upstream_error';
+        if (timedOut) entry.detail = 'deadline';
         send({ type: 'error', code: 'upstream_error' });
       } else {
         send({
@@ -357,6 +439,7 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
     else sink.fail(ERROR_STATUS.upstream_error, { error: 'upstream_error' });
   } finally {
     stopKeepAlive();
+    clearTimeout(deadlineTimer);
     entry.latencyMs = deps.now().getTime() - startedAt;
     deps.log(entry);
   }
