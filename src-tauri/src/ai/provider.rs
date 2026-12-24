@@ -627,7 +627,7 @@ pub(crate) async fn chat<W: Wire>(wire: &W, request: ChatRequest, turn: Turn<'_>
         let final_round = number + 1 == max_rounds;
         let (round, runs, refused) = one_request(wire, &mut conversation, &tools, final_round, &turn, &mut meter, &mut speech).await?;
         if runs {
-            let results = tools::REFUSED_IN_ROUND.scope(std::cell::Cell::new(false), run_calls(&round.calls, &turn, &mut speech)).await;
+            let results = tools::UNANSWERED_IN_ROUND.scope(std::cell::Cell::new(false), run_calls(&round.calls, &turn, &mut speech)).await;
             let answers = wire.answers_after_tools(&round);
             let text = round.text();
             let stop = round.stop.clone();
@@ -1018,13 +1018,10 @@ mod refusal_tests {
         }
     }
 
-    /// A round's cards are asked one after another, each waiting up to two
-    /// minutes for a click. Every call of a round was asked whatever the
-    /// answer to the one before, so five actions whose card nobody saw held
-    /// the assistant for ten minutes. A refusal now answers the rest of that
-    /// round; the next round asks again.
-    #[tokio::test]
-    async fn a_refusal_ends_the_cards_of_its_round_and_the_next_round_asks_again() {
+    /// What the calls of [`SavesThree`] returned when every card came back
+    /// refused (`Some(false)`), or with no answer (None: a test has no
+    /// window for anyone to answer in).
+    async fn returned_when(answer: Option<bool>) -> Vec<String> {
         let db = crate::db::test_database();
         let window = crate::ai::wire_tests::Window::default();
         let ledger = SideEffectLedger::new();
@@ -1032,11 +1029,31 @@ mod refusal_tests {
         let request = ChatRequest { system: SystemPrompt::for_request(&db), messages: vec![("user".into(), "Remember three facts".into())], tools: tools::get_tool_definitions(), deeper: None };
         let turn = Turn { db: &db, google_auth: &auth, window: &window, voice: None, workload: Workload::Tools, ledger: &ledger };
         let wire = SavesThree::default();
-        let reply = crate::tool_approval::TEST_ANSWER.scope(false, crate::ai::cost::with_feature(crate::ai::cost::Feature::Chat, chat(&wire, request, turn))).await;
+        let chatted = crate::ai::cost::with_feature(crate::ai::cost::Feature::Chat, chat(&wire, request, turn));
+        let reply = match answer {
+            Some(allowed) => crate::tool_approval::TEST_ANSWER.scope(allowed, chatted).await,
+            None => chatted.await,
+        };
         assert_eq!(reply.as_deref(), Ok("Nothing was saved."));
+        wire.returned.into_inner().unwrap()
+    }
 
-        let refused = "The user did not allow remember, so nothing was changed. Do not try again unless the user asks.";
-        let not_asked = "The user did not allow an earlier action in the same batch of calls, so remember was not asked for and nothing was changed. Tell the user it was left undone; do not try again unless the user asks.";
-        assert_eq!(*wire.returned.lock().unwrap(), [refused, not_asked, refused]);
+    const NOT_ALLOWED: &str = "The user did not allow remember, so nothing was changed. Do not try again unless the user asks.";
+
+    /// A round's cards are asked one after another, each waiting up to two
+    /// minutes for a click. Every call of a round was asked whatever became
+    /// of the one before, so five actions whose card nobody saw held the
+    /// assistant for ten minutes. A card with no answer now ends the cards of
+    /// that round; the next round asks again.
+    #[tokio::test]
+    async fn a_card_nobody_answered_ends_the_cards_of_its_round_and_the_next_round_asks_again() {
+        let not_asked = "An earlier request in this round of calls got no answer from the user, so remember was not asked for and was not carried out. Tell the user it was left undone; do not try again unless the user asks.";
+        assert_eq!(returned_when(None).await, [NOT_ALLOWED, not_asked, NOT_ALLOWED]);
+    }
+
+    /// Each refusal is for its own action: somebody is there to answer.
+    #[tokio::test]
+    async fn a_refused_card_does_not_end_the_cards_of_its_round() {
+        assert_eq!(returned_when(Some(false)).await, [NOT_ALLOWED, NOT_ALLOWED, NOT_ALLOWED]);
     }
 }

@@ -1655,13 +1655,13 @@ where
 }
 
 tokio::task_local! {
-    /// Whether the user has refused an action among the calls of the round
-    /// in progress (`provider::chat` runs each round's calls inside it). The
-    /// cards of a round are asked one after another, each waiting up to two
-    /// minutes, and a refusal did not stop the next: five actions whose card
-    /// nobody saw held the assistant for ten minutes. Once one is refused, or
-    /// left unanswered, the rest of the round is not asked.
-    pub(crate) static REFUSED_IN_ROUND: std::cell::Cell<bool>;
+    /// Whether a card of the round in progress got no answer
+    /// (`provider::chat` runs each round's calls inside it). The cards of a
+    /// round are asked one after another, each waiting up to two minutes:
+    /// five actions whose card nobody saw held the assistant for ten minutes.
+    /// Once one is left unanswered, the rest of the round is not asked. A
+    /// refusal is an answer: the next card is asked as usual.
+    pub(crate) static UNANSWERED_IN_ROUND: std::cell::Cell<bool>;
 }
 
 async fn execute_tool_inner(
@@ -1713,16 +1713,19 @@ async fn execute_tool_inner(
         || forgetting.as_ref().is_some_and(|found| found.len() > 1)
         || (ledger.saw_untrusted_read() && crate::tool_approval::NEEDS_APPROVAL_AFTER_UNTRUSTED_READ.contains(&name))
     {
-        if REFUSED_IN_ROUND.try_with(|refused| refused.get()).unwrap_or(false) {
-            return format!("The user did not allow an earlier action in the same batch of calls, so {name} was not asked for and nothing was changed. Tell the user it was left undone; do not try again unless the user asks.");
+        if UNANSWERED_IN_ROUND.try_with(|unanswered| unanswered.get()).unwrap_or(false) {
+            return format!("An earlier request in this round of calls got no answer from the user, so {name} was not asked for and was not carried out. Tell the user it was left undone; do not try again unless the user asks.");
         }
         let detail = match &forgetting {
             Some(found) => forget_detail(found),
             None => approval_detail(name, &args, db),
         };
         let status = args["status"].as_str().filter(|_| name == "update_follow_up");
-        if !crate::tool_approval::confirm(name, detail, status).await {
-            let _ = REFUSED_IN_ROUND.try_with(|refused| refused.set(true));
+        let answer = crate::tool_approval::confirm(name, detail, status).await;
+        if answer != crate::tool_approval::Answer::Allowed {
+            if answer == crate::tool_approval::Answer::Unanswered {
+                let _ = UNANSWERED_IN_ROUND.try_with(|unanswered| unanswered.set(true));
+            }
             return format!("The user did not allow {name}, so nothing was changed. Do not try again unless the user asks.");
         }
     }
@@ -2569,36 +2572,60 @@ mod memory_tests {
         assert_eq!(count(&db), 1);
     }
 
-    /// Once the user refuses one action of a round, the rest of that round is
-    /// not asked: the third card here would have been allowed. A call that
-    /// needs no card still runs, and the next round asks again.
-    #[tokio::test]
-    async fn after_a_refusal_the_rest_of_the_round_is_not_asked() {
-        let db = memory_db();
+    /// `remember` with the card answered `Some(allowed)`, or left with no
+    /// answer (None: a test has no window for anyone to answer in).
+    async fn remember_answered(db: &Database, fact: &str, answer: Option<bool>) -> String {
         let auth = std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty());
         let ledger = crate::ai::SideEffectLedger::new();
-        let remember = |fact: &'static str, allowed: bool| {
-            let (db, auth, ledger) = (&db, &auth, &ledger);
-            async move {
-                let args = serde_json::json!({ "content": fact }).to_string();
-                crate::tool_approval::TEST_ANSWER.scope(allowed, execute_tool("remember", &args, db, auth, ledger)).await
-            }
-        };
+        let args = serde_json::json!({ "content": fact }).to_string();
+        let call = execute_tool("remember", &args, db, &auth, &ledger);
+        match answer {
+            Some(allowed) => crate::tool_approval::TEST_ANSWER.scope(allowed, call).await,
+            None => call.await,
+        }
+    }
+
+    /// Once a card of a round got no answer, the rest of that round is not
+    /// asked: the third card here would have been allowed. A call that needs
+    /// no card still runs, and the next round asks again.
+    #[tokio::test]
+    async fn after_a_card_nobody_answered_the_rest_of_the_round_is_not_asked() {
+        let db = memory_db();
         let round = async {
-            assert!(remember("First fact", true).await.starts_with("Remembered"));
-            assert!(remember("Second fact", false).await.starts_with("The user did not allow remember"));
+            assert!(remember_answered(&db, "First fact", Some(true)).await.starts_with("Remembered"));
+            assert!(remember_answered(&db, "Second fact", None).await.starts_with("The user did not allow remember"));
             assert_eq!(
-                remember("Third fact", true).await,
-                "The user did not allow an earlier action in the same batch of calls, so remember was not asked for and nothing was changed. Tell the user it was left undone; do not try again unless the user asks."
+                remember_answered(&db, "Third fact", Some(true)).await,
+                "An earlier request in this round of calls got no answer from the user, so remember was not asked for and was not carried out. Tell the user it was left undone; do not try again unless the user asks."
             );
-            let listed = execute_tool("list_memories", "{}", &db, &auth, &ledger).await;
+            let auth = std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty());
+            let listed = execute_tool("list_memories", "{}", &db, &auth, &crate::ai::SideEffectLedger::new()).await;
             assert!(listed.contains("First fact") && !listed.contains("Third fact"), "{listed}");
         };
-        REFUSED_IN_ROUND.scope(std::cell::Cell::new(false), round).await;
+        UNANSWERED_IN_ROUND.scope(std::cell::Cell::new(false), round).await;
 
-        let next_round = async { assert!(remember("Third fact", true).await.starts_with("Remembered")) };
-        REFUSED_IN_ROUND.scope(std::cell::Cell::new(false), next_round).await;
+        let next_round = async { assert!(remember_answered(&db, "Third fact", Some(true)).await.starts_with("Remembered")) };
+        UNANSWERED_IN_ROUND.scope(std::cell::Cell::new(false), next_round).await;
         assert_eq!(stored(&db), ["First fact", "Third fact"]);
+    }
+
+    /// Whoever refuses a card is there to answer the next one. A refusal used
+    /// to end the round's cards as well: refusing the second of five emails
+    /// to archive left the user no choice about the other three.
+    #[tokio::test]
+    async fn after_an_explicit_refusal_the_next_card_of_the_round_is_asked() {
+        let db = memory_db();
+        let round = async {
+            assert_eq!(
+                remember_answered(&db, "First fact", Some(false)).await,
+                "The user did not allow remember, so nothing was changed. Do not try again unless the user asks."
+            );
+            assert!(remember_answered(&db, "Second fact", Some(true)).await.starts_with("Remembered"));
+            assert!(remember_answered(&db, "Third fact", Some(false)).await.starts_with("The user did not allow remember"));
+            assert!(remember_answered(&db, "Fourth fact", Some(true)).await.starts_with("Remembered"));
+        };
+        UNANSWERED_IN_ROUND.scope(std::cell::Cell::new(false), round).await;
+        assert_eq!(stored(&db), ["Second fact", "Fourth fact"]);
     }
 
     /// `LIKE '%%'` matches every row, so an empty keyword used to wipe the
