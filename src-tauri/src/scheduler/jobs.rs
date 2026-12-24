@@ -272,13 +272,23 @@ pub(crate) async fn run_calendar_sync(db: &Arc<Database>, auth: &Arc<GoogleAuth>
     let time_max = (now + chrono::TimeDelta::days(7)).to_rfc3339();
     let main = sync_main_calendar(db, auth, &time_min, &time_max).await;
     let (others, problems) = crate::mail::additional::sync_calendars(db, &time_min, &time_max).await?;
+    calendar_sync_outcome(main, others, problems)
+}
+
+/// What a calendar run is recorded as: `others` is the number of events
+/// synced from the additional accounts. src/lib/cron-runs.ts puts the lines
+/// that name a skipped main account into the interface language.
+fn calendar_sync_outcome(main: Result<String, String>, others: usize, problems: Vec<String>) -> Result<String, String> {
     let mut summary = match main {
         Ok(summary) => summary,
         Err(e) if others == 0 && problems.is_empty() => return Err(e),
         Err(e) => format!("Main calendar failed: {}", e),
     };
     if others > 0 {
-        summary.push_str(&format!("; {} from other accounts", others));
+        summary = match summary.strip_prefix("Skipped: ") {
+            Some(reason) => format!("Synced {} events from other accounts; main account skipped: {}", others, reason),
+            None => format!("{}; {} from other accounts", summary, others),
+        };
     }
     if !problems.is_empty() {
         summary.push_str(&format!("; {}", problems.join(" ")));
@@ -951,6 +961,26 @@ mod tests {
         ]));
         let skipped = sync_main_calendar(&db, &no_calendar, "2026-12-24T00:00:00Z", "2026-12-31T00:00:00Z").await;
         assert_eq!(skipped, Ok(CALENDAR_NOT_ALLOWED_SKIP.to_string()));
+    }
+
+    /// The bug: with the main account skipped and three events synced from
+    /// another account, the record began with "Skipped". What was synced comes
+    /// first. The lines are the ones tests/cron-runs.test.ts translates.
+    #[test]
+    fn a_calendar_run_that_synced_other_accounts_does_not_read_as_skipped() {
+        let skipped = || Ok(CALENDAR_NOT_ALLOWED_SKIP.to_string());
+        let problem = || vec!["work@example.com: offline".to_string()];
+        let synced = "Synced 3 events from other accounts; main account skipped: Calendar not allowed";
+        assert_eq!(calendar_sync_outcome(skipped(), 3, Vec::new()), Ok(synced.to_string()));
+        assert_eq!(calendar_sync_outcome(skipped(), 3, problem()), Ok(format!("{synced}; work@example.com: offline")));
+        assert_eq!(calendar_sync_outcome(Ok("Skipped: not authenticated".to_string()), 3, Vec::new()), Ok("Synced 3 events from other accounts; main account skipped: not authenticated".to_string()));
+        // Nothing was synced: skipped is what the run was.
+        assert_eq!(calendar_sync_outcome(skipped(), 0, Vec::new()), skipped());
+        assert_eq!(calendar_sync_outcome(skipped(), 0, problem()), Ok("Skipped: Calendar not allowed; work@example.com: offline".to_string()));
+        // The other records are as they were.
+        assert_eq!(calendar_sync_outcome(Ok("Synced 5 events".into()), 3, Vec::new()), Ok("Synced 5 events; 3 from other accounts".to_string()));
+        assert_eq!(calendar_sync_outcome(Err("offline".into()), 0, Vec::new()), Err("offline".to_string()));
+        assert_eq!(calendar_sync_outcome(Err("offline".into()), 3, Vec::new()), Ok("Main calendar failed: offline; 3 from other accounts".to_string()));
     }
 
     /// The bug: one message that Gmail keeps failing to return made every
