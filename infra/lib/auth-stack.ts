@@ -4,6 +4,7 @@ import * as kms from 'aws-cdk-lib/aws-kms';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as nodejs from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import * as sm from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
 import * as path from 'path';
@@ -40,6 +41,9 @@ export class AuthStack extends cdk.Stack {
       handler: 'handler',
       timeout: cdk.Duration.seconds(5),
       memorySize: 256,
+      // 30 days, as the privacy policy promises. logRetention and not a logs.LogGroup: the function has run in
+      // production, so its log group exists, and declaring one of the same name fails with "already exists".
+      logRetention: logs.RetentionDays.ONE_MONTH,
       bundling: { minify: true, sourceMap: true },
     });
 
@@ -73,6 +77,8 @@ export class AuthStack extends cdk.Stack {
       },
       lambdaTriggers: { preSignUp: accountLinkFn },
       removalPolicy: isProd ? cdk.RemovalPolicy.RETAIN : cdk.RemovalPolicy.DESTROY,
+      // Every account lives here. In prod Cognito itself refuses to delete the pool, from the console or the API.
+      deletionProtection: isProd,
     });
 
     // A standalone Policy, not addToRolePolicy: the Function depends on its
@@ -119,7 +125,8 @@ export class AuthStack extends cdk.Stack {
       // off and the OAuth scopes never include it). At sign-up, the pre-sign-up trigger refuses custom:*.
       preventUserExistenceErrors: true,
       enableTokenRevocation: true,
-      refreshTokenValidity: cdk.Duration.days(30),
+      // A year. At 30 days every user was signed out 30 days after signing in, which is the day a trial ends.
+      refreshTokenValidity: cdk.Duration.days(365),
       accessTokenValidity: cdk.Duration.hours(1),
       idTokenValidity: cdk.Duration.hours(1),
       supportedIdentityProviders: [

@@ -59,6 +59,19 @@ exports.appStackIds = function appStackIds(envName, extraContext) {
   return withApp(envName, (app) => app.node.children.filter((child) => cdk.Stack.isStack(child)).map((stack) => stack.node.id), extraContext);
 };
 
+/** The stacks each stack of one env is deployed after, as bin/jarvis.ts declares them (not those CDK infers from references). */
+exports.declaredStackDependencies = function declaredStackDependencies(envName) {
+  return withApp(envName, (app) => Object.fromEntries(app.node.children.filter((child) => cdk.Stack.isStack(child))
+    .map((stack) => [stack.node.id, stack.dependencies.map((dependency) => dependency.node.id)])));
+};
+
+/** The name of every Lambda function the app of one env gives a name to, across all its stacks. */
+exports.functionNames = function functionNames(envName) {
+  return withApp(envName, (app) => app.node.findAll()
+    .filter((child) => child.cfnResourceType === 'AWS::Lambda::Function' && typeof child.functionName === 'string')
+    .map((fn) => fn.functionName));
+};
+
 /** Environment variable names of the /me function as bin/jarvis.ts wires it for one env. */
 exports.meFunctionEnvironment = function meFunctionEnvironment(envName) {
   return withApp(envName, (app) => {
