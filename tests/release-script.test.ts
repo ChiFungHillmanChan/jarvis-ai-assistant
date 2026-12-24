@@ -127,6 +127,35 @@ test('when origin cannot be reached the release stops instead of trusting what i
   assert.match(run.out, /origin\/main could not be fetched/);
 });
 
+/** The first-line check on the Chinese notes, for `version`, with `notes` as RELEASE_NOTES.md (null: no file). */
+function notesCheck(t: TestContext, version: string, notes: string | null) {
+  const root = scratch(t);
+  if (notes !== null) writeFileSync(join(root, 'RELEASE_NOTES.md'), notes);
+  const block = part('require_release_notes() {', '\nrequire_release_notes\n', true);
+  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho NOTES-PASSED`], {
+    cwd: root, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', REPO_ROOT: root, VERSION: version },
+  });
+  return { passed: run.status === 0 && run.stdout.includes('NOTES-PASSED'), status: run.status, out: run.stdout + run.stderr };
+}
+
+test('the Chinese release notes must be written for the version being released', t => {
+  // RELEASE_NOTES.md is published as latest.json "notes": the update toast and
+  // the Chinese download page. Left from the last release, it described v1.0.2
+  // to everyone updating to v1.0.3.
+  assert.ok(notesCheck(t, '1.0.3', 'JARVIS v1.0.3\n\n本次更新修正首次使用時的問題。\n').passed);
+  for (const notes of [
+    'JARVIS v1.0.2\n\n本次更新令 JARVIS AI 額度一到即可使用。\n',
+    'JARVIS 更新\n\n這是 v1.0.3 的更新資訊，但第一行沒有寫明版本。\n',
+    '',
+    null,
+  ]) {
+    const run = notesCheck(t, '1.0.3', notes);
+    assert.deepEqual([run.passed, run.status], [false, 1], JSON.stringify(notes));
+    assert.match(run.out, /the first line of RELEASE_NOTES\.md does not name v1\.0\.3/);
+    assert.match(run.out, /Nothing was built\./);
+  }
+});
+
 /**
  * The checks release.sh runs before it builds, with stand-ins for npm and
  * cargo that record how they were called; `failing` is the one that fails.

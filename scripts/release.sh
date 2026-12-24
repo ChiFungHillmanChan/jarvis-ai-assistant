@@ -156,7 +156,19 @@ else
   echo "==> Free build: account sign-in and checkout are left out"
 fi
 
-echo "==> 0/10 Running the checks CI runs"
+echo "==> 0/10 Checking the release notes, then running the checks CI runs"
+# RELEASE_NOTES.md becomes "notes" in latest.json: the update toast and the
+# Chinese download page. Its first line has to name this version, as the
+# first line of RELEASE_NOTES.en.md has to for the English notes (step 9), so
+# that the last release's notes are never published as this one's.
+require_release_notes() {
+  if ! head -n 1 "${REPO_ROOT}/RELEASE_NOTES.md" 2>/dev/null | grep -qF "v${VERSION}"; then
+    echo "Refused: the first line of RELEASE_NOTES.md does not name v${VERSION}."
+    echo "         Write the notes for this release in RELEASE_NOTES.md and RELEASE_NOTES.en.md, merge them, and run this again. Nothing was built."
+    exit 1
+  fi
+}
+require_release_notes
 # release.sh builds from the local working tree, so CI green on the last push
 # says nothing about what is about to be signed and notarized. Run the checks
 # .github/workflows/ci.yml blocks on, in its order, before anything is built,
@@ -250,8 +262,8 @@ PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 DMG_PUBLIC_URL="https://${BUCKET}.s3.${REGION}.amazonaws.com/${DMG_NAME}"
 # UPDATER_URL is what the in-app updater downloads (must be the .app.tar.gz, not the DMG).
 UPDATER_URL="https://${BUCKET}.s3.${REGION}.amazonaws.com/${TARBALL_NAME}"
-NOTES_FILE="${REPO_ROOT}/RELEASE_NOTES.md"
-NOTES="$([ -f "${NOTES_FILE}" ] && cat "${NOTES_FILE}" || echo "Routine update.")"
+# Checked at step 0 to be the notes for this version.
+NOTES="$(cat "${REPO_ROOT}/RELEASE_NOTES.md")"
 # English notes for the English download page. Used only when the first line
 # names this version, so last release's text is never published as this one's;
 # without them the English page falls back to the Chinese notes.
