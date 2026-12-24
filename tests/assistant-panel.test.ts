@@ -65,9 +65,10 @@ function show(commands: Record<string, unknown> = {}, locale = 'en') {
     text: () => container.textContent ?? '',
     has: (name: string) => named(name).length > 0,
     canClick: (name: string) => named(name).some(button => button.getAttribute('disabled') === null),
-    click(name: string) {
+    /** `detail` as the browser gives it: which click of a multi-click this is, 0 from the keyboard. */
+    click(name: string, detail = 1) {
       assert.equal(named(name).length, 1, `one "${name}" button on the panel`);
-      handlers(named(name)[0]).onClick();
+      handlers(named(name)[0]).onClick({ detail });
     },
     draft: () => composer().value,
     type: (value: string) => handlers(composer()).onChange({ target: { value } }),
@@ -102,6 +103,24 @@ test('a running request can be stopped from the composer, and the turn ends with
   await until(() => page.has('Send message') && !page.has('Stop this request'), 'the composer is given back');
   assert.equal(page.chat().busy, false);
   assert.equal(page.chat().loading, false);
+});
+
+test('a double-click on Send does not stop the request it just sent; one click and the keyboard do stop it', async () => {
+  // Send and Stop are one button: the second click of a double-click lands on Stop.
+  for (const [how, detail] of [['one click', 1], ['the keyboard', 0]] as const) {
+    const page = show();
+    const request = await sendFirstMessage(page, 'Create an event at 3pm');
+    await until(() => page.has('Stop this request'), 'Stop has taken the place of Send');
+    page.click('Stop this request', 2);
+    page.click('Stop this request', 3);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(sent('cancel_chat').length, 0, 'the rest of a multi-click stops nothing');
+    assert.equal(page.chat().loading, true, 'and the request is still running');
+
+    page.click('Stop this request', detail);
+    await until(() => sent('cancel_chat').length === 1, `${how} stops it`);
+    assert.deepEqual(sent('cancel_chat')[0].args, { runId: request.args.runId });
+  }
 });
 
 test('a stopped run is not sent again, while one that only failed still can be', async () => {
