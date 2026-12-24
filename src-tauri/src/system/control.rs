@@ -1,3 +1,4 @@
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// Open an application by name
@@ -79,24 +80,69 @@ fn parse_allowed_command(cmd: &str) -> Result<(&str, Vec<&str>), String> {
     Ok((program, parts.collect()))
 }
 
+/// How long `run_command` waits for a command. The allowlist is read-only but
+/// not quick: `vm_stat 1` never exits and a bare `system_profiler` runs for
+/// half a minute, and the assistant answers nothing else until this returns.
+const COMMAND_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The most kept from each of stdout and stderr. The tool result is cut to a
+/// few thousand bytes anyway, and a bare `system_profiler` writes megabytes.
+const COMMAND_OUTPUT_LIMIT: usize = 64 * 1024;
+
 /// Run a read-only informational command (no shell) and return output.
 pub async fn run_command(cmd: &str) -> Result<String, String> {
     let (program, args) = parse_allowed_command(cmd)?;
+    run_limited(program, &args, COMMAND_TIME_LIMIT).await
+}
 
-    let output = Command::new(program)
-        .args(&args)
-        .output()
-        .await
+/// Run `program` for at most `time_limit`, then kill it and say so, with the
+/// output it had written by then.
+async fn run_limited(program: &str, args: &[&str], time_limit: std::time::Duration) -> Result<String, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        // The command also goes when the turn that asked for it is dropped.
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| format!("Command failed: {}", e))?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let finished = tokio::time::timeout(time_limit, async {
+        tokio::join!(keep_start(stdout, &mut out), keep_start(stderr, &mut err));
+        child.wait().await
+    })
+    .await;
+    let stdout = String::from_utf8_lossy(&out).to_string();
+    let stderr = String::from_utf8_lossy(&err).to_string();
 
-    if output.status.success() {
+    let Ok(status) = finished else {
+        // Waits until the process is gone, so none is left behind.
+        let _ = child.kill().await;
+        let so_far = if stdout.trim().is_empty() { String::new() } else { format!(" Output so far:\n{}", stdout.trim()) };
+        return Err(format!(
+            "Stopped after {} seconds: the command had not finished. Use a form of it that exits by itself and returns less.{}",
+            time_limit.as_secs(),
+            so_far
+        ));
+    };
+    let status = status.map_err(|e| format!("Command failed: {}", e))?;
+
+    if status.success() {
         Ok(if stdout.is_empty() { "Command completed.".to_string() } else { stdout.trim().to_string() })
     } else {
         Err(if stderr.is_empty() { "Command failed".to_string() } else { stderr.trim().to_string() })
     }
+}
+
+/// Read a command's output to its end, keeping the first COMMAND_OUTPUT_LIMIT
+/// bytes. The rest is read and dropped, so the command is never left blocked
+/// on a full pipe.
+async fn keep_start(stream: Option<impl tokio::io::AsyncRead + Unpin>, kept: &mut Vec<u8>) {
+    let Some(mut stream) = stream else { return };
+    let _ = (&mut stream).take(COMMAND_OUTPUT_LIMIT as u64).read_to_end(kept).await;
+    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
 }
 
 /// Search for files by name
@@ -262,6 +308,36 @@ mod tests {
                 "payload should be blocked: {payload}"
             );
         }
+    }
+
+    /// What a command that ends by itself returned before there was a limit.
+    #[tokio::test]
+    async fn a_command_that_ends_returns_its_output_or_its_error() {
+        assert_eq!(run_command("echo hello").await, Ok("hello".to_string()));
+        let err = run_command("ls /nonexistent-jarvis-test").await.unwrap_err();
+        assert!(err.contains("No such file or directory"), "{err}");
+    }
+
+    /// A bare `system_profiler` writes megabytes, and every byte was held in
+    /// memory before the tool result was cut to a few thousand.
+    #[tokio::test]
+    async fn output_past_the_cap_is_not_kept() {
+        let out = run_command("ls -lR /usr/share").await.unwrap();
+        assert!(out.starts_with("total "), "the start of the listing is what is kept");
+        assert!(out.len() <= COMMAND_OUTPUT_LIMIT, "{} bytes kept", out.len());
+    }
+
+    /// `vm_stat 1` prints a line a second for good: the assistant waited on it
+    /// without end, and nothing ever stopped the process.
+    #[tokio::test]
+    async fn a_command_that_never_ends_is_killed_at_the_time_limit() {
+        let started = std::time::Instant::now();
+        let stopped = run_limited("vm_stat", &["1"], std::time::Duration::from_millis(300)).await.unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "returned after {:?}", started.elapsed());
+        assert!(stopped.starts_with("Stopped after ") && stopped.contains("the command had not finished"), "{stopped}");
+        // Only this test runs vm_stat as a direct child of the test process.
+        let left = std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string(), "-x", "vm_stat"]).output().unwrap();
+        assert!(left.stdout.is_empty(), "vm_stat is still running: {}", String::from_utf8_lossy(&left.stdout));
     }
 
     #[test]
