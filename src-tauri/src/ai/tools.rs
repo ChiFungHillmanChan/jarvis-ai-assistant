@@ -1752,7 +1752,7 @@ async fn execute_tool_inner(
             if let (true, Some(account)) = (name == "read_email", account) {
                 let id = args["email_id"].as_str().unwrap_or("");
                 if let Some(result) = crate::mail::additional::read_message(db, account, id).await {
-                    return result.unwrap_or_else(|e| format!("Gmail error: {}", e));
+                    return truncate_result(result.unwrap_or_else(|e| format!("Gmail error: {}", e)));
                 }
             }
             let main = async {
@@ -3382,6 +3382,18 @@ mod local_data_tests {
             let out = execute_tool(tool, &args.to_string(), &db, &calendar_only, &crate::ai::SideEffectLedger::new()).await;
             assert!(out.starts_with(GMAIL_TOOLS_OFF), "{tool}: {out}");
         }
+    }
+
+    /// A message in a Mail-page mailbox is returned ahead of the cap at the
+    /// end of execute_tool_inner, so a long one (a newsletter) reached the
+    /// model whole. Reading one takes that mailbox's live Google session, so
+    /// this pins the return itself.
+    #[test]
+    fn a_message_from_a_mail_page_mailbox_is_capped_where_it_is_returned() {
+        let code = include_str!("tools.rs");
+        let read = code.split_once("crate::mail::additional::read_message(db, account, id).await {").unwrap().1;
+        let returned = read.split_once(';').unwrap().0;
+        assert!(returned.trim_start().starts_with("return truncate_result("), "{returned}");
     }
 
     async fn run(name: &str, args: serde_json::Value, db: &crate::db::Database) -> String {
