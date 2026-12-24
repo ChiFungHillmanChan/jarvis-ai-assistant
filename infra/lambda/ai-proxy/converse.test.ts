@@ -804,7 +804,7 @@ test('a signed-in user with no grant gets the automatic trial on their first req
   const { deps, calls } = fakeDeps(NEW_USER); const { out, sink } = fakeSink();
   await converse(deps, caller, body(), sink);
   assert.equal(calls.trialReads, 1, 'one strongly consistent re-read before writing');
-  assert.deepEqual(calls.reserved, [['u1', '2026-11-15', 5]], 'one of the Hong Kong day\'s trials is taken before the write');
+  assert.deepEqual(calls.reserved, [['u1', '2026-11-15', 100]], 'one of the Hong Kong day\'s trials is taken before the write');
   assert.deepEqual(calls.trials, [{ userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-11-15T03:59:00.000Z', validUntil: '2026-12-15T04:00:00.000Z', createdAt: now.toISOString(), createdBy: 'auto-trial' }]);
   assert.equal(out.status, 200);
   assert.deepEqual(out.events.at(-1), { type: 'done', stopReason: 'end_turn', modelId: 'qwen.qwen3-32b-v1:0', inputTokens: 1000, outputTokens: 500, billedMicros: BILLED, period: { key: 'gauto-trial', usedMicros: BILLED, capMicros: 1_000_000 } });
@@ -887,7 +887,7 @@ test('when the day\'s automatic trials are all given, a new user is answered 402
   const { deps, calls } = fakeDeps({ ...NEW_USER, reserveTrial: async (...args: any[]) => { calls.reserved.push(args); return false; } }); const { out, sink } = fakeSink();
   await converse(deps, caller, body(), sink);
   assert.deepEqual([out.status, out.body], [402, { error: 'not_entitled', detail: 'trial_daily_limit' }]);
-  assert.deepEqual(calls.reserved, [['u1', '2026-11-15', 5]]);
+  assert.deepEqual(calls.reserved, [['u1', '2026-11-15', 100]]);
   assert.deepEqual([calls.trials.length, calls.opened.length, calls.meter.length], [0, 0, 0]);
   assert.deepEqual(calls.logs.map((l: any) => [l.status, l.code, l.detail]), [['denied', 'not_entitled', 'trial_daily_limit']]);
 });

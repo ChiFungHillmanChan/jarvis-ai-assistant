@@ -190,7 +190,7 @@ test('a signed-in user with no grant gets the automatic trial when they read the
     UpdateExpression: 'ADD #u :user',
     ConditionExpression: 'attribute_not_exists(#u) OR contains(#u, :id) OR size(#u) < :max',
     ExpressionAttributeNames: { '#u': 'userIds' },
-    ExpressionAttributeValues: { ':user': new Set(['u1']), ':id': 'u1', ':max': 5 },
+    ExpressionAttributeValues: { ':user': new Set(['u1']), ':id': 'u1', ':max': 100 },
   }]);
 
   // Reading the status again reports the same trial and writes nothing.
@@ -225,7 +225,8 @@ test('when the day\'s automatic trials are all given, /me reports no access and 
   reset([], true);
   const today = new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
   const tomorrow = new Date(Date.now() + 32 * 3_600_000).toISOString().slice(0, 10);
-  for (const day of [today, tomorrow]) dayUsers[day] = new Set(['a', 'b', 'c', 'd', 'e']);
+  // The shipped limit: 100 other accounts already hold the day's trials.
+  for (const day of [today, tomorrow]) dayUsers[day] = new Set(Array.from({ length: 100 }, (_, n) => `other-${n}`));
   const log = t.mock.method(console, 'log', () => {});
   const body = await me();
   assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state], [false, 'none']);

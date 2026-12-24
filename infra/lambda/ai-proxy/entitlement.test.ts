@@ -379,11 +379,12 @@ test('the day\'s counter is one conditional update on a reserved row of the gran
   assert.equal(AUTO_TRIAL_COUNTER_USER, '#auto-trial-day');
 });
 
-test('the shipped limit is 5 automatic trials per Hong Kong day', async () => {
+test('the shipped limit is 100 automatic trials per Hong Kong day', async () => {
+  assert.equal(DEFAULT_CONFIG.autoTrialMaxPerDay, 100);
   const t = fakeGrants();
-  for (const user of ['u1', 'u2', 'u3', 'u4', 'u5']) assert.equal((await ensureTrial(user, undefined, [], TRIALS_ON, now, t.ioFor(user))).length, 1, user);
-  assert.deepEqual(await ensureTrial('u6', undefined, [], TRIALS_ON, now, t.ioFor('u6')), []);
-  assert.equal(t.rows.length, 5);
+  for (let n = 1; n <= 100; n++) assert.equal((await ensureTrial(`u${n}`, undefined, [], TRIALS_ON, now, t.ioFor(`u${n}`))).length, 1, `u${n}`);
+  assert.deepEqual(await ensureTrial('u101', undefined, [], TRIALS_ON, now, t.ioFor('u101')), []);
+  assert.equal(t.rows.length, 100);
 });
 
 test('once the day\'s limit is reached a new user gets no trial: no row is written and they are not entitled', async () => {
