@@ -16,7 +16,8 @@ import { confirmSignOut } from './ConfirmDialog';
  *
  * Hover opens the menu, but hover is never the only way in -- click toggles it
  * and the trigger is a real button, so the two destinations stay reachable by
- * keyboard. Closing on pointer leave is delayed slightly so the diagonal
+ * keyboard. A mouse click always comes after a hover, so the first click after
+ * hover opened the menu keeps it open. Closing on pointer leave is delayed slightly so the diagonal
  * travel from the trigger to a menu item does not dismiss it mid-move.
  */
 const CLOSE_DELAY_MS = 120;
@@ -64,6 +65,8 @@ export default function SidebarAccount({ active, onNavigate }: { active: Workspa
     };
   }, []);
   const [open, setOpen] = useState(false);
+  // Hover opened the menu and the row has not been clicked since.
+  const hoverOpened = useRef(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -162,7 +165,7 @@ export default function SidebarAccount({ active, onNavigate }: { active: Workspa
       className="sidebar-account"
       data-open={open}
       ref={wrapRef}
-      onMouseEnter={() => { cancelClose(); setOpen(true); }}
+      onMouseEnter={() => { cancelClose(); if (!open) hoverOpened.current = true; setOpen(true); }}
       onMouseLeave={scheduleClose}
     >
       {open && (
@@ -185,7 +188,7 @@ export default function SidebarAccount({ active, onNavigate }: { active: Workspa
         className="sidebar-account-trigger"
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => setOpen(v => !v)}
+        onClick={() => { setOpen(!open || hoverOpened.current); hoverOpened.current = false; }}
         onFocus={cancelClose}
       >
         <span className="sidebar-account-avatar" aria-hidden="true">

@@ -106,18 +106,24 @@ function show(node: ReactNode, commands: Record<string, unknown>) {
       flushSync(() => press(ready(name)[which ?? 0]));
     },
     /** The sidebar row: a click on it opens its menu. */
-    openMenu() {
-      const trigger = buttons().find(button => button.getAttribute('aria-haspopup') === 'menu');
-      assert.ok(trigger, 'the account row');
-      flushSync(() => press(trigger));
+    openMenu() { this.accountRow().on('onClick'); },
+    /** The sidebar row as the pointer and the keyboard reach it: hover is heard around it, a click on it. */
+    accountRow() {
+      const trigger = () => {
+        const found = buttons().find(button => button.getAttribute('aria-haspopup') === 'menu');
+        assert.ok(found, 'the account row');
+        return found;
+      };
+      return {
+        isOpen: () => trigger().getAttribute('aria-expanded') === 'true',
+        on: (event: 'onClick' | 'onMouseEnter' | 'onMouseLeave') => flushSync(() => handlers(event === 'onClick' ? trigger() : trigger().parentNode as Element)[event]()),
+      };
     },
   };
 }
 /** React keeps a node's handlers on the node; ./dom.ts dispatches no events. */
-function press(button: Element) {
-  const props = Object.entries(button).find(([key]) => key.startsWith('__reactProps$'))?.[1] as { onClick(): void };
-  props.onClick();
-}
+const handlers = (node: Element) => Object.entries(node).find(([key]) => key.startsWith('__reactProps$'))?.[1] as Record<string, () => void>;
+const press = (button: Element) => handlers(button).onClick();
 const sidebar = (commands: Record<string, unknown>) => show(createElement(SidebarAccount, { active: undefined, onNavigate: () => {} }), commands);
 
 test('Settings > Account: a sign-in that waits for the browser says so and can be cancelled', async () => {
@@ -283,6 +289,36 @@ test('a sign-out in progress is never shown as a sign-in that waits, in the side
     finishAccountSessionChange(revision);
   }
   await until(() => page.canClick('Sign in'), 'then Sign in is offered');
+});
+
+test('the sidebar menu: a click on the row keeps the menu that hover has just opened, and then toggles it', async () => {
+  const page = sidebar({ account_status: status() });
+  const row = page.accountRow();
+  assert.equal(row.isOpen(), false);
+  // A real mouse: the pointer enters the row before it clicks it.
+  row.on('onMouseEnter');
+  assert.equal(row.isOpen(), true, 'hover opens the menu');
+  row.on('onClick');
+  assert.equal(row.isOpen(), true, 'the click that follows does not close it');
+  row.on('onClick');
+  assert.equal(row.isOpen(), false, 'the next click closes it');
+  row.on('onClick');
+  assert.equal(row.isOpen(), true, 'and the one after opens it');
+  row.on('onMouseLeave');
+  await until(() => !row.isOpen(), 'the menu closes when the pointer leaves');
+  // The keyboard, which never hovers, also after a hover that ended with no click.
+  row.on('onMouseEnter');
+  row.on('onMouseLeave');
+  await until(() => !row.isOpen(), 'hovered past');
+  for (const open of [true, false, true, false]) {
+    row.on('onClick');
+    assert.equal(row.isOpen(), open, 'each press toggles the menu');
+  }
+  // Hovering a menu that is open already does not make the next click keep it.
+  row.on('onClick');
+  row.on('onMouseEnter');
+  row.on('onClick');
+  assert.equal(row.isOpen(), false);
 });
 
 test('the paywall\'s sign-in screen offers the same cancel and words a failed sign-in the same way', () => {
