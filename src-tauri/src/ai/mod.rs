@@ -9,6 +9,7 @@ pub mod mail_policy;
 pub mod models;
 pub mod complete;
 pub mod cost;
+pub(crate) mod dates;
 pub mod disabled;
 pub mod usage;
 pub mod gemini;
@@ -138,9 +139,18 @@ fn resolve_key_with(env_var: &str, fallback: impl FnOnce() -> Option<String>) ->
 
 /// A chat turn's request, the same for every provider. The tools are the
 /// ones this account's plan includes (`tools::offered_tools`), read without a
-/// network round trip.
+/// network round trip. In a turn the user typed or spoke
+/// (`dates::TYPED_TURN`), the dates their words name follow the rest of the
+/// system prompt, counted by the app (`dates::resolved_block`).
 fn chat_request(db: &crate::db::Database, messages: Vec<(String, String)>, deeper: Option<capability::Deeper>) -> provider::ChatRequest {
-    provider::ChatRequest { system: provider::SystemPrompt::for_request(db), messages, tools: tools::offered_tools(crate::plan::known()), deeper }
+    let mut system = provider::SystemPrompt::for_request(db);
+    if dates::TYPED_TURN.try_with(|on| *on).unwrap_or(false) {
+        if let Some(block) = dates::resolved_block(&messages, chrono::Local::now().date_naive()) {
+            system.dynamic.push('\n');
+            system.dynamic.push_str(&block);
+        }
+    }
+    provider::ChatRequest { system, messages, tools: tools::offered_tools(crate::plan::known()), deeper }
 }
 
 /// The address a provider's own API is reached at: `official`, except in a
