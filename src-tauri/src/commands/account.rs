@@ -33,7 +33,9 @@ pub async fn account_sign_in(
     session: State<'_, Arc<CognitoSession>>,
 ) -> Result<AccountStatus, String> {
     let provider = identity_provider_for(provider.as_deref())?;
-    session.sign_in(provider).await.map_err(|e| e.to_string())
+    let outcome = session.sign_in(provider).await;
+    log::info!(target: crate::diagnostics::LIFECYCLE, "account sign-in: {}", crate::diagnostics::sign_in_outcome(&outcome));
+    outcome.map_err(|e| e.to_string())
 }
 
 /// Stop waiting for a browser sign-in the user abandoned, such as a closed

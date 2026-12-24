@@ -14,7 +14,7 @@ pub mod wake_word;
 use audio_router::AudioRouter;
 use transcribe::{LocalTranscriber, Transcriber};
 use tts::TextToSpeech;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::Emitter;
 
@@ -46,6 +46,9 @@ pub struct VoiceEngine {
     pub app_handle: Option<JarvisAppHandle>,
     pub db: Arc<crate::db::Database>,
     mic_emitter_active: Arc<AtomicBool>,
+    /// Counts push-to-talk recordings, so the limit set for one recording
+    /// never ends a later one.
+    ptt_recordings: AtomicU64,
 }
 
 impl VoiceEngine {
@@ -69,6 +72,7 @@ impl VoiceEngine {
             app_handle,
             db: Arc::clone(db),
             mic_emitter_active: Arc::new(AtomicBool::new(false)),
+            ptt_recordings: AtomicU64::new(0),
         }
     }
 
@@ -83,8 +87,24 @@ impl VoiceEngine {
 
     pub fn get_state(&self) -> VoiceState { self.state.lock().unwrap().clone() }
 
-    pub fn is_available(&self) -> bool {
-        matches!(cloud_speech_for(&self.db), CloudSpeech::Ready(..)) || model_manager::is_downloaded()
+    /// Numbers the push-to-talk recording that is about to start.
+    pub fn begin_recording(&self) -> u64 {
+        self.ptt_recordings.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// True while recording `number` is the one in progress: no press has
+    /// ended it and no later recording has started.
+    pub fn is_recording(&self, number: u64) -> bool {
+        self.ptt_recordings.load(Ordering::SeqCst) == number && self.get_state() == VoiceState::Listening
+    }
+
+    /// Why a spoken request could not be transcribed right now, in the
+    /// interface language, or None when it can: the chosen AI's
+    /// speech-to-text is ready, or Whisper is on this Mac. It is the reason
+    /// `transcribe_command` would end the recording with, so the voice button
+    /// gives it before a recording starts.
+    pub fn unavailable_reason(&self) -> Option<String> {
+        unavailable_reason_from(&cloud_speech_for(&self.db), model_manager::is_downloaded(), crate::ai::bedrock::UiLanguage::read(&self.db))
     }
 
     /// Drop the cached local Whisper context so the next transcription reloads
@@ -162,7 +182,7 @@ impl VoiceEngine {
             return local_result;
         }
 
-        Err("語音輸入需要本機語音模型：請到「設定 → 語音」下載（約 148 MB，語音只在此 Mac 處理）。".to_string())
+        Err(needs_local_model(crate::ai::bedrock::UiLanguage::read(&self.db)))
     }
 
     pub fn toggle_mute(&self) -> bool {
@@ -297,7 +317,23 @@ enum Step {
     Fail(String),
 }
 
-const NEEDS_LOCAL_MODEL: &str = "語音輸入需要本機語音模型：請到「設定 → 語音」下載（約 148 MB，語音只在此 Mac 處理）。";
+fn needs_local_model(language: crate::ai::bedrock::UiLanguage) -> String {
+    language.pick(
+        "Voice input needs the speech model for this Mac: download it in Settings → Voice (about 148 MB; your voice is processed on this Mac only).",
+        "語音輸入需要本機語音模型：請到「設定 → 語音」下載（約 148 MB，語音只在此 Mac 處理）。",
+    )
+}
+
+/// [`VoiceEngine::unavailable_reason`], with the route, the model and the
+/// language given. A service whose terms wait for the user's agreement gets
+/// its card with the reason, as when a recording ends there.
+fn unavailable_reason_from(cloud: &CloudSpeech, whisper: bool, language: crate::ai::bedrock::UiLanguage) -> Option<String> {
+    let Step::Fail(reason) = first_step(cloud, whisper, language) else { return None };
+    if let CloudSpeech::WaitsForConsent(_, request) = cloud {
+        request.raise("stt");
+    }
+    Some(reason)
+}
 
 fn first_step(cloud: &CloudSpeech, whisper: bool, language: crate::ai::bedrock::UiLanguage) -> Step {
     match cloud {
@@ -307,7 +343,7 @@ fn first_step(cloud: &CloudSpeech, whisper: bool, language: crate::ai::bedrock::
             format!("Your voice goes to {} only after you agree to its data terms. Agree on the card in Settings → Your AI, or download the speech model for this Mac in Settings → Voice.", route.label),
             format!("你的語音只會在你同意 {} 的資料條款後才傳送。請在「設定 → 你的 AI」的卡片按同意，或在「設定 → 語音」下載此 Mac 的語音模型。", route.label),
         )),
-        CloudSpeech::None => Step::Fail(NEEDS_LOCAL_MODEL.into()),
+        CloudSpeech::None => Step::Fail(needs_local_model(language)),
     }
 }
 
@@ -418,6 +454,20 @@ mod tests {
         }
     }
 
+    /// The same two sends are marked as the user's own words, so the dates
+    /// they name are counted by the app (`ai::dates`): each with the count
+    /// read right after the request was saved, so that it is among today's.
+    #[test]
+    fn both_spoken_exchanges_have_the_dates_of_the_users_words_counted() {
+        for (file, code) in [("commands.rs", include_str!("commands.rs")), ("wake_word.rs", include_str!("wake_word.rs"))] {
+            assert_eq!(code.matches("crate::ai::dates::TYPED_TODAY.scope(spoken_today, crate::ai::jarvis_proxy::voice_turn(router.send(messages,").count(), 1, "{file}");
+            let saved = code.find("recordings::save_spoken_turn(").expect(file);
+            let counted = code.find("let spoken_today = super::recordings::spoken_today(&db);").expect(file);
+            let sent = code.find("router.send(messages,").expect(file);
+            assert!(saved < counted && counted < sent, "{file}: counted after the request is saved and before it is sent");
+        }
+    }
+
     /// JARVIS AI chosen, with no key of the user's own: the recording stays
     /// on this Mac (the service has no speech of its own, and no other AI
     /// is sent the user's voice, even one whose key is saved), and the
@@ -439,6 +489,71 @@ mod tests {
             let voice = TtsRouter::new(db.clone()).select_provider(&TtsRequest { text: "Hello.".into(), mode: TtsMode::Content, language: language.into() }).unwrap();
             assert!(matches!(voice, TtsProvider::MacSay { .. }), "{language}: {voice:?}");
         }
+    }
+
+    /// What the voice button says when a recording cannot be transcribed is
+    /// said before the recording starts, in the interface language, and is
+    /// right for the AI the user chose. With JARVIS AI, as with every AI that
+    /// has no speech-to-text here, it names the download for this Mac and
+    /// not a Gemini key, which would change nothing. Gemini with its terms
+    /// not agreed to gets that reason and its card. The command needs a
+    /// running app, so its use of the reason is checked in the source.
+    #[test]
+    fn the_voice_button_gives_the_reason_for_the_chosen_ai_in_the_interface_language() {
+        use super::{cloud_speech_from, unavailable_reason_from};
+        use crate::ai::bedrock::UiLanguage;
+        use crate::ai::mail_policy::test_support::{agree_to_gemini, use_ai};
+        let _offered = crate::ai::jarvis_proxy::tests::offer("http://127.0.0.1:9");
+        let db = crate::db::test_database();
+        use_ai(&db, "jarvis_ai", None);
+        let chain = crate::commands::ai_choice::saved_chain(&db).unwrap();
+        let on_this_mac = cloud_speech_from(&db, &chain, |_| panic!("no key is looked up"));
+        let english = unavailable_reason_from(&on_this_mac, false, UiLanguage::En).expect("no speech model yet");
+        assert!(english.starts_with("Voice input needs the speech model for this Mac"), "{english}");
+        assert!(english.contains("Settings → Voice") && english.contains("148 MB"), "{english}");
+        assert!(!english.contains("Gemini"), "a Gemini key changes nothing for this user: {english}");
+        let chinese = unavailable_reason_from(&on_this_mac, false, UiLanguage::ZhHk).expect("no speech model yet");
+        assert!(chinese.starts_with("語音輸入需要本機語音模型") && chinese.contains("「設定 → 語音」"), "{chinese}");
+        assert_eq!(unavailable_reason_from(&on_this_mac, true, UiLanguage::En), None, "with the model on this Mac the press records");
+        let cards = || crate::ai::notify::emitted().into_iter().filter(|(event, _)| event == "ai-consent-needed").count();
+        assert_eq!(cards(), 0, "no card: no service waits for this user's agreement");
+
+        let db = crate::db::test_database();
+        use_ai(&db, "gemini", None);
+        let chain = crate::commands::ai_choice::saved_chain(&db).unwrap();
+        let speech = |db: &crate::db::Database| cloud_speech_from(db, &chain, |_| Some("test-gemini".to_string()));
+        let waiting = unavailable_reason_from(&speech(&db), false, UiLanguage::En).expect("Gemini's terms are not agreed to");
+        assert!(waiting.starts_with("Your voice goes to ") && waiting.contains("only after you agree to its data terms"), "{waiting}");
+        assert_eq!(cards(), 1, "the card comes with the reason");
+        agree_to_gemini(&db);
+        assert_eq!(unavailable_reason_from(&speech(&db), false, UiLanguage::En), None, "agreed: the press records");
+
+        let commands = include_str!("commands.rs");
+        assert!(commands.contains("engine.unavailable_reason()"), "start_listening gives that reason");
+        assert!(!commands.contains("Add a Gemini API key"), "and has no message of its own");
+    }
+
+    /// The limit that ends a recording nobody finished belongs to that
+    /// recording alone. Once a press has ended it there is nothing left to
+    /// end, and a recording started later has its own limit: the earlier one
+    /// must not cut it short.
+    #[test]
+    fn a_recording_limit_ends_only_the_recording_it_was_set_for() {
+        use super::{VoiceEngine, VoiceState};
+        let engine = VoiceEngine::new(&std::sync::Arc::new(crate::db::test_database()), None);
+        let first = engine.begin_recording();
+        engine.set_state_and_emit(VoiceState::Listening);
+        assert!(engine.is_recording(first), "still running: its limit ends it");
+        engine.set_state_and_emit(VoiceState::Processing);
+        assert!(!engine.is_recording(first), "a press ended it first");
+
+        let second = engine.begin_recording();
+        assert!(!engine.is_recording(first), "not the first one's any more, even before the second is listening");
+        engine.set_state_and_emit(VoiceState::Listening);
+        assert!(!engine.is_recording(first), "the first limit leaves the second recording alone");
+        assert!(engine.is_recording(second));
+        engine.set_state_and_emit(VoiceState::Idle);
+        assert!(!engine.is_recording(second));
     }
 
     /// The recording waits for the consent its terms need: Gemini's card
@@ -476,7 +591,7 @@ mod tests {
         // This Mac never goes on to the cloud: without a cloud route it is
         // Whisper or the reason, nothing else.
         assert_eq!(first_step(&CloudSpeech::None, true, UiLanguage::En), Step::Local);
-        assert_eq!(first_step(&CloudSpeech::None, false, UiLanguage::En), Step::Fail(super::NEEDS_LOCAL_MODEL.into()));
+        assert_eq!(first_step(&CloudSpeech::None, false, UiLanguage::En), Step::Fail(super::needs_local_model(UiLanguage::En)));
 
         assert_eq!(after_cloud(Ok("hello".into()), true), Ok(Some("hello".into())));
         assert_eq!(after_cloud(Err("Gemini API error 503: busy".into()), true), Ok(None), "to Whisper on this Mac");

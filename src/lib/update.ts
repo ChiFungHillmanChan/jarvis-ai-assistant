@@ -12,9 +12,11 @@ export const RECHECK_MS = 6 * 60 * 60 * 1000;
 /** A failed check or download tries again after this long. */
 export const RETRY_MS = 15 * 60 * 1000;
 /**
- * Downloads tried per session before giving up until JARVIS next opens. Each
- * try fetches the whole update, so without a cap a release that can never pass
- * (a bad signature, a broken upload) is downloaded every RETRY_MS forever.
+ * Downloads tried RETRY_MS apart before backing off to one every RECHECK_MS.
+ * Each try fetches the whole update, so without a cap a release that can never
+ * pass (a bad signature, a broken upload) is downloaded every RETRY_MS forever.
+ * The tries do not stop: JARVIS can stay open for days, and a session that met
+ * a bad network a few times would otherwise never get the update.
  */
 export const MAX_DOWNLOAD_ATTEMPTS = 3;
 /** Restart reports failure if JARVIS is still running this long after relaunch. */
@@ -31,7 +33,7 @@ export interface PendingUpdate {
 
 // idle: nothing to show (no update found, or a failed download waiting to retry).
 // downloading: an update was found and is downloading; `progress` says how far.
-// download-failed: every download this session failed; the next launch tries again.
+// download-failed: the last few downloads all failed; the next try is hours away.
 // ready: downloaded; Restart installs and relaunches.
 // restarting: installing and relaunching.
 // install-failed: the install was refused; Restart tries again.
@@ -86,6 +88,8 @@ export function createUpdateRunner(options: {
       return;
     }
     if (!found) {
+      // The update whose downloads failed is no longer offered: take the notice down.
+      if (state.phase === 'download-failed') set({ phase: 'idle' });
       schedule(() => void run(), RECHECK_MS);
       return;
     }
@@ -102,6 +106,7 @@ export function createUpdateRunner(options: {
       failedDownloads += 1;
       if (failedDownloads >= MAX_DOWNLOAD_ATTEMPTS) {
         set({ phase: 'download-failed', progress: null });
+        schedule(() => void run(), RECHECK_MS);
         return;
       }
       set({ phase: 'idle', progress: null });

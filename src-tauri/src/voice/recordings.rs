@@ -37,6 +37,16 @@ fn recording_to_keep(db: &Database, samples: &[f32]) -> Option<Vec<u8>> {
     wav(samples).map_err(|e| log::warn!("Voice recording not kept: {}", e)).ok()
 }
 
+/// The conversation spoken requests are saved in.
+const SPOKEN_SESSION: &str = "legacy";
+
+/// What a spoken turn sets `ai::dates::TYPED_TODAY` to: how many of that
+/// conversation's requests were made today, the one just saved included,
+/// and today's date. The date words in those are counted from today.
+pub fn spoken_today(db: &Database) -> (usize, chrono::NaiveDate) {
+    crate::commands::chat::typed_today(db, SPOKEN_SESSION)
+}
+
 /// Save a spoken request as the user's message in the voice conversation and
 /// keep its recording. Returns the message to show in the chat and the
 /// history to send to the AI. A recording that cannot be kept never fails the
@@ -44,7 +54,7 @@ fn recording_to_keep(db: &Database, samples: &[f32]) -> Option<Vec<u8>> {
 pub fn save_spoken_turn(db: &Database, text: &str, samples: &[f32]) -> Result<(serde_json::Value, Vec<(String, String)>), String> {
     let recording = recording_to_keep(db, samples);
     let mut has_recording = false;
-    let (id, history) = crate::commands::chat::save_turn_with(db, "legacy", text, |conn, id| {
+    let (id, history) = crate::commands::chat::save_turn_with(db, SPOKEN_SESSION, text, |conn, id| {
         let Some(wav) = &recording else { return };
         match conn.execute("INSERT INTO voice_recordings (conversation_id, wav) VALUES (?1, ?2)", rusqlite::params![id, wav]) {
             Ok(_) => has_recording = true,
@@ -166,6 +176,19 @@ mod tests {
             assert!(after < before + 200_000, "a 960 KB recording was deleted but the file kept {} bytes more than before", after.saturating_sub(before));
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The request just saved is among the ones made today, and a message
+    /// typed in another conversation is not.
+    #[test]
+    fn a_spoken_request_is_counted_among_todays() {
+        let db = crate::db::test_database();
+        let before = chrono::Local::now().date_naive();
+        crate::commands::chat::save_turn(&db, "another", "typed in another conversation").unwrap();
+        speak(&db, &one_second());
+        let (count, today) = spoken_today(&db);
+        // The day may turn between the save and the count.
+        assert!(count == 1 || today != before, "{count} on {today}");
     }
 
     /// Like mail and calendar content, a recording is not written to a

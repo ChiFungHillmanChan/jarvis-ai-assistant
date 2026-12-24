@@ -1344,7 +1344,7 @@ mod openai_wire {
         assert_eq!(seen[1].body["input"][2], reasoning, "the reasoning goes back as it came");
         assert!(logged.iter().any(|line| line.contains("did not parse")), "{logged:?}");
         assert!(logged.contains(&"OpenAI stream error: server_error".to_string()), "{logged:?}");
-        assert!(logged.iter().any(|line| line.ends_with(" failed (Failed)")), "the router's line, the class only: {logged:?}");
+        assert!(logged.iter().any(|line| line.contains(" failed (Failed) (openai, ") && line.ends_with(" ms)")), "the router's line, the class only: {logged:?}");
         assert!(!logged.iter().any(|line| line.contains("CANARY")), "{logged:?}");
         let model = crate::ai::models::openai_default();
         assert_eq!(rows(&db), vec![priced_row("openai", "tools", &model, &[(100, 10, 40, 20), (150, 5, 0, 0)])]);
@@ -2854,9 +2854,10 @@ mod local_wire {
 
         let turn = run_turn(&router, row("qwen3:8b"), &[("user", "Remember two facts")], &db, Workload::Tools, false).await;
         assert_eq!(turn.reply.as_deref(), Ok("Not saved."));
-        assert_eq!(turn.ledger.count(), 2, "asked once for each call");
+        assert_eq!(turn.ledger.count(), 2, "each call is noted once");
         let seen = server.seen();
         assert_eq!(seen[3].body["messages"][2]["tool_calls"], json!([whole("First fact"), whole("Second fact")]));
+        // Each call has its own card, and each is refused.
         let refused = "The user did not allow remember, so nothing was changed. Do not try again unless the user asks.".to_string();
         assert_eq!(tool_messages(&seen[3].body), vec![refused.clone(), refused]);
         assert_eq!(memories(&db), vec!["Kenny is my accountant"]);

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { NOT_SIGNED_IN, SIGN_IN_CANCELLED } from '../lib/account.ts';
 import { chooseAi, type CurrentAi } from '../lib/ai-choice.ts';
 import { parseAiError, type FailureCode } from '../lib/ai-error.ts';
-import { NOT_AVAILABLE, NOT_OFFERED, cancelSignIn, refusalLine, signInAndUse, signInCancelled, status as readStatus, type JarvisAiStatus } from '../lib/jarvis-ai-service.ts';
+import { NOT_AVAILABLE, NOT_OFFERED, cancelSignIn, optionStatus, refusalLine, signInAndUse, signInCancelled, type JarvisAiStatus } from '../lib/jarvis-ai-service.ts';
 import { jarvisAiAvailable } from '../settings/ai-choice.ts';
 import { catalog, type MessageKey } from '../i18n/catalog.ts';
 
@@ -17,7 +17,8 @@ export type JarvisAiStep = 'sign-in' | 'test' | null;
  * makes JARVIS AI the AI in use, as the Settings card does (signInAndUse);
  * `onUsed` then gets the AI in use, as after an own key passed its test.
  * When it is refused nothing is chosen and `onFailed` gets the reason and
- * the step it ended.
+ * the step it ended. While the status could not be read (`unread`), `use`
+ * reads it again instead.
  */
 export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (error: unknown, during: JarvisAiStep) => void) {
   const [status, setStatus] = useState<JarvisAiStatus>(NOT_OFFERED);
@@ -29,11 +30,12 @@ export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (err
   const now = useRef<JarvisAiStep>(null);
   const attempt = useRef(0);
   const go = (next: JarvisAiStep) => { now.current = next; setStep(next); };
-  // The server is being asked about a session the service did not accept: until it answers, what the option says may be stale.
+  // The server is being asked about a session the service did not accept, or a status that could not be read: until it answers, what the option says may be stale.
   const [checking, setChecking] = useState(false);
   const held = useRef(false);
   const hold = (on: boolean) => { held.current = on; if (live.current) setChecking(on); };
-  const read = (refresh = false) => readStatus(refresh).then(next => { if (live.current) setStatus(next); }, () => { if (live.current) setStatus(NOT_OFFERED); });
+  const read = (refresh = false) => optionStatus(refresh).then(next => { if (live.current) setStatus(next); });
+  const check = async () => { hold(true); await read(true); hold(false); };
   useEffect(() => {
     live.current = true;
     void read();
@@ -46,6 +48,7 @@ export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (err
 
   async function use() {
     if (now.current || held.current) return;
+    if (status.unread) return check();
     const mine = ++attempt.current;
     const counts = () => live.current && attempt.current === mine;
     go(status.signed_in ? 'test' : 'sign-in');
@@ -80,9 +83,7 @@ export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (err
     // A sign-in changes what the option says, and the server may answer for the account without JARVIS AI.
     if (!ended) return void read();
     // A session the service did not accept is checked with the server, so the option asks for a sign-in again.
-    hold(true);
-    await read(true);
-    hold(false);
+    await check();
   }
 
   /**
@@ -98,7 +99,7 @@ export function useJarvisAiSetup(onUsed: (ai: CurrentAi) => void, onFailed: (err
     void cancelSignIn().catch(() => {});
   }
 
-  return { offered: jarvisAiAvailable(status), signedIn: status.signed_in, step, checking, use, cancel, refused, credit: status.credit, reread: () => read(true) };
+  return { offered: jarvisAiAvailable(status), unread: status.unread === true, signedIn: status.signed_in, step, checking, use, cancel, refused, credit: status.credit, reread: () => read(true) };
 }
 
 /** The code of a refused test request (the error card's data, ai/failure.rs), or null for any other error. */
@@ -143,17 +144,18 @@ function refusedLine(code: FailureCode | null, text: Text): string {
  * The line for an attempt that failed, `during` the step it ended; never
  * the error as it came, which may be the backend's English. A refused test
  * request has its own (`refusedLine`), and the service module words "no
- * JARVIS AI for this account". A sign-in that did not finish: the wait for
- * the browser running out in any step (a sign-in the user cancelled on this
- * screen never gets here, see `cancel`), and whatever else ended the
- * sign-in step (a port in use, a browser that would not open). Anything
- * else reads as a test that could not be made.
+ * JARVIS AI for this account" and what the backend says ended a sign-in:
+ * the wait for the browser running out, every sign-in port in use, a
+ * browser that would not open. A sign-in that did not finish: one another
+ * control ended in any step (a sign-in the user cancelled on this screen
+ * never gets here, see `cancel`), and whatever else ended the sign-in step.
+ * Anything else reads as a test that could not be made.
  */
 export function setupFailureLine(error: unknown, text: Text, during: JarvisAiStep): string {
   const code = refusalCode(error);
   if (!code) {
     const unfinished = signInCancelled(error) || (during === 'sign-in' && error !== NOT_AVAILABLE);
-    const own = refusalLine(unfinished ? NOT_SIGNED_IN : error, text);
+    const own = refusalLine(error, text) ?? (unfinished ? refusalLine(NOT_SIGNED_IN, text) : null);
     if (own) return own;
   }
   return refusedLine(code, text);

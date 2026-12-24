@@ -1,4 +1,5 @@
 use crate::auth::google::GoogleAuth;
+use crate::commands::google_auth::with_main_token;
 use crate::db::Database;
 use crate::integrations::gmail;
 use serde::Serialize;
@@ -47,19 +48,11 @@ pub async fn sync_emails(db: State<'_, Arc<Database>>, auth: State<'_, Arc<Googl
     // The detailed form, because `save_to_db` reconciles the local mirror
     // against the batch and must not archive mail that a failed detail fetch
     // merely dropped from it.
-    let fetched = match gmail::fetch_inbox_detailed(&token, 20).await {
-        Ok(f) => f,
-        // Backstop, matching the scheduler's sync job: `ensure_access_token`
-        // now refreshes before the token expires, but a token Google
-        // invalidates early still has to be recovered rather than surfaced to
-        // the user as a bare "UNAUTHORIZED".
-        Err(ref e) if e == "UNAUTHORIZED" => {
-            auth.refresh_access_token().await?;
-            let refreshed = auth.get_access_token().ok_or("No token after refresh")?;
-            gmail::fetch_inbox_detailed(&refreshed, 20).await?
-        }
-        Err(e) => return Err(e),
-    };
+    // Backstop, matching the scheduler's sync job: `ensure_access_token`
+    // now refreshes before the token expires, but a token Google
+    // invalidates early still has to be recovered rather than surfaced to
+    // the user as a bare "UNAUTHORIZED".
+    let fetched = with_main_token(&auth, token, |token| async move { gmail::fetch_inbox_detailed(&token, 20).await }).await?;
     let count = fetched.messages.len();
     gmail::save_to_db(&db, &fetched)?;
     Ok(format!("Synced {} emails", count))
@@ -68,6 +61,11 @@ pub async fn sync_emails(db: State<'_, Arc<Database>>, auth: State<'_, Arc<Googl
 /// Called after archiving an email -- increments the sender's archive count
 /// and promotes to 'suggested' when threshold (3) is reached
 fn track_archive(db: &Database, sender: &str) -> Result<(), String> {
+    // A message saved without a sender teaches no rule: one on the empty
+    // sender would archive every such message, whoever sent it.
+    if sender.is_empty() {
+        return Ok(());
+    }
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     // Upsert: increment count or insert new
@@ -100,7 +98,8 @@ pub async fn archive_email(
     if !auth.gmail_granted() {
         return Err(GMAIL_NOT_CONNECTED.to_string());
     }
-    gmail::archive_message(&token, &gmail_id).await?;
+    let id = &gmail_id;
+    with_main_token(&auth, token, |token| async move { gmail::archive_message(&token, id).await }).await?;
 
     // Mirror the archive locally, otherwise the message stays on screen and
     // the wedge's primary action looks like it did nothing.
@@ -222,6 +221,18 @@ mod tests {
             .collect();
 
         assert_eq!(ids, vec!["kept".to_string()], "archived mail must not be listed");
+    }
+
+    /// A message with no sender header is stored with an empty sender.
+    /// Archiving it must not start a rule for "nobody".
+    #[test]
+    fn archiving_mail_without_a_sender_learns_no_rule() {
+        let db = crate::db::test_database();
+        let rules = || -> i64 { db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM email_rules", [], |r| r.get(0)).unwrap() };
+        track_archive(&db, "").unwrap();
+        assert_eq!(rules(), 0);
+        track_archive(&db, "news@example.com").unwrap();
+        assert_eq!(rules(), 1);
     }
 
     /// `received_at` is compared with bytewise TEXT collation, so it must be

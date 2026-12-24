@@ -70,6 +70,7 @@ test('JARVIS AI is available only when the build offers it', () => {
   assert.equal(jarvisAiAvailable(null), false);
   assert.equal(jarvisAiAvailable({ offered: false }), false);
   assert.equal(jarvisAiAvailable({ offered: true }), true);
+  assert.equal(jarvisAiAvailable({ offered: false, unread: true }), true, 'offered, but not read just now');
 });
 
 test('the Gemini guide follows the spec: 4 steps, billing warned plainly', () => {

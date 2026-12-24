@@ -167,7 +167,7 @@ pub async fn fetch_inbox_detailed(
         match result {
             Ok(msg) => messages.push(msg),
             Err(e) => {
-                log::warn!("Failed to fetch message {}: {}", refs[i].id, e);
+                log::warn!("Failed to fetch message {}: {}", refs[i].id, crate::diagnostics::error_kind(&e));
                 failures.push(e);
             }
         }
@@ -315,6 +315,15 @@ pub fn normalise_received_at(
     date_header.map(|s| s.to_string())
 }
 
+/// The value of the header `name`. Header names are matched in any case:
+/// Gmail returns each as the sending server wrote it, "from" or "FROM" too.
+fn header_value(headers: &[Header], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(name))
+        .map(|h| h.value.clone())
+}
+
 pub async fn fetch_message_detail(
     access_token: &str,
     message_id: &str,
@@ -352,18 +361,9 @@ pub async fn fetch_message_detail(
         break resp.json::<MessageDetail>().await.map_err(|e| e.to_string())?;
     };
     let headers = detail.payload.and_then(|p| p.headers).unwrap_or_default();
-    let subject = headers
-        .iter()
-        .find(|h| h.name == "Subject")
-        .map(|h| h.value.clone());
-    let sender = headers
-        .iter()
-        .find(|h| h.name == "From")
-        .map(|h| h.value.clone());
-    let date = headers
-        .iter()
-        .find(|h| h.name == "Date")
-        .map(|h| h.value.clone());
+    let subject = header_value(&headers, "Subject");
+    let sender = header_value(&headers, "From");
+    let date = header_value(&headers, "Date");
     let labels = detail.label_ids.unwrap_or_default();
     let is_read = !labels.contains(&"UNREAD".to_string());
     Ok(GmailMessage {
@@ -426,7 +426,9 @@ pub fn save_to_db(db: &crate::db::Database, fetched: &InboxFetch) -> Result<(), 
             "INSERT INTO emails (gmail_id, thread_id, subject, sender, snippet, labels, is_read, received_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(gmail_id) DO UPDATE SET is_read = ?7, labels = ?6, is_archived = 0, synced_at = datetime('now')",
-            rusqlite::params![msg.id, msg.thread_id, msg.subject, msg.sender, msg.snippet, msg.label_ids.join(","), msg.is_read as i32, msg.received_at],
+            // `sender` is NOT NULL: a message without one is saved with an
+            // empty sender instead of rolling back the batch.
+            rusqlite::params![msg.id, msg.thread_id, msg.subject, msg.sender.as_deref().unwrap_or(""), msg.snippet, msg.label_ids.join(","), msg.is_read as i32, msg.received_at],
         ).map_err(|e| e.to_string())?;
     }
 
@@ -568,7 +570,7 @@ pub async fn search_messages(access_token: &str, query: &str) -> Result<Vec<Gmai
     for (i, result) in results.into_iter().enumerate() {
         match result {
             Ok(msg) => messages.push(msg),
-            Err(e) => log::warn!("Failed to fetch message {}: {}", refs[i].id, e),
+            Err(e) => log::warn!("Failed to fetch message {}: {}", refs[i].id, crate::diagnostics::error_kind(&e)),
         }
     }
     Ok(messages)
@@ -612,22 +614,10 @@ pub async fn get_message_full(
         .and_then(|p| p.headers.as_ref())
         .map(|h| h.as_slice())
         .unwrap_or(&[]);
-    let subject = headers
-        .iter()
-        .find(|h| h.name == "Subject")
-        .map(|h| h.value.clone());
-    let sender = headers
-        .iter()
-        .find(|h| h.name == "From")
-        .map(|h| h.value.clone());
-    let to = headers
-        .iter()
-        .find(|h| h.name == "To")
-        .map(|h| h.value.clone());
-    let date = headers
-        .iter()
-        .find(|h| h.name == "Date")
-        .map(|h| h.value.clone());
+    let subject = header_value(headers, "Subject");
+    let sender = header_value(headers, "From");
+    let to = header_value(headers, "To");
+    let date = header_value(headers, "Date");
     let labels = detail.label_ids.unwrap_or_default();
     let is_read = !labels.contains(&"UNREAD".to_string());
     let snippet = snippet_text(detail.snippet);
@@ -1301,6 +1291,17 @@ mod tests {
         assert_eq!(target.message_id.as_deref(), Some("<m1@client.example>"));
     }
 
+    /// The inbox sync and the full read looked for a header spelled exactly
+    /// "From", so mail whose server wrote "from" or "FROM" had no sender.
+    #[test]
+    fn a_message_header_is_found_whatever_the_case_of_its_name() {
+        let headers = [header("from", "Sam Lee <sam@client.example>"), header("SUBJECT", "Invoice"), header("Date", "Wed, 2 Sep 2026 09:00:00 +0000")];
+        assert_eq!(header_value(&headers, "From").as_deref(), Some("Sam Lee <sam@client.example>"));
+        assert_eq!(header_value(&headers, "Subject").as_deref(), Some("Invoice"));
+        assert_eq!(header_value(&headers, "Date").as_deref(), Some("Wed, 2 Sep 2026 09:00:00 +0000"));
+        assert_eq!(header_value(&headers, "To"), None);
+    }
+
     /// Following up on mail the user sent: the reply goes to the people it was
     /// sent to, not back to the user.
     #[test]
@@ -1676,6 +1677,22 @@ mod sync_tests {
         };
         save_to_db(&db, &fetched).unwrap();
         assert_eq!(archived(&db, "unlucky"), 0);
+    }
+
+    /// A message can come back with no sender. It is saved with an empty one:
+    /// the column refuses NULL, and that refusal rolled back the whole batch
+    /// on every sync until twenty newer messages had arrived.
+    #[test]
+    fn a_message_without_a_sender_does_not_roll_back_the_batch() {
+        let db = emails_db();
+        let mut odd = message("odd", "2026-09-04T10:00:00Z");
+        odd.sender = None;
+        save_to_db(&db, &complete(vec![odd, message("plain", "2026-09-04T09:00:00Z")])).unwrap();
+        let sender = |id: &str| -> String {
+            db.conn.lock().unwrap().query_row("SELECT sender FROM emails WHERE gmail_id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(sender("odd"), "");
+        assert_eq!(sender("plain"), "sender@example.com");
     }
 
     fn read_flag(db: &crate::db::Database, gmail_id: &str) -> i32 {

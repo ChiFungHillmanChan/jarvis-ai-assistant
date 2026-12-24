@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 're
 import { useUiLocale } from '../../i18n';
 import { useAiModels } from '../../lib/ai-models';
 import { chooseAi, type CurrentAi } from '../../lib/ai-choice';
-import { NOT_OFFERED, status as jarvisAiStatus, type JarvisAiStatus } from '../../lib/jarvis-ai-service';
+import { optionStatus, type JarvisAiStatus } from '../../lib/jarvis-ai-service';
 import { confirmAction } from '../../components/ConfirmDialog';
 import ConsentCard from '../../components/ConsentCard';
 import { chosenNotice, useAiConsent } from '../../components/ChooseAi';
@@ -52,10 +52,10 @@ export default function YourAi() {
   const [picked, setPicked] = useState<Card | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
-  // JARVIS AI as this build offers it; a status that cannot be read is no offer.
+  // JARVIS AI as this build offers it; one whose status cannot be read keeps its card, which offers to read it again.
   const [jarvisAi, setJarvisAi] = useState<JarvisAiStatus | null>(null);
-  const reloadJarvisAi = useCallback(() => { void jarvisAiStatus(true).then(setJarvisAi, () => setJarvisAi(NOT_OFFERED)); }, []);
-  useEffect(reloadJarvisAi, [reloadJarvisAi]);
+  const reloadJarvisAi = useCallback(() => optionStatus(true).then(setJarvisAi), []);
+  useEffect(() => { void reloadJarvisAi(); }, [reloadJarvisAi]);
   const running = useRef(false);
   const cards = useRef<(HTMLButtonElement | null)[]>([]);
 

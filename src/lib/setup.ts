@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { MailSettings } from './mail';
 import type { ConsentRequest } from './ai-error';
+import { isProRequired, proNoticeLine } from './plan.ts';
 
 export interface CapabilityStatus {
   scope: 'mail';
@@ -54,4 +55,43 @@ export function setupError(code: string | null, text: (en: string, zh: string) =
     case 'server_not_ready': return text('Ollama did not start in time. Open Ollama and retry.', 'Ollama 未能及時啟動。請開啟 Ollama 後重試。');
     default: return text('The test or setup did not finish. Check the selected model, credentials, balance and connection, then retry. Your mail settings have not been switched.', '測試或設定未完成。請檢查模型、憑證、餘額及連線後重試；電郵處理方式尚未切換。');
   }
+}
+
+/**
+ * The mail guide's Gmail step: Gmail did not connect ('connect'), it connected
+ * and its first sync failed ('first-sync'), or the selected mailbox did not
+ * sync ('sync'). The backend gives its reason as a sentence, not as a setup
+ * code, so setupError's line about the model, credentials and balance is
+ * never the right one here.
+ */
+export function gmailSetupError(step: 'connect' | 'first-sync' | 'sync', reason: string, text: (en: string, zh: string) => string): string {
+  // Another mailbox without Pro: the upgrade line, never the raw code.
+  if (isProRequired(reason)) return proNoticeLine('mailboxes', text);
+  if (step === 'connect') return text(`Gmail was not connected. Choose Connect Gmail and sync first batch to try again. Reason: ${reason}`, `未能連接 Gmail。請按「連接 Gmail 並同步首批郵件」重試。原因：${reason}`);
+  return step === 'first-sync'
+    ? text(`Gmail is connected, but its first sync did not finish. Choose Sync selected mailbox to try again. Reason: ${reason}`, `Gmail 已連接，但首次同步未完成。請按「同步所選信箱」重試。原因：${reason}`)
+    : text(`The selected mailbox was not synced. Choose Sync selected mailbox to try again. Reason: ${reason}`, `所選信箱未能同步。請按「同步所選信箱」重試。原因：${reason}`);
+}
+
+/**
+ * Why a Google sign-in started from a first-run screen failed, in the
+ * interface language. The backend's reasons are English sentences
+ * (src-tauri/src/auth/google.rs; tests/setup-error.test.ts checks they still
+ * match). The ones a first connect meets are worded here; any other is shown
+ * as it came, after a line the user can read.
+ */
+export function googleSignInError(error: unknown, text: (en: string, zh: string) => string): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  if (reason === 'Google sign-in cancelled') return text('Google sign-in cancelled.', '已取消 Google 登入。');
+  if (reason.startsWith('OAuth timeout')) return text('The Google sign-in was not finished within 10 minutes, so JARVIS stopped waiting. Please try again.', 'Google 登入未能在 10 分鐘內完成，JARVIS 已停止等候。請重試。');
+  if (reason.startsWith('Google sign-in did not finish')) return text('Google sign-in did not finish. Please try again.', 'Google 登入未完成，請重試。');
+  // What follows the colon is Google's own error code, such as access_denied.
+  const denied = /^Google OAuth denied: (.*)$/s.exec(reason);
+  if (denied) return text(`Google did not allow the sign-in, so nothing was connected. Try again and choose Continue on Google's page. A company account may need its administrator's approval. (${denied[1]})`, `Google 未允許此次登入，因此沒有連接任何帳戶。請重試，並在 Google 頁面按「繼續」；公司帳戶可能需要管理員批准。（${denied[1]}）`);
+  if (reason.startsWith('Failed to open browser')) return text('JARVIS could not open your browser for the Google sign-in. Check that this Mac has a default browser, then try again.', 'JARVIS 未能開啟瀏覽器以登入 Google。請確認此 Mac 已設定預設瀏覽器，然後重試。');
+  if (reason.startsWith('Google sign-in is not configured')) return text('Google sign-in is not set up in this build of JARVIS. Please contact support.', '此版本的 JARVIS 尚未設定 Google 登入，請聯絡支援。');
+  if (reason.startsWith('Google did not respond within 30 seconds')) return text('Google did not respond within 30 seconds, so the sign-in was not completed. Check your network connection and try again.', 'Google 在 30 秒內沒有回應，登入未能完成。請檢查網絡連線後重試。');
+  // The backend words this one in the interface language (credential_not_saved in commands/google_auth.rs).
+  if (reason.startsWith('Signed in to Google, but the credential could not be saved') || reason.startsWith('已登入 Google，但未能將憑證儲存至鑰匙圈')) return text('You are signed in to Google, but the sign-in could not be saved to your Keychain, so you will have to sign in again the next time JARVIS opens. Check Keychain access, then connect again.', '已登入 Google，但未能將登入憑證儲存至鑰匙圈，下次開啟 JARVIS 時需要重新登入。請檢查鑰匙圈存取權限後再次連接。');
+  return text(`Google sign-in ran into a problem: ${reason}`, `Google 登入出現問題：${reason}`);
 }

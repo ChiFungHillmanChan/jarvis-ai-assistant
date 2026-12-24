@@ -9,6 +9,7 @@ import {
   isToastVisible,
   type PendingUpdate,
 } from '../src/lib/update.ts';
+import { translate, type UiLocale } from '../src/i18n/catalog.ts';
 
 // The toast is the only update affordance in the app, so the rules that decide
 // when an update downloads, when the toast is on screen and what Restart does
@@ -136,13 +137,14 @@ test('a download that fails or stalls retries in minutes, and the toast goes awa
   assert.equal(runner.getState().phase, 'ready');
 });
 
-test('downloads stop after a few failures and the toast says the update could not be downloaded', async () => {
-  // Each try fetches the whole update. A release that can never pass (a bad
-  // signature, a broken upload) would otherwise be downloaded every RETRY_MS
-  // for as long as JARVIS stays open, with nothing on screen.
+/** A runner whose every download fails until `fixed` is set, after its quick tries have all failed. */
+async function afterFailedQuickTries() {
   const attempts: string[][] = [];
-  const { runner, timers, fire } = harness({
+  const release: { fixed: boolean; withdrawn: boolean } = { fixed: false, withdrawn: false };
+  const { runner, fire } = harness({
     check: async () => {
+      if (release.withdrawn) return null;
+      if (release.fixed) return update('0.5.17').pending;
       const failing = update('0.5.17', { download: async () => { throw new Error('signature verification failed'); } });
       attempts.push(failing.calls);
       return failing.pending;
@@ -154,17 +156,68 @@ test('downloads stop after a few failures and the toast says the update could no
     assert.equal(isToastVisible(runner.getState()), false, 'an early failure leaves nothing on screen');
     await fire(RETRY_MS);
   }
+  return { runner, fire, attempts, release };
+}
+
+test('after a few failed downloads the toast says so, and the download is tried again hours apart for as long as JARVIS stays open', async () => {
+  // Each try fetches the whole update. A release that can never pass (a bad
+  // signature, a broken upload) would otherwise be downloaded every RETRY_MS
+  // for as long as JARVIS stays open, with nothing on screen. Stopping for the
+  // rest of the session was wrong as well: JARVIS can stay open for days, and
+  // a session that met a bad network three times never got the fix.
+  const { runner, fire, attempts, release } = await afterFailedQuickTries();
   assert.equal(attempts.length, MAX_DOWNLOAD_ATTEMPTS);
-  assert.ok(attempts.every(calls => calls.join() === 'close'), 'every failed handle is released');
-  assert.equal(timers.length, 0, 'no further download this session');
-  const state = runner.getState();
+  let state = runner.getState();
   assert.equal(state.phase, 'download-failed');
   assert.equal(state.version, '0.5.17');
   assert.equal(isToastVisible(state), true);
   await runner.restart();
   assert.equal(runner.getState().phase, 'download-failed', 'there is nothing to install');
+  // `fire` checks that one timer is pending: tries are hours apart from here
+  // on, never minutes, and there is always a next one.
+  await fire(RECHECK_MS);
+  await fire(RECHECK_MS);
+  assert.equal(attempts.length, MAX_DOWNLOAD_ATTEMPTS + 2);
+  assert.ok(attempts.every(calls => calls.join() === 'close'), 'every failed handle is released');
+  assert.equal(runner.getState().phase, 'download-failed');
+  // A download that gets through is offered in the same session.
+  release.fixed = true;
+  await fire(RECHECK_MS);
+  state = runner.getState();
+  assert.equal(state.phase, 'ready');
+  assert.equal(isToastVisible(state), true);
+});
+
+test('the failure notice says what happens next: JARVIS tries again by itself, without being opened again', async () => {
+  const { runner, fire, attempts } = await afterFailedQuickTries();
+  const state = runner.getState();
+  assert.equal(state.phase, 'download-failed');
+  // The heading UpdateToast.tsx shows in this phase.
+  const said = (locale: UiLocale) => translate(locale, 'updateDownloadFailed', { version: state.version! });
+  assert.equal(said('en'), 'Could not download JARVIS 0.5.17. JARVIS will try again later.');
+  assert.equal(said('zh-HK'), '未能下載 JARVIS 0.5.17。JARVIS 稍後會自動再試。');
+  await fire(RECHECK_MS);
+  assert.equal(attempts.length, MAX_DOWNLOAD_ATTEMPTS + 1, 'and it does, in the same session');
+});
+
+test('the failure notice goes away when a later check finds the update was withdrawn', async () => {
+  const { runner, fire, release } = await afterFailedQuickTries();
+  assert.equal(isToastVisible(runner.getState()), true);
+  release.withdrawn = true;
+  await fire(RECHECK_MS);
+  assert.equal(runner.getState().phase, 'idle');
+  assert.equal(isToastVisible(runner.getState()), false);
+  await fire(RECHECK_MS);
+});
+
+test('a failure notice the user closed stays closed while the download is still tried', async () => {
+  const { runner, fire, release } = await afterFailedQuickTries();
   runner.dismiss();
   assert.equal(isToastVisible(runner.getState()), false);
+  release.fixed = true;
+  await fire(RECHECK_MS);
+  assert.equal(runner.getState().phase, 'ready', 'the download is kept, so the next launch offers it at once');
+  assert.equal(isToastVisible(runner.getState()), false, 'the label promises hidden until JARVIS next opens');
 });
 
 test('a check that fails retries in minutes', async () => {

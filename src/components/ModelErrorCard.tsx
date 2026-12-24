@@ -1,8 +1,15 @@
 import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useUiLocale } from '../i18n';
-import { offeredModels, offersPlainResend, offersTopUp, pickAction, pickerText, serviceSaid, topUpLabel, type Alternative, type Failure, type Pick } from '../lib/ai-error';
+import { offeredModels, offersPlainResend, offersTopUp, pickAction, pickerText, serviceSaid, topUpLabel, type Alternative, type Failure, type FailureCode, type Pick } from '../lib/ai-error';
 import { useSettingsDialog } from '../settings/SettingsContext';
+
+/**
+ * The failures that can pass without the user changing anything (the
+ * service is busy, down, unreachable, paused, or returned nothing), so the
+ * same request is worth sending once more to the same model.
+ */
+const MAY_PASS: FailureCode[] = ['rate_limited', 'unreachable', 'empty_reply', 'server_error', 'failed', 'unavailable', 'paused'];
 
 /**
  * A request that did not get an answer (P06): the model, why, and the
@@ -12,7 +19,10 @@ import { useSettingsDialog } from '../settings/SettingsContext';
  * first, as the disabled-model notice does. After an action ran (a calendar
  * event, a draft) no model is offered, because the request is never sent
  * again. A JARVIS AI refusal that credit resolves also offers "Top up",
- * which opens Settings, Usage; no payment starts from the card.
+ * which opens Settings, Usage; no payment starts from the card. With no
+ * other model to offer, a failure that can pass offers "Try again" (the
+ * same request on the saved choice), and only someone on their own keys is
+ * told to add one: JARVIS AI needs no key.
  */
 export default function ModelErrorCard({ failure, onRetry, onPlainResend }: { failure: Failure; onRetry: (pick: Pick | null) => Promise<void> | void; onPlainResend?: () => Promise<void> | void }) {
   const { text } = useUiLocale();
@@ -44,6 +54,14 @@ export default function ModelErrorCard({ failure, onRetry, onPlainResend }: { fa
     finally { setBusy(false); }
   }
 
+  async function again() {
+    if (busy) return;
+    setBusy(true); setError('');
+    try { await onRetry(null); }
+    catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  }
+
   return <div className="ai-card is-error" role="alert">
     <p><strong>{failure.model.label}</strong></p>
     <p>{failure.message}</p>
@@ -55,7 +73,8 @@ export default function ModelErrorCard({ failure, onRetry, onPlainResend }: { fa
       : offered.length > 0
         ? <><p>{picker.intro}</p>
           <div className="ai-card-picks">{offered.map(choice => <button key={`${choice.pick.provider_type}|${choice.pick.base_url ?? ''}|${choice.pick.endpoint_id ?? ''}|${choice.pick.model_id ?? ''}`} type="button" className="update-toast-action" disabled={busy} onClick={() => void choose(choice)}>{choice.saves_at !== null ? text(`Use ${choice.label} from now on`, `之後改用 ${choice.label}`) : choice.label}</button>)}</div></>
-        : <p>{picker.none}</p>}
+        : <>{MAY_PASS.includes(failure.code) && <div className="tool-approval-actions"><button type="button" className="update-toast-action" disabled={busy} onClick={() => void again()}>{text('Try again', '重試')}</button></div>}
+          {failure.model.pick.provider_type !== 'jarvis_ai' && <p>{picker.none}</p>}</>}
     {error && <p className="setup-error">{error}</p>}
   </div>;
 }

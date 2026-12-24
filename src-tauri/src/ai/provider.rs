@@ -372,7 +372,7 @@ impl<T: ScopedEmitter> Window for T {
 /// the loop once the request is complete.
 pub(crate) struct Events<'a> {
     window: &'a (dyn Window + Sync),
-    voice: Option<&'a tokio::sync::mpsc::Sender<TtsCommand>>,
+    speech: &'a mut Speech,
     responding: bool,
     announced: HashSet<String>,
     texts: Vec<String>,
@@ -383,8 +383,8 @@ pub(crate) struct Events<'a> {
 }
 
 impl<'a> Events<'a> {
-    fn new(window: &'a (dyn Window + Sync), voice: Option<&'a tokio::sync::mpsc::Sender<TtsCommand>>) -> Self {
-        Events { window, voice, responding: false, announced: HashSet::new(), texts: Vec::new(), calls: Vec::new(), usage: None, billed: None, stop: None }
+    fn new(window: &'a (dyn Window + Sync), speech: &'a mut Speech) -> Self {
+        Events { window, speech, responding: false, announced: HashSet::new(), texts: Vec::new(), calls: Vec::new(), usage: None, billed: None, stop: None }
     }
 
     pub(crate) fn send(&mut self, event: Event) {
@@ -395,9 +395,7 @@ impl<'a> Events<'a> {
                     self.window.send("chat-status", json!({"status": "Composing response...", "phase": "responding"}));
                 }
                 self.window.send("chat-token", json!({"token": text, "done": false}));
-                if let Some(voice) = self.voice {
-                    let _ = voice.try_send(TtsCommand::TextChunk(text.clone()));
-                }
+                self.speech.say(&text);
                 self.texts.push(text);
             }
             Event::Thinking(text) => self.window.send("chat-thinking", json!({"text": text, "done": false})),
@@ -416,6 +414,73 @@ impl<'a> Events<'a> {
 
     fn finish(self) -> (Round, Metered) {
         (Round { texts: self.texts, calls: self.calls, stop: self.stop }, Metered { usage: self.usage, billed: self.billed })
+    }
+}
+
+/// A turn's words on their way to the voice. The speech queue has room for
+/// 200 commands (`StreamingTts::new`) and the voice takes them a sentence at
+/// a time, far slower than a reply streams. Each piece of text was one
+/// command, and a piece that found the queue full was dropped: a long reply
+/// was read aloud with parts missing, and one that came all at once only as
+/// far as the queue held. A piece the queue has no room for now waits here
+/// and goes with the next one, as one command.
+struct Speech {
+    voice: Option<tokio::sync::mpsc::Sender<TtsCommand>>,
+    waiting: String,
+    /// A place in the queue, taken while it has room and kept for the turn:
+    /// what is still waiting when the turn ends goes there.
+    place: Option<tokio::sync::mpsc::OwnedPermit<TtsCommand>>,
+}
+
+impl Speech {
+    fn new(voice: Option<&tokio::sync::mpsc::Sender<TtsCommand>>) -> Self {
+        Speech { voice: voice.cloned(), waiting: String::new(), place: None }
+    }
+
+    /// A piece of the answer, spoken after all that came before it.
+    fn say(&mut self, text: &str) {
+        if self.voice.is_some() {
+            self.waiting.push_str(text);
+            self.send_waiting();
+        }
+    }
+
+    /// A tool's line, spoken as soon as the voice reaches it. It is left out
+    /// while text is still waiting here: the voice is far behind then, and
+    /// the line would be spoken ahead of the words that led to it.
+    fn narrate(&mut self, line: String) {
+        if self.send_waiting() {
+            if let Some(voice) = &self.voice {
+                let _ = voice.try_send(TtsCommand::Narrate(line));
+            }
+        }
+    }
+
+    /// Hand the waiting text to the queue when it has room besides the place
+    /// kept for the end of the turn. Returns whether nothing waits any more.
+    fn send_waiting(&mut self) -> bool {
+        let Some(voice) = &self.voice else { return true };
+        if self.waiting.is_empty() {
+            return true;
+        }
+        if self.place.is_none() {
+            self.place = voice.clone().try_reserve_owned().ok();
+        }
+        if self.place.is_some() {
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(TtsCommand::TextChunk(text))) = voice.try_send(TtsCommand::TextChunk(std::mem::take(&mut self.waiting))) {
+                self.waiting = text;
+            }
+        }
+        self.waiting.is_empty()
+    }
+}
+
+impl Drop for Speech {
+    /// The turn is over: what is still waiting takes the place kept for it.
+    fn drop(&mut self) {
+        if let (false, Some(place)) = (self.send_waiting(), self.place.take()) {
+            place.send(TtsCommand::TextChunk(std::mem::take(&mut self.waiting)));
+        }
     }
 }
 
@@ -554,14 +619,15 @@ fn record_billed(db: &crate::db::Database, provider: &str, workload: Workload, (
 /// model answers or the last round is reached.
 pub(crate) async fn chat<W: Wire>(wire: &W, request: ChatRequest, turn: Turn<'_>) -> Result<String, String> {
     let mut meter = Meter::new(wire.metering());
+    let mut speech = Speech::new(turn.voice.as_ref());
     let tools = request.tools.clone();
     let mut conversation = wire.start(request).await?;
     let max_rounds = wire.max_rounds();
     for number in 0..max_rounds {
         let final_round = number + 1 == max_rounds;
-        let (round, runs, refused) = one_request(wire, &mut conversation, &tools, final_round, &turn, &mut meter).await?;
+        let (round, runs, refused) = one_request(wire, &mut conversation, &tools, final_round, &turn, &mut meter, &mut speech).await?;
         if runs {
-            let results = run_calls(&round.calls, &turn).await;
+            let results = tools::UNANSWERED_IN_ROUND.scope(std::cell::Cell::new(false), run_calls(&round.calls, &turn, &mut speech)).await;
             let answers = wire.answers_after_tools(&round);
             let text = round.text();
             let stop = round.stop.clone();
@@ -599,7 +665,7 @@ pub(crate) async fn chat<W: Wire>(wire: &W, request: ChatRequest, turn: Turn<'_>
             Ok(said) if refused => {
                 let sentence = refused_sentence(super::bedrock::UiLanguage::read(turn.db));
                 let (piece, answer) = if said.trim().is_empty() { (sentence.clone(), sentence) } else { (format!("\n\n{sentence}"), format!("{said}\n\n{sentence}")) };
-                Events::new(turn.window, turn.voice.as_ref()).send(Event::Text(piece));
+                Events::new(turn.window, &mut speech).send(Event::Text(piece));
                 Ok(answer)
             }
             // Otherwise nothing said is an empty reply on every wire (C5).
@@ -613,7 +679,7 @@ pub(crate) async fn chat<W: Wire>(wire: &W, request: ChatRequest, turn: Turn<'_>
                 // last round) is shown and spoken in one piece.
                 if let Ok(text) = &reply {
                     if !streamed {
-                        Events::new(turn.window, turn.voice.as_ref()).send(Event::Text(text.clone()));
+                        Events::new(turn.window, &mut speech).send(Event::Text(text.clone()));
                     }
                 }
                 reply
@@ -654,9 +720,9 @@ fn nothing_said<W: Wire>(wire: &W, stop: Option<&str>) -> String {
 /// they were refused: a call cut off part-way, or a reply stopped by the
 /// output limit, before the last round. A refused round runs none of its
 /// calls, so no action is noted for it.
-async fn one_request<W: Wire>(wire: &W, conversation: &mut W::Conversation, tools: &[tools::Tool], final_round: bool, turn: &Turn<'_>, meter: &mut Meter) -> Result<(Round, bool, bool), String> {
+async fn one_request<W: Wire>(wire: &W, conversation: &mut W::Conversation, tools: &[tools::Tool], final_round: bool, turn: &Turn<'_>, meter: &mut Meter, speech: &mut Speech) -> Result<(Round, bool, bool), String> {
     let sent_at = std::time::Instant::now();
-    let mut events = Events::new(turn.window, turn.voice.as_ref());
+    let mut events = Events::new(turn.window, speech);
     let result = wire.round(conversation, final_round, &mut events).await;
     let (mut round, metered) = events.finish();
     let rules = wire.schema_rules();
@@ -702,7 +768,7 @@ pub(crate) async fn first_request<W: Wire>(wire: &W, chat_request: ChatRequest, 
     let mut meter = Meter::new(wire.metering());
     let tools = chat_request.tools.clone();
     let mut conversation = wire.start(chat_request).await?;
-    one_request(wire, &mut conversation, &tools, false, &turn, &mut meter).await.map(|(round, _, _)| round)
+    one_request(wire, &mut conversation, &tools, false, &turn, &mut meter, &mut Speech::new(None)).await.map(|(round, _, _)| round)
 }
 
 /// The chat window is told the answer is complete.
@@ -717,7 +783,7 @@ fn finish<W: Wire>(wire: &W, turn: &Turn<'_>) {
 /// once (a model can ask for one open_url four times); calls that differ all
 /// run. Each call goes through `tools::execute_tool`, which asks the user
 /// first where an action needs it.
-async fn run_calls(calls: &[Call], turn: &Turn<'_>) -> Vec<(Call, Outcome)> {
+async fn run_calls(calls: &[Call], turn: &Turn<'_>, speech: &mut Speech) -> Vec<(Call, Outcome)> {
     let mut ran: HashSet<String> = HashSet::new();
     let mut narrated = false;
     let mut results = Vec::new();
@@ -737,10 +803,10 @@ async fn run_calls(calls: &[Call], turn: &Turn<'_>) -> Vec<(Call, Outcome)> {
             }),
         );
         if !narrated {
-            if let Some(voice) = turn.voice.as_ref() {
+            if turn.voice.is_some() {
                 // Spoken at once; this also flushes the text spoken so far.
                 let narration = tools::tool_voice_narration(&call.name, &tools::read_language_pref(turn.db));
-                let _ = voice.try_send(TtsCommand::Narrate(narration.to_string()));
+                speech.narrate(narration.to_string());
                 narrated = true;
             }
         }
@@ -752,4 +818,242 @@ async fn run_calls(calls: &[Call], turn: &Turn<'_>) -> Vec<(Call, Outcome)> {
         results.push((call.clone(), Outcome::Ran(result)));
     }
     results
+}
+
+#[cfg(test)]
+mod speech_tests {
+    use super::*;
+    use crate::ai::wire_tests::Window as ChatWindow;
+
+    /// What the voice has been handed and not yet taken, in order.
+    fn queued(queue: &mut tokio::sync::mpsc::Receiver<TtsCommand>) -> Vec<String> {
+        let mut commands = Vec::new();
+        while let Ok(command) = queue.try_recv() {
+            commands.push(match command {
+                TtsCommand::TextChunk(text) => format!("text: {text}"),
+                TtsCommand::Narrate(line) => format!("narrate: {line}"),
+                TtsCommand::Done => "done".to_string(),
+            });
+        }
+        commands
+    }
+
+    /// The speech queue holds 200 commands and the voice takes them a
+    /// sentence at a time. Each piece of a reply was one command and was
+    /// dropped when the queue was full, so a reply that came faster than it
+    /// was spoken (or all at once, as the fallback model's does) was read
+    /// aloud only as far as the queue held. Here the queue holds 4 and
+    /// nothing is taken from it before the turn ends.
+    #[test]
+    fn a_reply_longer_than_the_speech_queue_is_spoken_to_its_end() {
+        let window = ChatWindow::default();
+        let (voice, mut queue) = tokio::sync::mpsc::channel(4);
+        let pieces: Vec<String> = (1..=40).map(|n| format!("Sentence {n}. ")).collect();
+        {
+            let mut speech = Speech::new(Some(&voice));
+            let mut events = Events::new(&window, &mut speech);
+            for piece in &pieces {
+                events.send(Event::Text(piece.clone()));
+            }
+            assert_eq!(events.finish().0.text(), pieces.concat(), "the text on screen was always whole");
+        }
+        let commands = queued(&mut queue);
+        let spoken: String = commands.iter().map(|command| command.strip_prefix("text: ").expect("only text was sent").to_string()).collect();
+        assert_eq!(spoken, pieces.concat());
+        assert_eq!(commands.len(), 4, "what waited went as one command, in the place kept for it");
+    }
+
+    /// Text the queue had no room for goes with the next piece once the voice
+    /// has taken something: in order, and once. A tool's line is not spoken
+    /// ahead of text that is still waiting.
+    #[test]
+    fn text_that_waited_goes_with_the_next_piece_in_order() {
+        let (voice, mut queue) = tokio::sync::mpsc::channel(3);
+        let mut speech = Speech::new(Some(&voice));
+        for piece in ["One. ", "Two. ", "Three. ", "Four. "] {
+            speech.say(piece);
+        }
+        // Two pieces are in the queue beside the place kept for the end of
+        // the turn, and two wait. The voice takes the first.
+        assert!(matches!(queue.try_recv(), Ok(TtsCommand::TextChunk(text)) if text == "One. "));
+        speech.say("Five. ");
+        speech.say("Six. ");
+        speech.narrate("Checking your calendar.".to_string());
+        assert_eq!(queued(&mut queue), ["text: Two. ", "text: Three. Four. Five. "]);
+
+        // The voice has caught up: the line follows the text that waited.
+        speech.narrate("Checking your calendar.".to_string());
+        speech.say("Seven.");
+        drop(speech);
+        assert_eq!(queued(&mut queue), ["text: Six. ", "narrate: Checking your calendar.", "text: Seven."]);
+    }
+
+    /// A wire whose first reply says thirty sentences and looks something up,
+    /// and whose second answers in thirty more: each reply comes at once.
+    struct LongWinded;
+
+    fn sentences(round: usize) -> Vec<String> {
+        (1..=30).map(|n| format!("Round {round}, sentence {n}. ")).collect()
+    }
+
+    #[async_trait::async_trait]
+    impl Wire for LongWinded {
+        type Conversation = usize;
+
+        fn max_rounds(&self) -> usize {
+            3
+        }
+
+        fn metering(&self) -> Metering {
+            Metering::Turn { provider: "openai".into(), model: crate::ai::models::openai_default() }
+        }
+
+        async fn start(&self, _request: ChatRequest) -> Result<usize, String> {
+            Ok(0)
+        }
+
+        async fn round(&self, sent: &mut usize, _final_round: bool, events: &mut Events<'_>) -> Result<(), RoundError> {
+            *sent += 1;
+            for sentence in sentences(*sent) {
+                events.send(Event::Text(sentence));
+            }
+            if *sent == 1 {
+                events.send(Event::ToolCall(Call { id: "call_1".into(), name: "list_memories".into(), arguments: "{}".into() }));
+            }
+            events.send(Event::Done { stop: None });
+            Ok(())
+        }
+
+        fn stopped_at_limit(&self, _round: &Round) -> bool {
+            false
+        }
+
+        fn add_results(&self, _sent: &mut usize, _round: Round, _results: Vec<(Call, Outcome)>, _next_is_final: bool) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn complete(&self, _request: &crate::ai::complete::Request<'_>, _language: crate::ai::bedrock::UiLanguage) -> Result<crate::ai::complete::Completion, String> {
+            Err("not used".into())
+        }
+    }
+
+    /// The whole turn reaches the voice, in order, when the queue is full
+    /// from the first reply on: what the first reply could not hand over is
+    /// kept through the tool call and goes with the answer.
+    #[tokio::test]
+    async fn a_turn_with_a_tool_call_is_spoken_to_its_end_when_the_queue_is_full() {
+        let db = crate::db::test_database();
+        let window = ChatWindow::default();
+        let ledger = SideEffectLedger::new();
+        let auth = std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty());
+        let (voice, mut queue) = tokio::sync::mpsc::channel(8);
+        let request = ChatRequest { system: SystemPrompt::for_request(&db), messages: vec![("user".into(), "What do you remember about me?".into())], tools: tools::get_tool_definitions(), deeper: None };
+        let turn = Turn { db: &db, google_auth: &auth, window: &window, voice: Some(voice), workload: Workload::Tools, ledger: &ledger };
+        let reply = crate::ai::cost::with_feature(crate::ai::cost::Feature::Chat, chat(&LongWinded, request, turn)).await;
+        assert_eq!(reply, Ok(sentences(2).concat()), "the lookup ran and the second reply answered");
+
+        let commands = queued(&mut queue);
+        let spoken: String = commands.iter().map(|command| command.strip_prefix("text: ").expect("the tool's line is left out while text waits").to_string()).collect();
+        assert_eq!(spoken, format!("{}{}", sentences(1).concat(), sentences(2).concat()));
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// A wire whose first reply asks to save two facts, whose second asks to
+    /// save a third, and whose last answers. What each call returned is kept.
+    #[derive(Default)]
+    struct SavesThree {
+        returned: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Wire for SavesThree {
+        type Conversation = usize;
+
+        fn max_rounds(&self) -> usize {
+            3
+        }
+
+        fn metering(&self) -> Metering {
+            Metering::Turn { provider: "openai".into(), model: crate::ai::models::openai_default() }
+        }
+
+        async fn start(&self, _request: ChatRequest) -> Result<usize, String> {
+            Ok(0)
+        }
+
+        async fn round(&self, sent: &mut usize, _final_round: bool, events: &mut Events<'_>) -> Result<(), RoundError> {
+            *sent += 1;
+            let remember = |fact: &str| Event::ToolCall(Call { id: fact.into(), name: "remember".into(), arguments: json!({ "content": fact }).to_string() });
+            match *sent {
+                1 => {
+                    events.send(remember("First fact"));
+                    events.send(remember("Second fact"));
+                }
+                2 => events.send(remember("Third fact")),
+                _ => events.send(Event::Text("Nothing was saved.".into())),
+            }
+            events.send(Event::Done { stop: None });
+            Ok(())
+        }
+
+        fn stopped_at_limit(&self, _round: &Round) -> bool {
+            false
+        }
+
+        fn add_results(&self, _sent: &mut usize, _round: Round, results: Vec<(Call, Outcome)>, _next_is_final: bool) -> Result<(), String> {
+            let returned = results.into_iter().map(|(_, outcome)| match outcome {
+                Outcome::Ran(result) => result,
+                Outcome::Duplicate => SKIPPED.to_string(),
+            });
+            self.returned.lock().unwrap().extend(returned);
+            Ok(())
+        }
+
+        async fn complete(&self, _request: &crate::ai::complete::Request<'_>, _language: crate::ai::bedrock::UiLanguage) -> Result<crate::ai::complete::Completion, String> {
+            Err("not used".into())
+        }
+    }
+
+    /// What the calls of [`SavesThree`] returned when every card came back
+    /// refused (`Some(false)`), or with no answer (None: a test has no
+    /// window for anyone to answer in).
+    async fn returned_when(answer: Option<bool>) -> Vec<String> {
+        let db = crate::db::test_database();
+        let window = crate::ai::wire_tests::Window::default();
+        let ledger = SideEffectLedger::new();
+        let auth = std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty());
+        let request = ChatRequest { system: SystemPrompt::for_request(&db), messages: vec![("user".into(), "Remember three facts".into())], tools: tools::get_tool_definitions(), deeper: None };
+        let turn = Turn { db: &db, google_auth: &auth, window: &window, voice: None, workload: Workload::Tools, ledger: &ledger };
+        let wire = SavesThree::default();
+        let chatted = crate::ai::cost::with_feature(crate::ai::cost::Feature::Chat, chat(&wire, request, turn));
+        let reply = match answer {
+            Some(allowed) => crate::tool_approval::TEST_ANSWER.scope(allowed, chatted).await,
+            None => chatted.await,
+        };
+        assert_eq!(reply.as_deref(), Ok("Nothing was saved."));
+        wire.returned.into_inner().unwrap()
+    }
+
+    const NOT_ALLOWED: &str = "The user did not allow remember, so nothing was changed. Do not try again unless the user asks.";
+
+    /// A round's cards are asked one after another, each waiting up to two
+    /// minutes for a click. Every call of a round was asked whatever became
+    /// of the one before, so five actions whose card nobody saw held the
+    /// assistant for ten minutes. A card with no answer now ends the cards of
+    /// that round; the next round asks again.
+    #[tokio::test]
+    async fn a_card_nobody_answered_ends_the_cards_of_its_round_and_the_next_round_asks_again() {
+        let not_asked = "An earlier request in this round of calls got no answer from the user, so remember was not asked for and was not carried out. Tell the user it was left undone; do not try again unless the user asks.";
+        assert_eq!(returned_when(None).await, [NOT_ALLOWED, not_asked, NOT_ALLOWED]);
+    }
+
+    /// Each refusal is for its own action: somebody is there to answer.
+    #[tokio::test]
+    async fn a_refused_card_does_not_end_the_cards_of_its_round() {
+        assert_eq!(returned_when(Some(false)).await, [NOT_ALLOWED, NOT_ALLOWED, NOT_ALLOWED]);
+    }
 }

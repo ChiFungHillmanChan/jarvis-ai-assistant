@@ -71,11 +71,14 @@ export function cronRunNote(run: Pick<CronRunView, "status" | "result"> & { trig
 const SCHEDULER_TEXT: Record<string, string> = {
   "Interrupted: the Mac went to sleep during this run": "已中斷：執行期間 Mac 進入了睡眠。",
   "Interrupted again on the retry; this occurrence is not retried a second time": "重新執行時再次中斷；這一次不會再重試。",
+  "Stopped: this run took too long and was ended. It runs again at its next scheduled time.": "已停止：這次執行需時過長而被終止，下次排程時間會再執行。",
+  "Stopped: this run ended on an internal error. It runs again at its next scheduled time.": "已停止：這次執行因內部錯誤而中止，下次排程時間會再執行。",
   "This automation is already running": "此自動排程正在執行中。",
   "Automation not found": "找不到此自動排程。",
   "Skipped: needs JARVIS Pro": "已略過：需要 JARVIS Pro。此排程已保留，升級後會恢復執行。",
   "Skipped: Notion not connected": "已略過：尚未連接 Notion。",
   "Skipped: GitHub not connected": "已略過：尚未連接 GitHub。",
+  "Skipped: Calendar not allowed": "已略過：尚未允許存取日曆。",
   "Skipped: the JARVIS plan could not be confirmed; this runs again at its next time": "已略過：未能確認 JARVIS 方案，下次排程時間會再執行。",
   "Could not confirm the JARVIS plan: the JARVIS server could not be reached": "未能確認 JARVIS 方案：無法連接 JARVIS 伺服器。",
   "The scheduler is still starting. Try again in a moment.": "排程功能仍在啟動，請稍後再試。",
@@ -91,7 +94,12 @@ const SCHEDULER_TEXT: Record<string, string> = {
 const SCHEDULER_TEXT_WITH_DETAIL: Record<string, string> = {
   "Briefing shown from what is saved on this Mac; the AI summary failed: ": "已根據此 Mac 上儲存的資料顯示簡報；未能取得 AI 摘要：",
   "Briefing time must be HH:MM between 00:00 and 23:59, not ": "簡報時間必須是 00:00 至 23:59 之間的時間（HH:MM），不能是 ",
+  // The calendars of other accounts that did not sync follow.
+  "Skipped: Calendar not allowed; ": "已略過：尚未允許存取日曆。",
 };
+
+/** The calendar job when it skipped the main account and synced others: how many events, why, then any calendar that did not sync (calendar_sync_outcome in scheduler/jobs.rs). */
+const OTHERS_SYNCED = /^Synced (\d+) events from other accounts; main account skipped: (Calendar not allowed|not authenticated)(?:; ([^]*))?$/;
 
 /** Text from the scheduler in the interface language. Anything it does not know is shown as it came. */
 export function schedulerText(message: string, text: Text): string {
@@ -100,6 +108,8 @@ export function schedulerText(message: string, text: Text): string {
   for (const [start, chinese] of Object.entries(SCHEDULER_TEXT_WITH_DETAIL)) {
     if (message.startsWith(start)) return text(message, chinese + message.slice(start.length));
   }
+  const synced = OTHERS_SYNCED.exec(message);
+  if (synced) return text(message, `已從其他帳戶同步 ${synced[1]} 項活動。主帳戶已略過：${synced[2] === "Calendar not allowed" ? "尚未允許存取日曆" : "未登入 Google"}。${synced[3] ?? ""}`);
   return message;
 }
 

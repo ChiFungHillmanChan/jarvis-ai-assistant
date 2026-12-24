@@ -8,7 +8,7 @@ import { errorLine, type ConsentRequest } from '../lib/ai-error';
 import ConsentCard from './ConsentCard';
 import { aiModels, useAiModels, type AiModelCatalog } from '../lib/ai-models';
 import { localized, serviceFor, serviceLabel, setupOptions, splitSetupOptions, type SetupOption } from '../lib/ai-catalog';
-import { actionLabel, disclosure } from '../lib/jarvis-ai-service';
+import { NOT_AVAILABLE, actionLabel, disclosure, refusalLine } from '../lib/jarvis-ai-service';
 import { setupFailureLine, useJarvisAiSetup } from '../hooks/useJarvisAiSetup';
 import JarvisAiCreditActions from './JarvisAiCreditActions';
 import { setupDefaultModel } from '../settings/ai-choice';
@@ -111,12 +111,14 @@ export default function ChooseAi({ onChosen, onBusyChange, onJarvisAiOffered }: 
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   // What came of a JARVIS AI attempt is said at its option, not below the key.
-  const [jarvisError, setJarvisError] = useState('');
+  const [jarvisFailed, setJarvisError] = useState('');
   const [moreOpen, setMoreOpen] = useState(false);
   const { consentNeeded, setConsentNeeded, googleNote } = useAiConsent(current);
   const mounted = useRef(true);
   const catalog = useAiModels();
   const jarvis = useJarvisAiSetup(used, (e, during) => setJarvisError(setupFailureLine(e, text, during)));
+  // A status that could not be read is said there too, until the option's button has read it.
+  const jarvisError = jarvis.unread ? refusalLine(NOT_AVAILABLE, text) : jarvisFailed;
   const jarvisButton = useRef<HTMLButtonElement>(null);
   const jarvisAlert = useRef<HTMLParagraphElement>(null);
   const jarvisBusy = jarvis.step === 'sign-in' ? text('Signing in', '登入中') : jarvis.step === 'test' ? text('Testing', '測試中') : '';
@@ -239,7 +241,7 @@ export default function ChooseAi({ onChosen, onBusyChange, onJarvisAiOffered }: 
       <p className="setup-hint" role="note">{disclosure(text)}</p>
       {/* Once JARVIS AI is the AI in use, the line above says so: no button to choose it again. */}
       {!(jarvisChosen && !jarvis.step) && <div className="setup-actions">
-        <button ref={jarvisButton} type="button" className="setup-primary" disabled={!!ownBusy} aria-disabled={!!jarvis.step || jarvis.checking || undefined} aria-describedby="choose-ai-jarvis-about" onClick={chooseJarvisAi}>{actionLabel(jarvis.signedIn, text)}</button>
+        <button ref={jarvisButton} type="button" className="setup-primary" disabled={!!ownBusy} aria-disabled={!!jarvis.step || jarvis.checking || undefined} aria-describedby="choose-ai-jarvis-about" onClick={chooseJarvisAi}>{jarvis.unread ? text('Retry', '重試') : actionLabel(jarvis.signedIn, text)}</button>
         {jarvis.step === 'sign-in' && <button type="button" onClick={cancelJarvisSignIn}>{text('Cancel sign-in', '取消登入')}</button>}
       </div>}
       {jarvis.step && <div role="status">
