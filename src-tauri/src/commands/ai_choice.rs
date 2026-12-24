@@ -42,8 +42,9 @@ fn clean_key(key: Option<&str>) -> Option<String> {
     key.map(|k| k.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`').trim().to_string()).filter(|k| !k.is_empty())
 }
 
-/// The chain row a choice becomes. Validation only; nothing is saved.
-fn entry_for(choice: &AiChoice) -> Result<ProviderChainEntry, String> {
+/// The chain row a choice becomes. Validation only; nothing is saved. What
+/// is missing is said in the interface language.
+fn entry_for(choice: &AiChoice, language: UiLanguage) -> Result<ProviderChainEntry, String> {
     let model = choice.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
     let (provider_type, endpoint_id, model_id, base_url) = match choice.provider.as_str() {
         "openai" => ("openai", None, model, None),
@@ -51,13 +52,13 @@ fn entry_for(choice: &AiChoice) -> Result<ProviderChainEntry, String> {
         "claude" => ("claude", None, model, None),
         "compatible" => {
             let base = compat::normalize_base_url(choice.base_url.as_deref().unwrap_or_default())?;
-            ("openai", None, Some(model.ok_or("請選擇模型。")?), Some(base))
+            ("openai", None, Some(model.ok_or_else(|| language.pick("Choose a model.", "請選擇模型。"))?), Some(base))
         }
-        "ollama" => ("local", Some(OLLAMA_ENDPOINT.to_string()), Some(model.ok_or("請選擇本機模型。")?), None),
+        "ollama" => ("local", Some(OLLAMA_ENDPOINT.to_string()), Some(model.ok_or_else(|| language.pick("Choose a local model.", "請選擇本機模型。"))?), None),
         // No key, model or address: the signed-in account and the server
         // decide. Refused like any unknown choice where it is not offered.
         jarvis_proxy::PROVIDER if jarvis_proxy::offered() => (jarvis_proxy::PROVIDER, None, None, None),
-        _ => return Err("請選擇一個 AI。".into()),
+        _ => return Err(language.pick("Choose an AI.", "請選擇一個 AI。")),
     };
     Ok(ProviderChainEntry { position: 0, provider_type: provider_type.into(), endpoint_id, model_id, enabled: true, base_url })
 }
@@ -157,7 +158,8 @@ pub async fn choose_ai(
     router: State<'_, Mutex<AiRouter>>,
     choice: AiChoice,
 ) -> Result<CurrentAi, String> {
-    let entry = entry_for(&choice)?;
+    let language = UiLanguage::read(&db);
+    let entry = entry_for(&choice, language)?;
     if choice.provider == "ollama" {
         // Ollama may have started after JARVIS did.
         db.conn
@@ -188,7 +190,7 @@ pub async fn choose_ai(
     .await?;
     save(&db, &choice, &entry)?;
     crate::ai::install_live(&router, rebuilt_router(&db))?;
-    describe(&[entry]).ok_or_else(|| "未能讀取所選 AI。".into())
+    describe(&[entry]).ok_or_else(|| language.pick("The chosen AI could not be read.", "未能讀取所選 AI。"))
 }
 
 /// The AI in use, or None when setup has not chosen one.
@@ -292,13 +294,13 @@ async fn provider_key(account: &'static str, pasted: Option<&str>, name: &str, l
 
 /// GET a provider's model list and pull the ids out of `list`/`field`.
 async fn fetch_models(name: &str, request: reqwest::RequestBuilder, list: &str, field: &str, language: UiLanguage) -> Result<Vec<String>, String> {
-    let response = request.send().await.map_err(|_| format!("未能連接 {name}，請檢查網絡。"))?;
+    let response = request.send().await.map_err(|_| language.pick(format!("Could not reach {name}. Check your network connection."), format!("未能連接 {name}，請檢查網絡。")))?;
     match response.status().as_u16() {
         200 => {}
         400 | 401 | 403 => return Err(language.pick(format!("{name} rejected this API key. Check it and try again."), format!("{name} 拒絕了這個 API 密鑰，請檢查後重試。"))),
-        status => return Err(format!("{name} 暫時未能列出模型（{status}）。")),
+        status => return Err(language.pick(format!("{name} could not list its models just now ({status}). Try again later."), format!("{name} 暫時未能列出模型（{status}）。"))),
     }
-    let body: serde_json::Value = response.json().await.map_err(|_| format!("{name} 回覆的模型清單格式無效。"))?;
+    let body: serde_json::Value = response.json().await.map_err(|_| language.pick(format!("{name} sent a model list that could not be read."), format!("{name} 回覆的模型清單格式無效。")))?;
     Ok(body
         .get(list)
         .and_then(|d| d.as_array())
@@ -357,11 +359,11 @@ async fn list_models(db: &Database, provider: &str, base_url: Option<String>, ap
                 .get("http://localhost:11434/api/tags")
                 .send()
                 .await
-                .map_err(|_| "未偵測到 Ollama。請先開啟 Ollama App。".to_string())?;
-            let body: serde_json::Value = response.json().await.map_err(|_| "Ollama 回覆格式無效。".to_string())?;
+                .map_err(|_| language.pick("Ollama was not found. Open the Ollama app first.", "未偵測到 Ollama。請先開啟 Ollama App。"))?;
+            let body: serde_json::Value = response.json().await.map_err(|_| language.pick("Ollama sent a reply that could not be read.", "Ollama 回覆格式無效。"))?;
             Ok(crate::ai::local::ollama::models_on_this_mac(&body))
         }
-        _ => Err("這個 AI 不需要選擇模型。".into()),
+        _ => Err(language.pick("This AI does not need a model to be chosen.", "這個 AI 不需要選擇模型。")),
     }
 }
 
@@ -373,6 +375,21 @@ mod tests {
 
     fn choice(provider: &str, base_url: Option<&str>, model: Option<&str>) -> AiChoice {
         AiChoice { provider: provider.into(), api_key: None, base_url: base_url.map(Into::into), model: model.map(Into::into) }
+    }
+
+    /// The row a choice becomes, its messages in English.
+    fn entry_for(choice: &AiChoice) -> Result<ProviderChainEntry, String> {
+        super::entry_for(choice, UiLanguage::En)
+    }
+
+    /// A choice that is missing something says what, in the interface
+    /// language. Before, in Chinese whatever the language.
+    #[test]
+    fn a_choice_that_is_missing_something_says_so_in_the_interface_language() {
+        let said = |choice: AiChoice| [UiLanguage::En, UiLanguage::ZhHk].map(|language| super::entry_for(&choice, language).unwrap_err());
+        assert_eq!(said(choice("compatible", Some(KIMI_GLOBAL), None)), ["Choose a model.", "請選擇模型。"]);
+        assert_eq!(said(choice("ollama", None, Some(" "))), ["Choose a local model.", "請選擇本機模型。"]);
+        assert_eq!(said(choice("bedrock", None, None)), ["Choose an AI.", "請選擇一個 AI。"]);
     }
 
     #[test]
@@ -520,6 +537,34 @@ mod tests {
         for (language, said) in [(UiLanguage::En, "Paste your Claude API key first."), (UiLanguage::ZhHk, "請先輸入 Claude API 密鑰。")] {
             assert_eq!(provider_key("language_test_no_such_key", None, "Claude", language).await, Err(said.to_string()));
         }
+    }
+
+    /// The other sentences the model list returns follow the interface
+    /// language too: a provider that cannot be reached, a status that is no
+    /// list, a reply that is no list, and an AI with no model to choose.
+    /// Before, each was in Chinese whatever the language.
+    #[tokio::test]
+    async fn a_model_list_that_cannot_be_read_says_so_in_the_interface_language() {
+        use crate::ai::wire_tests::{serve, Reply};
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let page = || Reply::raw(200, "text/html", b"<html>".to_vec());
+        let server = serve(vec![Reply::json(503, serde_json::json!({})), Reply::json(503, serde_json::json!({})), page(), page()]).await;
+        let mut said = Vec::new();
+        for base in [format!("http://127.0.0.1:{closed}"), server.base.clone(), server.base.clone()] {
+            for language in [UiLanguage::En, UiLanguage::ZhHk] {
+                let request = compat::client().unwrap().get(format!("{base}/v1/models"));
+                said.push(fetch_models("Gemini", request, "data", "id", language).await.unwrap_err());
+            }
+        }
+        assert_eq!(said, [
+            "Could not reach Gemini. Check your network connection.", "未能連接 Gemini，請檢查網絡。",
+            "Gemini could not list its models just now (503). Try again later.", "Gemini 暫時未能列出模型（503）。",
+            "Gemini sent a model list that could not be read.", "Gemini 回覆的模型清單格式無效。",
+        ]);
+        let db = crate::db::test_database();
+        assert_eq!(list_models(&db, "bedrock", None, None).await, Err("This AI does not need a model to be chosen.".into()));
+        db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
+        assert_eq!(list_models(&db, "bedrock", None, None).await, Err("這個 AI 不需要選擇模型。".into()));
     }
 
     /// The filter is the registry's: a copy that changes it changes the lists.
