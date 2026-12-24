@@ -117,6 +117,10 @@ export class PaymentStack extends cdk.Stack {
       table.encryptionKey?.grant(fn, ...(actions.some(action => WRITES.includes(action)) ? KEY_WRITE : KEY_READ));
     };
     const { credits, config: aiConfigTable, usage, period } = props.aiTables;
+    // The only calls any function makes on the user table (audit id IAM-06): one row read (userRow in
+    // lambda/stripe-checkout/billing.ts, and /me) and one row changed (the billing lock, updateUser, lastSeenAt,
+    // the access request). Nothing queries the byStripeCustomer index, scans, puts or deletes.
+    const USER_ROW = ['dynamodb:GetItem', 'dynamodb:UpdateItem'];
 
     // Free trial length in days for first-time subscribers (Stripe allows 1-730).
     // Changing it is a redeploy of this stack; no app release is needed.
@@ -154,7 +158,7 @@ export class PaymentStack extends cdk.Stack {
       bundling: { minify: true, sourceMap: true },
     });
     stripeSecrets.grantRead(webhookFn);
-    props.userMetaTable.grantReadWriteData(webhookFn);
+    allow(webhookFn, props.userMetaTable, ...USER_ROW);
     // Top-up events (lambda/stripe-webhook/topup-events.ts): the rate and packs are read from the config row; a
     // purchase, refund or dispute is one transaction on the ledger. ConditionCheckItem is the "no lot yet" check
     // made when a refund arrives before its purchase.
@@ -182,7 +186,7 @@ export class PaymentStack extends cdk.Stack {
       bundling: { minify: true, sourceMap: true },
     });
     stripeSecrets.grantRead(checkoutFn);
-    props.userMetaTable.grantReadWriteData(checkoutFn);
+    allow(checkoutFn, props.userMetaTable, ...USER_ROW);
 
     // POST /topup: a one-time Checkout session for one pack. It creates no credit; only the webhook does.
     const topUpFn = new nodejs.NodejsFunction(this, 'StripeTopUpFn', {
@@ -207,7 +211,7 @@ export class PaymentStack extends cdk.Stack {
     });
     stripeSecrets.grantRead(topUpFn);
     // The Stripe customer id and the billing lock live on the user's row, as for /checkout.
-    props.userMetaTable.grantReadWriteData(topUpFn);
+    allow(topUpFn, props.userMetaTable, ...USER_ROW);
     allow(topUpFn, aiConfigTable, 'dynamodb:GetItem');
     // Read only: an open dispute refuses a new purchase.
     allow(topUpFn, credits, 'dynamodb:Query');
@@ -230,7 +234,8 @@ export class PaymentStack extends cdk.Stack {
       bundling: { minify: true, sourceMap: true },
     });
     stripeSecrets.grantRead(portalFn);
-    props.userMetaTable.grantReadData(portalFn);
+    // The portal only reads the user's Stripe customer id.
+    allow(portalFn, props.userMetaTable, 'dynamodb:GetItem');
 
     // Only these four functions may read the Stripe key and signing secret.
     // Anyone else, administrators included, must first change this policy,
@@ -265,8 +270,9 @@ export class PaymentStack extends cdk.Stack {
       bundling: { minify: true, sourceMap: true },
     });
     // Write as well as read: every /me call records lastSeenAt on the user's row.
-    props.userMetaTable.grantReadWriteData(meFn);
-    props.aiTables.grants.grantReadData(meFn);
+    allow(meFn, props.userMetaTable, ...USER_ROW);
+    // The user's grants, read the way the proxy reads them.
+    allow(meFn, props.aiTables.grants, 'dynamodb:Query');
     if (props.aiAutoTrial) {
       meFn.addEnvironment('AI_AUTO_TRIAL', 'on');
       // The one write is the conditional put of the trial row; the read grant above carries no encrypt permission.
@@ -287,8 +293,9 @@ export class PaymentStack extends cdk.Stack {
         }));
       }
     }
-    props.aiTables.period.grantReadData(meFn);
-    props.aiTables.config.grantReadData(meFn);
+    // One row of each: this period's usage counter, and the settings.
+    allow(meFn, period, 'dynamodb:GetItem');
+    allow(meFn, aiConfigTable, 'dynamodb:GetItem');
     // The user's lots, debt and notices, for display. /me never writes the ledger.
     allow(meFn, credits, 'dynamodb:Query');
 
@@ -404,7 +411,7 @@ export class PaymentStack extends cdk.Stack {
       },
       bundling: { minify: true, sourceMap: true },
     });
-    props.userMetaTable.grantReadWriteData(accessRequestFn);
+    allow(accessRequestFn, props.userMetaTable, ...USER_ROW);
     // A new request emails the founder (with the requester's email address) through this env's credit-alerts topic.
     accessRequestFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['sns:Publish'], resources: [creditAlerts.topicArn] }));
     // A user who already has an active grant is not announced again: one Query of the user's grants, nothing else.
