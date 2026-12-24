@@ -67,7 +67,7 @@ export async function proPaused(): Promise<ProPaused> {
   return invoke("pro_paused");
 }
 export async function accountSignIn(provider?: "google"): Promise<AccountStatus> {
-  const revision = beginAccountSessionChange();
+  const revision = beginAccountSessionChange(true);
   try { return await invoke("account_sign_in", { provider: provider ?? null }); }
   finally { finishAccountSessionChange(revision); }
 }

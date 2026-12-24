@@ -45,11 +45,13 @@ const ACCOUNT_EVENT = 'jarvis:account-changed';
 const SESSION_EVENT = 'jarvis:account-session-changing';
 let sessionRevision = 0;
 let sessionChanging = false;
+let signingIn = false;
 
-/** Every sign-in/out invalidates billing work from the previous session. */
-export function beginAccountSessionChange(): number {
+/** Every sign-in/out invalidates billing work from the previous session. `signIn`: it is a sign-in, which waits for the browser. */
+export function beginAccountSessionChange(signIn = false): number {
   sessionRevision++;
   sessionChanging = true;
+  signingIn = signIn;
   if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(SESSION_EVENT, { detail: true }));
   return sessionRevision;
 }
@@ -57,10 +59,14 @@ export function beginAccountSessionChange(): number {
 export function finishAccountSessionChange(revision: number) {
   if (revision !== sessionRevision) return;
   sessionChanging = false;
+  signingIn = false;
   if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(SESSION_EVENT, { detail: false }));
 }
 
 export function isAccountSessionChanging() { return sessionChanging; }
+
+/** Whether a sign-in started by any control is waiting: accountCancelSignIn ends it. False while a sign-out runs. */
+export function isAccountSigningIn() { return signingIn; }
 
 export function onAccountSessionChange(listener: (changing: boolean) => void): () => void {
   if (typeof window === 'undefined') return () => {};
@@ -94,7 +100,25 @@ export function onAccountChanged(listener: (status?: AccountStatus) => void): ()
   return () => window.removeEventListener(ACCOUNT_EVENT, receive);
 }
 
-export type TierKey = 'tierFree' | 'tierPro' | 'tierTeam' | 'tierUnknown';
+const SIGNED_IN_EVENT = 'jarvis:account-signed-in';
+
+/**
+ * Told by the controls that only sign in (the sidebar, Settings > Account)
+ * once somebody is signed in, so that JARVIS AI is chosen for an account
+ * with no AI (JarvisAiReadyNotice). signInAndUse chooses it itself.
+ */
+export function accountSignedIn() {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new Event(SIGNED_IN_EVENT));
+}
+
+export function onAccountSignedIn(listener: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener(SIGNED_IN_EVENT, listener);
+  return () => window.removeEventListener(SIGNED_IN_EVENT, listener);
+}
+
+export type TierKey ='tierFree' | 'tierPro' | 'tierTeam' | 'tierUnknown';
 
 /** Anything the server did not clearly say reads as unknown, never as a paid plan. */
 export function tierKey(tier: string | null | undefined): TierKey {

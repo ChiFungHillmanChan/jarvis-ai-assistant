@@ -59,10 +59,11 @@ export function needsChainConfirm(chain: ProviderChainEntry[]): boolean {
 /**
  * The JARVIS AI card shows only in a build that offers the service (made with
  * the account settings and the service's address, and listed by the model
- * registry). Not yet read, or the free build: no card.
+ * registry). Not yet read, or the free build: no card. One such a build could
+ * not read keeps its card, which offers to read it again.
  */
-export function jarvisAiAvailable(status: Pick<JarvisAiStatus, 'offered'> | null): boolean {
-  return status?.offered === true;
+export function jarvisAiAvailable(status: Pick<JarvisAiStatus, 'offered' | 'unread'> | null): boolean {
+  return status?.offered === true || status?.unread === true;
 }
 
 /**

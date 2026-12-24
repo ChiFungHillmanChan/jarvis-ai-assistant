@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { accountSignIn, accountSignOut, accountStatus, paymentsReopenUrl, paymentsStartCheckout } from '../lib/commands';
+import { accountCancelSignIn, accountSignIn, accountSignOut, accountStatus, paymentsReopenUrl, paymentsStartCheckout } from '../lib/commands';
 import type { AccountStatus, PaymentPage } from '../lib/types';
 import { NOT_SIGNED_IN, SIGN_IN_CANCELLED, accountChanged, createAccountOperationGuard, onAccountChanged } from '../lib/account';
 import { createAccountMonitor, type PaymentState } from '../lib/account-monitor';
 import { gateScreen, keepCreditPass, type CreditPass } from '../lib/paywall';
-import { TOP_UP_PACKS_HKD, inBuild as topUpsInBuild, startTopUp, topUpErrorLine } from '../lib/jarvis-ai-service';
+import { TOP_UP_PACKS_HKD, inBuild as topUpsInBuild, signInFailureLine, startTopUp, topUpErrorLine } from '../lib/jarvis-ai-service';
 import { PRO_MONTHLY_PRICE } from '../lib/offer';
 import { owedLabel, topUpBlocked } from '../settings/jarvis-credit-view';
 import { useUiLocale } from '../i18n';
@@ -28,6 +28,9 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
   const [page, setPage] = useState<PaymentPage | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
+  // Why the last sign-in ended with nobody signed in. Kept apart from `error`, which every status read clears:
+  // one runs when the window is focused again, as it is when the user comes back from the browser.
+  const [signInFailed, setSignInFailed] = useState<string | null>(null);
   const [codeOpen, setCodeOpen] = useState(false);
   const [code, setCode] = useState('');
   // Whether this build sells top-up credit to this account, and which payment is being waited for.
@@ -83,6 +86,7 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
     operations.current.invalidate();
     setBusy(kind);
     setError(null);
+    setSignInFailed(null);
     let current = () => false;
     try {
       // Sign-in/out emits its session boundary synchronously; capture afterwards
@@ -99,7 +103,7 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
         await monitor.current?.refresh(true);
       } else if (message === 'invalid_code') setError(t('codeInvalid'));
       else if (message === 'billing_busy') setError(t('billingBusy'));
-      else if (message !== SIGN_IN_CANCELLED) setError(message);
+      else if (message !== SIGN_IN_CANCELLED) { if (kind === 'signin') setSignInFailed(message); else setError(message); }
     } finally {
       if (current()) setBusy(null);
     }
@@ -176,7 +180,11 @@ export default function PaywallGate({ children }: { children: ReactNode }) {
         <button disabled={disabled} onClick={() => void signIn('google')}>{t('signInGoogle')}</button>
         <button disabled={disabled} onClick={() => void signIn()}>{t('signInEmail')}</button>
       </div>
-      {busy === 'signin' && <p role="status">{t('signingIn')}</p>}
+      {busy === 'signin' && <>
+        <p role="status">{t('signingIn')}</p>
+        <button className="text-button" onClick={() => void accountCancelSignIn().catch(() => {})}>{text('Cancel sign-in', '取消登入')}</button>
+      </>}
+      {signInFailed && <p className="setup-error" role="alert">{signInFailureLine(signInFailed, text)}</p>}
     </>;
   } else if (screen === 'offline') {
     body = <>
