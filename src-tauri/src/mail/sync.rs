@@ -2,7 +2,7 @@ use futures_util::{stream, StreamExt};
 use serde::{de::DeserializeOwned, Deserialize};
 
 use super::{
-    models::{MailAccount, MailSyncResult},
+    models::{LostMail, MailAccount, MailSyncResult},
     say, store,
 };
 use crate::{
@@ -447,13 +447,33 @@ async fn sync_account_inner(
 }
 
 /// What a background sync of every connected mailbox did. A problem is a
-/// mailbox that could not be synced. A note comes from a sync that worked:
-/// a download Gmail keeps failing, which is retried for days, or a backlog
-/// that continues on the next tick.
+/// mailbox that could not be synced, one whose mail could not be downloaded
+/// at all, or mail given up on (`gave_up`). A note comes from a sync that
+/// worked: a download Gmail keeps failing, which is retried for days, or a
+/// backlog that continues on the next tick.
+#[derive(Default)]
 pub struct BackgroundSync {
     pub saved: usize,
+    pub gave_up: bool,
     pub problems: Vec<String>,
     pub notes: Vec<String>,
+}
+
+impl BackgroundSync {
+    /// Add one mailbox's sync. `mailbox` names it at the start of its line.
+    fn add(&mut self, mailbox: &str, result: Result<MailSyncResult, String>) {
+        match result {
+            Ok(result) => {
+                self.saved += result.saved;
+                self.gave_up |= result.lost == LostMail::GaveUp;
+                if let Some(warning) = result.warning {
+                    let list = if result.lost == LostMail::Nothing { &mut self.notes } else { &mut self.problems };
+                    list.push(format!("{mailbox}{warning}"));
+                }
+            }
+            Err(error) => self.problems.push(format!("{mailbox}{error}")),
+        }
+    }
 }
 
 /// Background sync of every connected mailbox, one after another. None when a
@@ -464,9 +484,7 @@ pub async fn sync_connected(db: &Database) -> Result<Option<BackgroundSync>, Str
     let Ok(_operation) = OPERATION.try_lock() else {
         return Ok(None);
     };
-    let mut saved = 0;
-    let mut problems = Vec::new();
-    let mut notes = Vec::new();
+    let mut run = BackgroundSync::default();
     // Without Pro only the mailbox Free includes syncs; the others are
     // skipped quietly (not a problem to report) and keep their mail. With one
     // mailbox connected nothing is extra, so /me is not asked under the lock.
@@ -477,17 +495,9 @@ pub async fn sync_connected(db: &Database) -> Result<Option<BackgroundSync>, Str
         if included.as_ref().is_some_and(|id| id.as_deref() != Some(account.id.as_str())) {
             continue;
         }
-        match sync_locked(db, &account.id, false, false).await {
-            Ok(result) => {
-                saved += result.saved;
-                if let Some(warning) = result.warning {
-                    notes.push(format!("{}{colon}{warning}", account.email));
-                }
-            }
-            Err(error) => problems.push(format!("{}{colon}{error}", account.email)),
-        }
+        run.add(&format!("{}{colon}", account.email), sync_locked(db, &account.id, false, false).await);
     }
-    Ok(Some(BackgroundSync { saved, problems, notes }))
+    Ok(Some(run))
 }
 
 /// A mailbox's Google session from its Keychain credential: the auth, kept
@@ -529,6 +539,7 @@ async fn sync_locked(
             saved: 0,
             has_more: false,
             warning: None,
+            lost: LostMail::Nothing,
         });
     }
     let (auth, mut token) = mailbox_session(db, account_id).await?;
@@ -600,6 +611,7 @@ async fn sync_locked(
                 &format!("有 {failures} 封郵件未能下載，成功下載的 {saved} 封已儲存。請重試相同的同步操作；若持續失敗，請重新連接信箱。"),
             ))
         },
+        lost: lost_mail(finished, failures, rows.len(), current.connected),
     })
 }
 
@@ -784,6 +796,7 @@ async fn catch_up(
         saved,
         has_more: current.next_page_token.is_some(),
         warning: window_warning(db, finished, failures, saved),
+        lost: lost_mail(finished, failures, rows.len(), current.connected),
     })
 }
 
@@ -812,6 +825,21 @@ fn window_finished(db: &Database, account_id: &str, complete: bool, failures: us
         return Ok(true);
     }
     Ok(false)
+}
+
+/// What the failed downloads of one sync mean for the mailbox. A single
+/// message is not "everything" even when nothing else was downloaded: once
+/// the mail around it is stored, the one message Gmail keeps refusing is all
+/// that every sync for the next days has left to download. It is when Google
+/// withdrew the mailbox meanwhile, because no later run will try it.
+fn lost_mail(finished: bool, failures: usize, downloaded: usize, connected: bool) -> LostMail {
+    if finished && failures > 0 {
+        LostMail::GaveUp
+    } else if downloaded == 0 && (failures > 1 || (failures == 1 && !connected)) {
+        LostMail::Everything
+    } else {
+        LostMail::Nothing
+    }
 }
 
 fn window_warning(db: &Database, finished: bool, failures: usize, saved: usize) -> Option<String> {
@@ -1026,6 +1054,7 @@ async fn history_sync(
         saved,
         has_more: current.next_page_token.is_some(),
         warning: window_warning(db, finished, failures, saved),
+        lost: lost_mail(finished, failures, rows.len(), current.connected),
     }))
 }
 
@@ -1461,6 +1490,44 @@ mod tests {
         assert!(page_finished(&db, &b, false, 0).unwrap());
         KeychainStore::delete(KEYCHAIN_SERVICE, &a).unwrap();
         KeychainStore::delete(KEYCHAIN_SERVICE, &b).unwrap();
+    }
+
+    /// The bug: a run whose every download failed, and the run that gave up
+    /// on mail for good, were recorded as completed with a note, so nobody
+    /// was told and the mail was skipped in silence.
+    #[test]
+    fn mail_lost_for_good_or_none_downloaded_is_a_problem_and_one_stuck_message_a_note() {
+        let sync = |finished, failures, downloaded, connected| {
+            let mut run = BackgroundSync::default();
+            run.add("a@example.com: ", Ok(MailSyncResult {
+                saved: downloaded,
+                has_more: false,
+                warning: Some("not downloaded".to_string()),
+                lost: lost_mail(finished, failures, downloaded, connected),
+            }));
+            run
+        };
+        let line = || vec!["a@example.com: not downloaded".to_string()];
+        let is_problem = |run: &BackgroundSync| run.problems == line() && run.notes.is_empty();
+        let is_note = |run: &BackgroundSync| run.notes == line() && run.problems.is_empty() && !run.gave_up;
+
+        // One message Gmail keeps refusing: first among others that were
+        // saved, then, with those stored, alone on every tick for days.
+        assert!(is_note(&sync(false, 1, 49, true)));
+        assert!(is_note(&sync(false, 1, 0, true)));
+        // A backlog that continues on the next tick.
+        assert!(is_note(&sync(false, 0, 200, true)));
+        // Nothing comes through any more.
+        let none = sync(false, 12, 0, true);
+        assert!(is_problem(&none) && !none.gave_up);
+        // Google withdrew the mailbox during the download: later runs leave
+        // it out, so this is the only one that can say so.
+        assert!(is_problem(&sync(false, 1, 0, false)));
+        // Given up on, also when newer mail was saved in the same run.
+        for downloaded in [0, 5] {
+            let skipped = sync(true, 1, downloaded, true);
+            assert!(is_problem(&skipped) && skipped.gave_up, "{downloaded} saved");
+        }
     }
 
     #[test]

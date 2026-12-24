@@ -217,7 +217,7 @@ const BACKGROUND_TRIAGE_RUNS: usize = 3;
 /// the user turned AI sorting on. Separate from `email_sync`, which fills the
 /// assistant's inbox cache through the main Google connection.
 pub(crate) async fn run_mail_workspace_sync(db: &Arc<Database>) -> Result<String, String> {
-    let Some(crate::mail::sync::BackgroundSync { saved, problems, notes }) = crate::mail::sync::sync_connected(db).await? else {
+    let Some(crate::mail::sync::BackgroundSync { saved, gave_up, problems, notes }) = crate::mail::sync::sync_connected(db).await? else {
         return Ok("Skipped: a mail operation is in progress".to_string());
     };
     let mut summary = format!("Saved {} new emails", saved);
@@ -242,20 +242,23 @@ pub(crate) async fn run_mail_workspace_sync(db: &Arc<Database>) -> Result<String
         }
         summary.push_str(&format!("; sorted {}", sorted));
     }
-    mail_sync_outcome(summary, saved, problems, notes)
+    mail_sync_outcome(summary, saved, gave_up, problems, notes)
 }
 
-/// What a mail workspace run is recorded as. It fails only when a mailbox
-/// could not be synced and nothing was saved. A note (a download Gmail keeps
-/// failing, which mail::sync retries for days) does not fail it: the mail
-/// that could be read is stored, and there is nothing for the user to fix.
-fn mail_sync_outcome(summary: String, saved: usize, mut problems: Vec<String>, notes: Vec<String>) -> Result<String, String> {
+/// What a mail workspace run is recorded as. It fails when a mailbox could
+/// not be synced and nothing was saved, and when mail was given up on, which
+/// no later run would report. A note (a download Gmail keeps failing, which
+/// mail::sync retries for days) does not fail it: the mail that could be read
+/// is stored, and there is nothing for the user to fix.
+fn mail_sync_outcome(summary: String, saved: usize, gave_up: bool, mut problems: Vec<String>, notes: Vec<String>) -> Result<String, String> {
     let failed = !problems.is_empty() && saved == 0;
     problems.extend(notes);
     if problems.is_empty() {
         Ok(summary)
     } else if failed {
         Err(problems.join(" "))
+    } else if gave_up {
+        Err(format!("{}; {}", summary, problems.join(" ")))
     } else {
         Ok(format!("{}; {}", summary, problems.join(" ")))
     }
@@ -960,10 +963,20 @@ mod tests {
         let summary = || "Saved 0 new emails".to_string();
         let retrying = || vec!["a@example.com: 1 message(s) could not be downloaded".to_string()];
         let unreachable = || vec!["b@example.com: Gmail could not be reached".to_string()];
-        assert_eq!(mail_sync_outcome(summary(), 0, Vec::new(), Vec::new()), Ok(summary()));
-        assert_eq!(mail_sync_outcome(summary(), 0, Vec::new(), retrying()), Ok(format!("{}; {}", summary(), retrying()[0])));
-        assert_eq!(mail_sync_outcome(summary(), 0, unreachable(), retrying()), Err(format!("{} {}", unreachable()[0], retrying()[0])));
-        assert_eq!(mail_sync_outcome("Saved 3 new emails".into(), 3, unreachable(), Vec::new()), Ok(format!("Saved 3 new emails; {}", unreachable()[0])));
+        assert_eq!(mail_sync_outcome(summary(), 0, false, Vec::new(), Vec::new()), Ok(summary()));
+        assert_eq!(mail_sync_outcome(summary(), 0, false, Vec::new(), retrying()), Ok(format!("{}; {}", summary(), retrying()[0])));
+        assert_eq!(mail_sync_outcome(summary(), 0, false, unreachable(), retrying()), Err(format!("{} {}", unreachable()[0], retrying()[0])));
+        assert_eq!(mail_sync_outcome("Saved 3 new emails".into(), 3, false, unreachable(), Vec::new()), Ok(format!("Saved 3 new emails; {}", unreachable()[0])));
+    }
+
+    /// Mail given up on is skipped from then on, so the run that gives up is
+    /// the only one that can say so. It fails also when it saved other mail:
+    /// the first run after a week away gives up and saves the week's mail.
+    #[test]
+    fn a_mail_run_that_gave_up_on_mail_fails_whatever_else_it_saved() {
+        let skipped = || vec!["a@example.com: 1 message(s) were skipped".to_string()];
+        assert_eq!(mail_sync_outcome("Saved 0 new emails".into(), 0, true, skipped(), Vec::new()), Err(skipped()[0].clone()));
+        assert_eq!(mail_sync_outcome("Saved 3 new emails".into(), 3, true, skipped(), Vec::new()), Err(format!("Saved 3 new emails; {}", skipped()[0])));
     }
 
     /// While the database is not encrypted the jobs that save Gmail or
