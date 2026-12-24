@@ -68,6 +68,11 @@ pub async fn sync_emails(db: State<'_, Arc<Database>>, auth: State<'_, Arc<Googl
 /// Called after archiving an email -- increments the sender's archive count
 /// and promotes to 'suggested' when threshold (3) is reached
 fn track_archive(db: &Database, sender: &str) -> Result<(), String> {
+    // A message saved without a sender teaches no rule: one on the empty
+    // sender would archive every such message, whoever sent it.
+    if sender.is_empty() {
+        return Ok(());
+    }
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     // Upsert: increment count or insert new
@@ -222,6 +227,18 @@ mod tests {
             .collect();
 
         assert_eq!(ids, vec!["kept".to_string()], "archived mail must not be listed");
+    }
+
+    /// A message with no sender header is stored with an empty sender.
+    /// Archiving it must not start a rule for "nobody".
+    #[test]
+    fn archiving_mail_without_a_sender_learns_no_rule() {
+        let db = crate::db::test_database();
+        let rules = || -> i64 { db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM email_rules", [], |r| r.get(0)).unwrap() };
+        track_archive(&db, "").unwrap();
+        assert_eq!(rules(), 0);
+        track_archive(&db, "news@example.com").unwrap();
+        assert_eq!(rules(), 1);
     }
 
     /// `received_at` is compared with bytewise TEXT collation, so it must be
