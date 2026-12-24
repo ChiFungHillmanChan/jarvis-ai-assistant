@@ -311,6 +311,15 @@ test('the allowance meter as wired fixes a period\'s HK$ rate at its first reque
   assert.equal(db.item('period', { userId: 'u1', periodKey: 'm2026-11' }).requests, 2);
 });
 
+test('the allowance used so far is read with strong consistency, so a request cannot be admitted on a figure from before the last meter write', async (t) => {
+  const { db, deps } = wired(t);
+  assert.equal(await deps.periodUsed('u1', 'm2026-11'), 0);
+  await deps.meter(record('r1', 1_090));
+  assert.equal(await deps.periodUsed('u1', 'm2026-11'), 1_090);
+  const reads = db.log.filter((entry: any) => entry.kind === 'Get' && entry.input.TableName === 'period').map((entry: any) => entry.input);
+  assert.deepEqual(reads, Array(2).fill({ TableName: 'period', Key: { userId: 'u1', periodKey: 'm2026-11' }, ConsistentRead: true }));
+});
+
 // ---- The allowance meter when two of a user's requests finish together (audit meter-conflict-drops-charge) ----
 
 /** What DynamoDB answers while another transaction is still writing the user's period row. */

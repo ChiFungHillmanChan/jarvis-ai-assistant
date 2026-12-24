@@ -304,8 +304,9 @@ export function createDeps(env: Record<string, string | undefined>, sleep = (ms:
         .UserAttributes?.find(a => a.Name === 'email')?.Value ?? null,
       has: async key => (await ddb.send(new GetCommand({ TableName: env.WAITLIST_TABLE!, Key: { email: key }, ProjectionExpression: 'email' }))).Item !== undefined,
     }),
+    // Strongly consistent: the allowance check must see the meter write of the request that finished a moment ago.
     async periodUsed(userId, periodKey) {
-      const out = await ddb.send(new GetCommand({ TableName: periodTable, Key: { userId, periodKey } }));
+      const out = await ddb.send(new GetCommand({ TableName: periodTable, Key: { userId, periodKey }, ConsistentRead: true }));
       return (out.Item?.billedMicros as number | undefined) ?? 0;
     },
     limits: {
