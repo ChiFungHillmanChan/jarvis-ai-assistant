@@ -225,7 +225,7 @@ pub fn get_tool_definitions() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "date_from": { "type": "string", "description": "Start date in YYYY-MM-DD format (default: today)" },
-                    "date_to": { "type": "string", "description": "End date in YYYY-MM-DD format (default: 7 days from today)" }
+                    "date_to": { "type": "string", "description": "End date in YYYY-MM-DD format (default: 7 days after the start date)" }
                 }
             }),
         },
@@ -1119,7 +1119,7 @@ async fn execute_calendar_tool(
     use crate::integrations::calendar;
     match name {
         "list_events" => {
-            let (date_from, date_to, time_min, time_max) = event_window(args);
+            let (date_from, date_to, time_min, time_max) = event_window(args, &chrono::Local::now())?;
             let events = calendar::fetch_events(token, &time_min, &time_max).await?;
             crate::chat_session::tool_result(name, json!({"view":"calendar","accountId":"legacy-google","dateRange":{"from":date_from,"to":date_to}}), json!({"events":events}));
             if events.is_empty() {
@@ -1194,25 +1194,34 @@ async fn execute_calendar_tool(
     }
 }
 
-/// list_events' days (YYYY-MM-DD) and the local-time window they span.
-fn event_window(args: &serde_json::Value) -> (String, String, String, String) {
-    let now = chrono::Local::now();
-    let tz_offset = now.format("%:z").to_string();
-    let date_from = args["date_from"]
-        .as_str()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
-    let date_to = args["date_to"]
-        .as_str()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            (now + chrono::TimeDelta::days(7))
-                .format("%Y-%m-%d")
-                .to_string()
-        });
-    let time_min = format!("{}T00:00:00{}", date_from, tz_offset);
-    let time_max = format!("{}T23:59:59{}", date_to, tz_offset);
-    (date_from, date_to, time_min, time_max)
+/// list_events' days (YYYY-MM-DD) and the local-time window they span: from
+/// today when no start is given, and for a week from the start when no end
+/// is. The end used to default to a week from today, so a start later than
+/// that gave a window that ended before it began, which Google refuses. Each
+/// bound carries the UTC offset `now`'s zone is on that day, as
+/// `with_local_offset` does; both used to carry today's.
+fn event_window<Tz>(args: &serde_json::Value, now: &chrono::DateTime<Tz>) -> Result<(String, String, String, String), String>
+where
+    Tz: chrono::TimeZone,
+    Tz::Offset: std::fmt::Display,
+{
+    let day = |key: &str| -> Result<Option<chrono::NaiveDate>, String> {
+        Ok(date_arg(args, key)?.and_then(|date| chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok()))
+    };
+    let from = day("date_from")?.unwrap_or_else(|| now.date_naive());
+    let to = day("date_to")?.unwrap_or(from + chrono::TimeDelta::days(7));
+    if to < from {
+        return Err(format!("date_to ({to}) is before date_from ({from}). Give both dates, the earlier one as date_from."));
+    }
+    let stamp = |wall: chrono::NaiveDateTime| {
+        // A wall clock the changeover skips has no offset of its own: today's.
+        let offset = now.timezone().offset_from_local_datetime(&wall).earliest().map_or_else(|| now.offset().to_string(), |offset| offset.to_string());
+        format!("{}{}", wall.format("%Y-%m-%dT%H:%M:%S"), offset)
+    };
+    let midnight = |date: chrono::NaiveDate| date.and_time(chrono::NaiveTime::MIN);
+    let time_min = stamp(midnight(from));
+    let time_max = stamp(midnight(to) + chrono::TimeDelta::seconds(86_399));
+    Ok((from.to_string(), to.to_string(), time_min, time_max))
 }
 
 /// The main account's answer followed by the additional accounts' lines.
@@ -1799,8 +1808,11 @@ async fn execute_tool_inner(
             }
             .await;
             if name == "list_events" {
-                let (_, _, time_min, time_max) = event_window(&args);
-                with_other_accounts(main, crate::mail::additional::event_lines(db, &time_min, &time_max).await)
+                match event_window(&args, &chrono::Local::now()) {
+                    Ok((_, _, time_min, time_max)) => with_other_accounts(main, crate::mail::additional::event_lines(db, &time_min, &time_max).await),
+                    // The dates come first: no account can be asked without them.
+                    Err(e) => format!("Calendar error: {}", e),
+                }
             } else {
                 main
             }
@@ -3150,6 +3162,37 @@ mod local_time_tests {
         assert_eq!(from, "2026-11-20T00:00:00+08:00");
         assert_eq!(to, "2026-11-21T00:00:00+08:00");
         assert!(local_day_window("not a time", "2026-11-19", &hk).is_none());
+    }
+
+    /// "What is on from 10 June?", asked on 1 March. The end defaulted to a
+    /// week from today, so the window ended three months before it began and
+    /// Google answered 400; and both ends carried March's offset in June.
+    #[test]
+    fn list_events_window_runs_a_week_from_its_start_on_that_days_offset() {
+        let now = Eastern.with_ymd_and_hms(2026, 3, 1, 9, 0, 0).unwrap();
+        let window = |args: serde_json::Value| event_window(&args, &now);
+        let days = |from: &str, to: &str, min: &str, max: &str| Ok((from.to_string(), to.to_string(), min.to_string(), max.to_string()));
+
+        // No dates: today and the week after it, as before.
+        assert_eq!(window(serde_json::json!({})), days("2026-03-01", "2026-03-08", "2026-03-01T00:00:00-05:00", "2026-03-08T23:59:59-05:00"));
+        assert_eq!(
+            window(serde_json::json!({"date_from": "2026-06-10"})),
+            days("2026-06-10", "2026-06-17", "2026-06-10T00:00:00-04:00", "2026-06-17T23:59:59-04:00")
+        );
+        // Across the changeover each end is on its own day's offset.
+        assert_eq!(
+            window(serde_json::json!({"date_from": "2026-03-25", "date_to": "2026-04-05"})),
+            days("2026-03-25", "2026-04-05", "2026-03-25T00:00:00-05:00", "2026-04-05T23:59:59-04:00")
+        );
+        assert_eq!(
+            window(serde_json::json!({"date_to": "2026-03-03"})),
+            days("2026-03-01", "2026-03-03", "2026-03-01T00:00:00-05:00", "2026-03-03T23:59:59-05:00")
+        );
+
+        // The model is told what to send again, where Google said only 400.
+        assert_eq!(window(serde_json::json!({"date_from": "next Monday"})), Err("date_from must be a date in YYYY-MM-DD format.".to_string()));
+        let backwards = window(serde_json::json!({"date_from": "2026-03-10", "date_to": "2026-03-01"})).unwrap_err();
+        assert!(backwards.starts_with("date_to (2026-03-01) is before date_from (2026-03-10)"), "{backwards}");
     }
 
     #[test]
