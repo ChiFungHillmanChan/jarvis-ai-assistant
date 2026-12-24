@@ -3,7 +3,7 @@ import { useUiLocale } from '../i18n';
 import { getAwsCredentialsStatus, markOnboardingComplete, setApiKey, setAwsCredentials } from '../lib/commands';
 import * as mail from '../lib/mail';
 import { canStartFirstAnalysis, triageConsentText } from '../lib/setup-flow';
-import { applyTestedMailSettings, getSetupStatus, setupError, testMailAiConnection, type SetupStatus } from '../lib/setup';
+import { applyTestedMailSettings, getSetupStatus, gmailSetupError, setupError, testMailAiConnection, type SetupStatus } from '../lib/setup';
 import ChooseAi from '../components/ChooseAi';
 import Select from '../ui/Select';
 import { parseAiError, problemText } from '../lib/ai-error';
@@ -48,6 +48,7 @@ export default function OnboardingWizard({ onComplete }: { onComplete: () => voi
   const [bedrockOpen, setBedrockOpen] = useState(false);
   const bedrockList = useBedrockModelList(step === 1 && bedrockOpen);
   const operation = useRef(false);
+  const gmailCancelled = useRef(false);
   const mounted = useRef(true);
   const firstGroup = useRef<number | null>(null);
 
@@ -71,18 +72,43 @@ export default function OnboardingWizard({ onComplete }: { onComplete: () => voi
     return () => { active = false; };
   }, [step, accountId]);
 
-  async function run(label: string, action: () => Promise<void>) {
+  // `explain` words a failure that is not an AI error card; the default is the AI test's line.
+  async function run(label: string, action: () => Promise<void>, explain = (raw: string) => setupError(raw, text)) {
     if (operation.current) return;
     operation.current = true; setBusy(label); setError(''); setNotice('');
     try { await action(); }
     catch (reason) {
       const raw = reason instanceof Error ? reason.message : String(reason);
       const problem = parseAiError(raw);
-      if (mounted.current) setError(problem ? problemText(problem, text) : setupError(raw, text));
+      if (mounted.current) setError(problem ? problemText(problem, text) : explain(raw));
     }
     finally { operation.current = false; if (mounted.current) setBusy(''); }
   }
   const connectingGmail = text('Connecting Gmail', '連接 Gmail');
+  // Step 2. A failure here is Google's or the mailbox's, so it is said as one (gmailSetupError).
+  function connectGmail() {
+    gmailCancelled.current = false;
+    let stage: 'connect' | 'first-sync' = 'connect';
+    return run(connectingGmail, async () => {
+      let account: mail.MailAccount;
+      try { account = await mail.mailConnectAccount(); }
+      catch (reason) {
+        // Cancelling a sign-in the user abandoned is not a failure.
+        if (gmailCancelled.current) { setNotice(text('Gmail sign-in cancelled.', '已取消 Gmail 登入。')); return; }
+        throw reason;
+      }
+      stage = 'first-sync';
+      setAccountId(account.id);
+      try { await syncAccount(account.id); }
+      // The mailbox is connected all the same: list it, so Sync selected mailbox can try again.
+      catch (reason) { await reload().catch(() => {}); throw reason; }
+    }, raw => gmailSetupError(stage, raw, text));
+  }
+  // Closing the browser tab tells JARVIS nothing; this stops the wait.
+  function cancelGmail() {
+    gmailCancelled.current = true;
+    void mail.mailCancelConnect().catch(() => {});
+  }
   function changeSettings(next: mail.MailSettings) { setSettings(next); setAnalysis(null); setConsent(false); }
   const sameSettings = !!settings && JSON.stringify(settings) === JSON.stringify(workspace?.settings);
   const readiness = sameSettings && !credentialDirty ? status?.mail.state || 'not_configured' : 'saved_unverified';
@@ -155,7 +181,7 @@ export default function OnboardingWizard({ onComplete }: { onComplete: () => voi
       {error && <p className="setup-error" role="alert">{error}</p>}
       {notice && <p className="setup-notice" role="status">{notice}</p>}
       {busy && <p role="status">{busy}…</p>}
-      {busy === connectingGmail && <button type="button" onClick={() => void mail.mailCancelConnect().catch(() => {})}>{text('Cancel Gmail sign-in', '取消 Gmail 登入')}</button>}
+      {busy === connectingGmail && <button type="button" onClick={cancelGmail}>{text('Cancel Gmail sign-in', '取消 Gmail 登入')}</button>}
       {loading ? <p role="status">{text('Reading existing settings…', '正在讀取現有設定…')}</p> : !workspace || !settings ? <button onClick={() => void run(text('Reloading', '重新載入'), reload)}>{text('Retry', '重試')}</button> : <fieldset className="setup-fields" disabled={!!busy}>
         {step === 1 && <>
           <ChooseAi onChosen={() => void verifyMail()} onBusyChange={setLocalBusy} />
@@ -174,7 +200,7 @@ export default function OnboardingWizard({ onComplete }: { onComplete: () => voi
         {step === 2 && <>
           <div className="setup-current"><h2>{text('Read-only Gmail and Calendar access', '唯讀授權 Gmail 及日曆')}</h2><p>{text('JARVIS requests read-only mail and calendar access and stores readable copies of the mail on this Mac. This connection cannot send mail or change events. Disconnecting keeps local copies; deleting a local account removes them.', 'JARVIS 會要求唯讀郵件及日曆權限，並將可讀郵件副本儲存於此 Mac。本次連接不能寄信，亦不能修改日曆活動。斷開連接會保留副本；刪除本機帳戶才會清除副本。')}</p></div>
           {workspace.accounts.length > 0 && <Select label={text('Mailbox', '信箱')} showLabel value={accountId} onChange={setAccountId} options={workspace.accounts.map(account => ({ value: account.id, label: `${account.email} · ${account.connected ? text('Connected', '已連接') : text('Disconnected', '已斷開')} · ${account.message_count}` }))} />}
-          <div className="setup-actions"><button type="button" onClick={() => void run(connectingGmail, async () => { const account = await mail.mailConnectAccount(); setAccountId(account.id); await syncAccount(account.id); })}>{text('Connect Gmail and sync first batch', '連接 Gmail 並同步首批郵件')}</button><button type="button" disabled={!workspace.accounts.find(account => account.id === accountId)?.connected} onClick={() => void run(text('Syncing mail', '同步郵件'), () => syncAccount(accountId))}>{text('Sync selected mailbox', '同步所選信箱')}</button></div>
+          <div className="setup-actions"><button type="button" onClick={() => void connectGmail()}>{text('Connect Gmail and sync first batch', '連接 Gmail 並同步首批郵件')}</button><button type="button" disabled={!workspace.accounts.find(account => account.id === accountId)?.connected} onClick={() => void run(text('Syncing mail', '同步郵件'), () => syncAccount(accountId), raw => gmailSetupError('sync', raw, text))}>{text('Sync selected mailbox', '同步所選信箱')}</button></div>
           <p className="setup-hint">{text('Up to 50 messages per sync, not a full backup. Company accounts may need administrator approval. If sign-in expires or is blocked, check the account policy before retrying.', '每次最多同步 50 封，並非完整備份。公司帳戶可能需要管理員批准；登入逾時或被封鎖時，請先核對帳戶政策。')}</p>
           {workspace.triage.chosen_ai && <div className="setup-current"><h2>{text('Sort new mail with AI', '以 AI 整理新郵件')}</h2>
             {workspace.triage.enabled ? <p>{text('AI sorting is on. You can turn it off in Mail, under Analysis settings.', '已開啟 AI 整理。可在電郵工作區的「分析設定」關閉。')}</p>

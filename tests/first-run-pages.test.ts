@@ -7,15 +7,18 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import type { MailAccount, MailItem } from '../src/lib/mail.ts';
 
-// The pages a new user meets right after setup, rendered for real: Home after
-// the setup guide connected a mailbox. The Tauri bridge is replaced as in
-// ./google-reconnect-ui.test.ts: a command listed in `answers` is answered at
-// once, any other waits until the test answers it.
+// The pages a new user meets during and right after setup, rendered for real:
+// Home after the setup guide connected a mailbox, and the guide's Gmail step.
+// The Tauri bridge is replaced as in ./google-reconnect-ui.test.ts: a command
+// listed in `answers` is answered at once, any other waits until the test
+// answers it.
 interface Call { command: string; args: Record<string, unknown>; resolve(value: unknown): void; reject(error: unknown): void }
 const calls: Call[] = [];
 let answers: Record<string, unknown> = {};
 Object.assign(globalThis, {
   __TAURI_INTERNALS__: {
+    // The setup screens draw the window buttons, which ask which window this is.
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
     transformCallback: () => 0,
     invoke: (command: string, args: Record<string, unknown>) => new Promise((resolve, reject) => {
       calls.push({ command, args, resolve, reject });
@@ -28,13 +31,19 @@ Object.assign(globalThis, {
 Object.assign(document.documentElement, { dataset: {} });
 Object.assign(document, { hidden: false });
 const createPlain = document.createElement.bind(document);
-document.createElement = (tag: string) => Object.assign(createPlain(tag), { style: { setProperty() {} }, scrollTo() {} });
+document.createElement = (tag: string) => {
+  const element = Object.assign(createPlain(tag), { style: { setProperty() {} }, scrollTo() {} });
+  // React marks the chosen <option> through the select's own list of them.
+  if (tag === 'select') Object.defineProperty(element, 'options', { get: () => byTag(element, 'option') });
+  return element;
+};
 
 const { UiLocaleProvider } = await import('../src/i18n/index.tsx');
 const { SettingsProvider } = await import('../src/settings/SettingsContext.tsx');
 const { WorkspaceProvider } = await import('../src/workspace/WorkspaceContext.tsx');
 const { ChatProvider } = await import('../src/hooks/ChatContext.tsx');
 const { default: AutomationOverview } = await import('../src/workspace/AutomationOverview.tsx');
+const { default: OnboardingWizard } = await import('../src/pages/OnboardingWizard.tsx');
 
 /** Wait until `check` holds: a fixed pause is not enough for React on a busy machine. */
 async function until(check: () => boolean, what: string) {
@@ -73,6 +82,8 @@ function show(node: ReactNode, commands: Record<string, unknown>) {
   const ready = (name: string) => named(name).filter(button => button.getAttribute('disabled') === null);
   return {
     text: () => container.textContent,
+    /** What the page says in elements with this role: "alert" for errors, "status" for notices. */
+    said: (role: string) => ['p', 'div', 'span'].flatMap(tag => byTag(container, tag)).filter(node => node.getAttribute('role') === role).map(node => node.textContent).join(' | '),
     has: (name: string) => named(name).length > 0,
     canClick: (name: string) => ready(name).length > 0,
     /** Click the one enabled button with this label or accessible name. */
@@ -155,4 +166,81 @@ test('Home still asks to connect when nothing is connected, and to reconnect whe
   assert.ok(refused.text().includes('Google no longer accepts this connection.'));
   await loaded(refused);
   refused.close();
+});
+
+// ---- The mail setup guide, step 2: Gmail ----
+
+const setupStatus = { mail: { scope: 'mail', state: 'ready', provider: null, model: null, checkedAt: null, errorCode: null, credentialAvailable: true, consent: null }, gmail: { connectedAccounts: 0, totalAccounts: 0, messageCount: 0 } };
+// What the guide said for every failure: the AI test's line.
+const AI_TEST_LINE = 'Check the selected model, credentials, balance and connection';
+// The one sentence the backend has for a mailbox sign-in that was refused, abandoned or cancelled.
+const NOT_FINISHED = 'Google 登入未完成或已取消，請重試。';
+
+/** The guide on its Gmail step, with these mailboxes already in Mail. */
+async function gmailStep(accounts: MailAccount[] = []) {
+  const page = show(createElement(OnboardingWizard, { onComplete() {} }), { mail_workspace: mailWorkspace(accounts), get_setup_status: setupStatus });
+  await until(() => page.canClick('Continue'), 'the guide has read the saved settings');
+  page.click('Continue');
+  await until(() => page.has('Connect Gmail and sync first batch'), 'step 2 is on screen');
+  return page;
+}
+
+test('the mail guide says why Gmail did not connect, not the line about the AI model, credentials and balance', async () => {
+  const page = await gmailStep();
+  page.click('Connect Gmail and sync first batch');
+  await until(() => sent('mail_connect_account').length === 1, 'the sign-in starts');
+  sent('mail_connect_account')[0].reject(NOT_FINISHED);
+  await until(() => page.said('alert').includes('Gmail was not connected.'), 'a Gmail failure is said as one');
+  assert.ok(page.said('alert').includes(`Reason: ${NOT_FINISHED}`), "with the backend's own reason");
+  assert.ok(!page.text().includes(AI_TEST_LINE));
+  page.close();
+});
+
+test('Cancel Gmail sign-in in the mail guide ends in a notice, not an error', async () => {
+  const page = await gmailStep();
+  page.click('Connect Gmail and sync first batch');
+  await until(() => page.has('Cancel Gmail sign-in'), 'the wait can be cancelled');
+  page.click('Cancel Gmail sign-in');
+  await until(() => sent('mail_cancel_connect').length === 1, 'Cancel stops the wait');
+  // The backend answers a cancel with the same sentence as any unfinished sign-in.
+  sent('mail_connect_account')[0].reject(NOT_FINISHED);
+  await until(() => page.said('status').includes('Gmail sign-in cancelled.'), 'the cancel is said plainly');
+  assert.equal(page.said('alert'), '', 'nothing failed');
+  assert.ok(!page.text().includes(AI_TEST_LINE));
+  assert.ok(page.canClick('Connect Gmail and sync first batch'), 'and the sign-in can be started again');
+  page.close();
+});
+
+test('a first sync that fails after Gmail connected says so, and Sync selected mailbox can retry it', async () => {
+  const page = await gmailStep();
+  assert.ok(!page.canClick('Sync selected mailbox'), 'no mailbox to sync yet');
+  page.click('Connect Gmail and sync first batch');
+  await until(() => sent('mail_connect_account').length === 1, 'the sign-in starts');
+  const connected = box({ id: 'box-9', email: 'new@example.com', message_count: 0 });
+  answers.mail_workspace = mailWorkspace([connected]);
+  sent('mail_connect_account')[0].resolve(connected);
+  await until(() => sent('mail_sync_account').length === 1, 'the first sync starts');
+  sent('mail_sync_account')[0].reject('The network connection was lost.');
+  await until(() => page.said('alert').includes('Gmail is connected, but its first sync did not finish.'), 'the failure is the sync, and Gmail is connected');
+  assert.ok(page.said('alert').includes('Reason: The network connection was lost.'));
+  assert.ok(!page.text().includes(AI_TEST_LINE) && !page.said('alert').includes('Gmail was not connected'));
+  // The guide lists the mailbox it just connected, so the retry is a sync, not another Google sign-in.
+  await until(() => page.canClick('Sync selected mailbox'), 'the new mailbox can be synced from the guide');
+  page.click('Sync selected mailbox');
+  await until(() => sent('mail_sync_account').length === 2, 'the retry starts');
+  assert.deepEqual(sent('mail_sync_account')[1].args, { accountId: 'box-9', older: false });
+  sent('mail_sync_account')[1].reject('The network connection was lost.');
+  await until(() => page.said('alert').includes('The selected mailbox was not synced.'), 'a failed retry is a sync failure too');
+  assert.ok(page.said('alert').includes('Reason: The network connection was lost.') && !page.text().includes(AI_TEST_LINE));
+  page.close();
+});
+
+test('a second mailbox without Pro gets the upgrade line in the mail guide', async () => {
+  const page = await gmailStep([box()]);
+  page.click('Connect Gmail and sync first batch');
+  await until(() => sent('mail_connect_account').length === 1, 'the sign-in starts');
+  sent('mail_connect_account')[0].reject('pro_required');
+  await until(() => page.said('alert').includes('Additional Google mailboxes are part of JARVIS Pro'), 'the plan is the reason, and it is said');
+  assert.ok(!page.text().includes(AI_TEST_LINE) && !page.said('alert').includes('pro_required'));
+  page.close();
 });

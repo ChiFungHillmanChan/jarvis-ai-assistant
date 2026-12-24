@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { MailSettings } from './mail';
 import type { ConsentRequest } from './ai-error';
+import { isProRequired, proNoticeLine } from './plan.ts';
 
 export interface CapabilityStatus {
   scope: 'mail';
@@ -54,4 +55,20 @@ export function setupError(code: string | null, text: (en: string, zh: string) =
     case 'server_not_ready': return text('Ollama did not start in time. Open Ollama and retry.', 'Ollama 未能及時啟動。請開啟 Ollama 後重試。');
     default: return text('The test or setup did not finish. Check the selected model, credentials, balance and connection, then retry. Your mail settings have not been switched.', '測試或設定未完成。請檢查模型、憑證、餘額及連線後重試；電郵處理方式尚未切換。');
   }
+}
+
+/**
+ * The mail guide's Gmail step: Gmail did not connect ('connect'), it connected
+ * and its first sync failed ('first-sync'), or the selected mailbox did not
+ * sync ('sync'). The backend gives its reason as a sentence, not as a setup
+ * code, so setupError's line about the model, credentials and balance is
+ * never the right one here.
+ */
+export function gmailSetupError(step: 'connect' | 'first-sync' | 'sync', reason: string, text: (en: string, zh: string) => string): string {
+  // Another mailbox without Pro: the upgrade line, never the raw code.
+  if (isProRequired(reason)) return proNoticeLine('mailboxes', text);
+  if (step === 'connect') return text(`Gmail was not connected. Choose Connect Gmail and sync first batch to try again. Reason: ${reason}`, `未能連接 Gmail。請按「連接 Gmail 並同步首批郵件」重試。原因：${reason}`);
+  return step === 'first-sync'
+    ? text(`Gmail is connected, but its first sync did not finish. Choose Sync selected mailbox to try again. Reason: ${reason}`, `Gmail 已連接，但首次同步未完成。請按「同步所選信箱」重試。原因：${reason}`)
+    : text(`The selected mailbox was not synced. Choose Sync selected mailbox to try again. Reason: ${reason}`, `所選信箱未能同步。請按「同步所選信箱」重試。原因：${reason}`);
 }
