@@ -228,9 +228,9 @@ supported and opt-in via Settings, not the default. Do not describe JARVIS as
 
 | Tier | Price | What You Get |
 |------|-------|-------------|
-| **Free** | $0 | Gmail + Calendar, 20 AI chats/day |
-| **Pro** | HK$148/mo (~US$19) | All 5 integrations, unlimited voice, automation, wake word |
-| **Team** | HK$298/seat/mo (~US$39) | Pro + shared workspace, admin controls, RBAC, team digest |
+| **Free** | HK$0 | Gmail and Google Calendar on one Google account, chat and voice, mail sorting, daily briefings. Your own AI API keys, or JARVIS AI with top-ups |
+| **Pro** | HK$148/mo (~US$19) | Everything in Free, HK$50 of JARVIS AI usage every month, Notion, GitHub and Obsidian, scheduled automations, more Google mailboxes |
+| **Team** (planned) | HK$298/seat/mo (~US$39) | Pro + shared workspace, admin controls, RBAC, team digest |
 
 > Pro is on sale at HK$148 a month. Team is planned and not sold yet. The
 > [pricing page](https://jarvis-automation.com/pricing) says what each plan
@@ -446,9 +446,10 @@ See [`docs/business/BUSINESS_ROADMAP.md`](docs/business/BUSINESS_ROADMAP.md) for
 
 ---
 
-## License
+## Licence
 
-MIT
+All rights reserved. The code is public to read. No licence is given to copy,
+change, share or sell it.
 
 ---
 
