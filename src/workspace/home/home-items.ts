@@ -1,7 +1,7 @@
 // Pure helpers for the home views: what each card is built from and the few
 // lines of copy that depend on counts. Tested under node (tests/home-views.test.ts).
 import type { Text } from '../../lib/bedrock-models.ts';
-import type { MailItem, MailTriageStatus } from '../../lib/mail.ts';
+import type { MailItem, MailTriageStatus, MailWorkspace } from '../../lib/mail.ts';
 import type { CalendarEventView, CronJobView, Task } from '../../lib/types.ts';
 import { followUps } from '../../lib/follow-ups.ts';
 import { defaultRemindAt } from '../../lib/mail-presentation.ts';
@@ -81,6 +81,19 @@ export function filedCount(triage: MailTriageStatus | null): number | null {
   const sorted = triage.categories.reduce((sum, [, n]) => sum + n, 0);
   const filed = sorted - triage.attention;
   return filed > 0 ? filed : null;
+}
+
+/**
+ * How much of the synced mail JARVIS has not looked at yet: 'all', 'some', or
+ * null when everything is sorted. Home must not say that nothing needs the
+ * user while there is any. Counts what Mail lists as "Not sorted yet", mail
+ * that sorting gave up on included; a mailbox still waiting for its first
+ * sync has not been looked at either.
+ */
+export function unsortedMail({ accounts, triage }: Pick<MailWorkspace, 'accounts' | 'triage'>): 'all' | 'some' | null {
+  const unsorted = triage.untriaged + triage.given_up;
+  if (triage.categories.some(([, n]) => n > 0)) return unsorted > 0 ? 'some' : null;
+  return unsorted > 0 || accounts.some(a => a.connected && a.last_synced === null) ? 'all' : null;
 }
 
 export function canWaitLine(n: number, text: Text): string {
