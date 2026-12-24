@@ -13,7 +13,7 @@ Built with **Tauri v2** (Rust) + **React** + **TypeScript**. No Electron. No web
 ---
 
 > **HKSTP Ideation Programme** | Cohort AWS26-04 | Jun 2026 -- May 2027
-> Supported by **AWS Activate** (US$25K credits) and **HKSTP** (HK$100K grant pathway)
+> Supported by **HKSTP** (HK$100K grant pathway). **AWS Activate** credits: application in progress
 
 ---
 
@@ -232,9 +232,9 @@ supported and opt-in via Settings, not the default. Do not describe JARVIS as
 | **Pro** | HK$148/mo (~US$19) | All 5 integrations, unlimited voice, automation, wake word |
 | **Team** | HK$298/seat/mo (~US$39) | Pro + shared workspace, admin controls, RBAC, team digest |
 
-> Pricing is not live. Stripe is in test mode and the app does not yet
-> enforce tier limits, so the table above describes the intended plans, not
-> what is currently sold.
+> Pro is on sale at HK$148 a month. Team is planned and not sold yet. The
+> [pricing page](https://jarvis-automation.com/pricing) says what each plan
+> includes today.
 
 ### Programme Support
 
@@ -242,7 +242,7 @@ supported and opt-in via Settings, not the default. Do not describe JARVIS as
 |-----------|-------|--------|
 | **HKSTP Ideation** | HK$100K grant (Silver + Gold + Platinum badges) | Accepted, Jun 2026 |
 | **HKSTP Incubation** (next phase) | Up to HK$1.29M | Target May 2027 |
-| **AWS Activate** | US$25K credits | Approved |
+| **AWS Activate** | Cloud credits | Application in progress |
 
 ---
 
