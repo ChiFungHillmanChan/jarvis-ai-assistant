@@ -435,6 +435,42 @@ test("a Mail mailbox's calendar is a calendar to show, and New event asks for Go
   page.close();
 });
 
+/** Google connected with the Calendar box left unticked; `mailbox_calendar`: that account's own Mail mailbox supplies its calendar. */
+const withoutCalendar = (others: MailAccount[] = [], mailbox_calendar = false) => {
+  const connected = google('connected', others);
+  return { ...connected, main: { ...connected.main, calendar: false, mailbox_calendar } };
+};
+
+test("with Calendar not allowed for the main account, a sync of the other account's calendar is complete", async () => {
+  // The backend no longer lists the main account's missing permission as a problem (commands/calendar.rs, sync_main).
+  const page = calendar({ google_accounts: withoutCalendar([box()]), sync_calendar: 'Synced 0 events' });
+  await until(() => page.text().includes('Synced with Google at'), 'the fetch is stated with its time');
+  assert.ok(!page.text().includes('JARVIS could not get everything'));
+  page.click('Sync calendar');
+  await until(() => page.said('status').includes('Calendar synced.'), 'and Sync calendar ends in synced');
+  page.close();
+});
+
+test("a calendar read through the main account's own mailbox can be synced, and the page does not say it cannot see it", async () => {
+  const page = calendar({ google_accounts: withoutCalendar([], true), sync_calendar: 'Synced 0 events' });
+  await until(() => sent('sync_calendar').length === 1 && page.text().includes('Synced with Google at'), 'the days on screen are fetched');
+  assert.ok(page.canClick('Sync calendar'), 'Sync calendar can be pressed');
+  const CANNOT_SEE = 'so JARVIS cannot see your calendar';
+  assert.ok(!page.text().includes(CANNOT_SEE) && !page.has('Allow Calendar'), 'the events are on screen');
+  assert.ok(page.text().includes('No events today.'), 'Today states what the calendar holds');
+  // That mailbox is read-only: a new event still needs the permission, and that is what is said.
+  page.click('New event');
+  await until(() => page.canClick('Allow Calendar'), 'the permission is asked for');
+  assert.ok(!page.text().includes(CANNOT_SEE), 'still not true');
+  assert.ok(page.text().includes('Creating an event needs Calendar access.'));
+  page.close();
+
+  // When that mailbox could not sync, the page says so as for any other account.
+  const failed = calendar({ google_accounts: withoutCalendar([], true), sync_calendar: 'Synced 0 events (me@example.com: offline)' });
+  await until(() => failed.said('status').includes('JARVIS could not get everything from Google Calendar just now'), 'said, with what to do');
+  failed.close();
+});
+
 test('when its own fetch fails the Calendar page says the saved copy may be incomplete, and offers Reconnect when Google refused the account', async () => {
   const page = calendar({ google_accounts: google('connected') });
   await until(() => sent('sync_calendar').length === 1, 'the days on screen are fetched');

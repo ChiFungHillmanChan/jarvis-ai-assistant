@@ -103,10 +103,15 @@ fn calendar_not_allowed(language: crate::ai::bedrock::UiLanguage) -> String {
 }
 
 /// The main account's part of a manual sync: the number of events stored, or
-/// None when no main account is linked.
-async fn sync_main(db: &Database, auth: &GoogleAuth, time_min: &str, time_max: &str) -> Option<Result<usize, String>> {
+/// None when no main account is linked. With another calendar to sync
+/// (`has_others`), a main account without the Calendar permission has no
+/// events to give and is not a problem to report on every sync.
+async fn sync_main(db: &Database, auth: &GoogleAuth, has_others: bool, time_min: &str, time_max: &str) -> Option<Result<usize, String>> {
     if !auth.is_linked() {
         return None;
+    }
+    if has_others && !auth.calendar_granted() {
+        return Some(Ok(0));
     }
     Some(async {
         let token = auth.ensure_access_token().await?;
@@ -137,8 +142,8 @@ pub async fn sync_calendar(db: State<'_, Arc<Database>>, auth: State<'_, Arc<Goo
     };
     // The main calendar, when one is connected, then each additional one; a
     // failing main account does not stop the others.
-    let main = sync_main(&db, &auth, &time_min, &time_max).await;
     let has_others = crate::mail::additional::accounts(&db, crate::mail::additional::Reads::Calendar)?.iter().any(|a| a.calendar);
+    let main = sync_main(&db, &auth, has_others, &time_min, &time_max).await;
     let (others, mut problems) = crate::mail::additional::sync_calendars(&db, &time_min, &time_max).await?;
     let main = match main {
         Some(Ok(count)) => count,
@@ -359,11 +364,32 @@ mod tests {
         let db = crate::db::test_database();
         let no_calendar = GoogleAuth::signed_in_for_tests(&["https://www.googleapis.com/auth/userinfo.profile"]);
         let window = ("2026-12-24T00:00:00Z", "2026-12-31T00:00:00Z");
-        let said = sync_main(&db, &no_calendar, window.0, window.1).await.unwrap().unwrap_err();
+        let said = sync_main(&db, &no_calendar, false, window.0, window.1).await.unwrap().unwrap_err();
         assert!(said.contains("Allow Calendar") && said.contains("Settings, Connections"), "{said}");
         db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
-        let said = sync_main(&db, &no_calendar, window.0, window.1).await.unwrap().unwrap_err();
+        let said = sync_main(&db, &no_calendar, false, window.0, window.1).await.unwrap().unwrap_err();
         assert!(said.contains("「設定」的「連接」") && said.contains("「允許日曆」"), "{said}");
-        assert!(sync_main(&db, &GoogleAuth::new_empty(), window.0, window.1).await.is_none(), "no main account: nothing to say");
+        assert!(sync_main(&db, &GoogleAuth::new_empty(), false, window.0, window.1).await.is_none(), "no main account: nothing to say");
+    }
+
+    /// The bug: with another account supplying a calendar, every sync listed
+    /// the main account's missing Calendar permission among its problems, so
+    /// the Calendar page called every sync incomplete and trying again never
+    /// helped. Nothing went wrong: the main account has no events to give.
+    #[tokio::test]
+    async fn a_main_account_without_calendar_is_no_problem_while_another_calendar_syncs() {
+        let db = crate::db::test_database();
+        let no_calendar = GoogleAuth::signed_in_for_tests(&["https://www.googleapis.com/auth/userinfo.profile"]);
+        let window = ("2026-12-24T00:00:00Z", "2026-12-31T00:00:00Z");
+        // No events and, unlike an Err, nothing for the summary to list.
+        assert_eq!(sync_main(&db, &no_calendar, true, window.0, window.1).await, Some(Ok(0)));
+        // Also once Google has withdrawn the connection: it gave no calendar before either.
+        no_calendar.refuse_for_tests();
+        assert_eq!(sync_main(&db, &no_calendar, true, window.0, window.1).await, Some(Ok(0)));
+
+        // A main account that does have Calendar and cannot sync is still a problem.
+        let refused = GoogleAuth::signed_in_for_tests(&[crate::auth::google::CALENDAR_EVENTS_SCOPE]);
+        refused.refuse_for_tests();
+        assert_eq!(sync_main(&db, &refused, true, window.0, window.1).await, Some(Err(crate::auth::google::REVOKED.to_string())));
     }
 }

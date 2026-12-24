@@ -100,7 +100,7 @@ export default function CalendarPage() {
   const main = google?.main;
   // New events go to the main account's calendar; a Mail mailbox's calendar is read-only.
   const mainCalendar = main?.state === "reconnect" || (main?.state === "connected" && main.calendar);
-  const othersCalendar = !!google?.others.some(account => account.connected && account.calendar);
+  const othersCalendar = !!main?.mailbox_calendar || !!google?.others.some(account => account.connected && account.calendar);
   const hasCalendar = mainCalendar || othersCalendar;
   // Read when a fetch ends: an account may have been connected while it ran.
   const others = useRef(othersCalendar); others.current = othersCalendar;
@@ -217,7 +217,8 @@ export default function CalendarPage() {
     <div className="tool-panel__heading"><h2>{text("Connect Google Calendar", "連接 Google 日曆")}</h2>{selection === "new" && backToToday}</div>
     <div className="cal-panel__body">
       <p className="tool-help">{main?.state === "connected"
-        ? text("Calendar access was not allowed, so JARVIS cannot see your calendar. Choose Allow Calendar and tick the calendar box on Google's page.", "未授權日曆，JARVIS 無法讀取你的日曆。請按「允許日曆」，並在 Google 頁面剔選日曆方格。")
+        ? hasCalendar ? text("Creating an event needs Calendar access. Choose Allow Calendar and tick the calendar box on Google's page.", "新增活動需要日曆權限。請按「允許日曆」，並在 Google 頁面剔選日曆方格。")
+          : text("Calendar access was not allowed, so JARVIS cannot see your calendar. Choose Allow Calendar and tick the calendar box on Google's page.", "未授權日曆，JARVIS 無法讀取你的日曆。請按「允許日曆」，並在 Google 頁面剔選日曆方格。")
         : selection === "new"
           ? text("Creating an event needs Google Calendar. Connect Google to continue. This sign-in does not ask for Gmail.", "新增活動需要連接 Google 日曆。請先連接 Google；這次登入不會要求 Gmail 權限。")
           : text("Google Calendar is not connected, so JARVIS has no events to show here. Connect Google to see your calendar. This sign-in does not ask for Gmail.", "尚未連接 Google 日曆，因此 JARVIS 沒有活動可在此顯示。連接 Google 後即可查看你的日曆；這次登入不會要求 Gmail 權限。")}</p>
