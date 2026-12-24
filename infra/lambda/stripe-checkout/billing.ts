@@ -4,6 +4,7 @@ import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-sec
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import Stripe from 'stripe';
+import { userHash } from '../ai-proxy/log';
 
 export type Tier = 'free' | 'pro' | 'team';
 export type PaidTier = Exclude<Tier, 'free'>;
@@ -18,10 +19,40 @@ export class BillingError extends Error {
 export function json(statusCode: number, value: object) {
   return { statusCode, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) };
 }
-export function failure(error: unknown) {
-  if (error instanceof BillingError) return json(error.statusCode, { error: error.code });
-  console.error('Billing operation failed');
-  return json(500, { error: 'billing_unavailable' });
+/** Which function is answering, and the ids its failure line may carry. The user id is logged only as a hash. */
+export interface FailureContext {
+  fn: 'checkout' | 'topup' | 'portal' | 'webhook';
+  sub?: string;
+  stripeEventId?: string;
+  stripeEventType?: string;
+}
+/** A value read off an unknown error, kept only when it is a plain identifier: a message or an email address cannot pass. */
+const ident = (value: unknown) => (typeof value === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(value) ? value : undefined);
+/**
+ * Every non-2xx answer of the billing functions is made here and leaves one JSON line: the function, the status,
+ * the code and ids only (a user hash, the error's name, Stripe's error type, code and request id, the Stripe
+ * event). Never the error's message, which can hold an email address. From 500 up the same line is an EMF line,
+ * so CloudWatch counts it as Jarvis/Billing BillingFailure for the env and for the function; "paused" is a
+ * deliberate 503 and is not counted.
+ */
+export function failure(error: unknown, context: FailureContext) {
+  const known = error instanceof BillingError;
+  const statusCode = known ? error.statusCode : 500;
+  const code = known ? error.code : 'billing_unavailable';
+  const cause = (known ? null : error) as { name?: unknown; type?: unknown; code?: unknown; requestId?: unknown } | null;
+  const fromStripe = typeof cause?.type === 'string' && cause.type.startsWith('Stripe');
+  console.log(JSON.stringify({
+    event: 'billing_failed', fn: context.fn, statusCode, code,
+    userHash: context.sub ? userHash(context.sub) : undefined,
+    errorName: ident(cause?.name),
+    ...(fromStripe ? { stripeType: ident(cause?.type), stripeCode: ident(cause?.code), stripeRequestId: ident(cause?.requestId) } : {}),
+    stripeEventId: context.stripeEventId, stripeEventType: context.stripeEventType,
+    ...(statusCode >= 500 && code !== 'paused' ? {
+      _aws: { Timestamp: Date.now(), CloudWatchMetrics: [{ Namespace: 'Jarvis/Billing', Dimensions: [['Env'], ['Env', 'Function']], Metrics: [{ Name: 'BillingFailure', Unit: 'Count' }] }] },
+      Env: process.env.ENV, Function: context.fn, BillingFailure: 1,
+    } : {}),
+  }));
+  return json(statusCode, { error: code });
 }
 export function prices(): Record<PaidTier, string> {
   const sandbox = process.env.ENV === 'sandbox';

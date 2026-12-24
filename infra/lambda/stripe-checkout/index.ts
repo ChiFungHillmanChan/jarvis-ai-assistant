@@ -4,6 +4,7 @@ import { AdminGetUserCommand, CognitoIdentityProviderClient } from '@aws-sdk/cli
 import type Stripe from 'stripe';
 import { readCode, readLocale, readTier } from './body';
 import { appDomain, BillingError, failure, isLiveSubscriptionStatus, json, loadBilling, objectId, portalSession, prices, subscriptionsFor, updateUser, userRow, verifyCustomer, withBillingLock } from './billing';
+import type { FailureContext } from './billing';
 import { readTrialDays, trialDaysFor } from './trial';
 export { isLiveSubscriptionStatus } from './billing';
 
@@ -114,11 +115,12 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
   const claims = event.requestContext.authorizer?.jwt?.claims || {};
   const userId = typeof claims.sub === 'string' ? claims.sub : '';
   const username = typeof claims.username === 'string' ? claims.username : '';
-  if (!userId || !username) return json(401, { error: 'missing_identity' });
+  const context: FailureContext = { fn: 'checkout', sub: userId };
+  if (!userId || !username) return failure(new BillingError('missing_identity', 401), context);
   const tier = readTier(event.body, event.isBase64Encoded);
-  if (!tier) return json(400, { error: 'invalid_tier' });
+  if (!tier) return failure(new BillingError('invalid_tier', 400), context);
   const code = readCode(event.body, event.isBase64Encoded);
-  if (code === false) return json(400, { error: 'invalid_code' });
+  if (code === false) return failure(new BillingError('invalid_code', 400), context);
   try {
     const configuredPrices = prices();
     const configuredTrialDays = readTrialDays(process.env.TRIAL_DAYS);
@@ -180,5 +182,5 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
       await updateUser(userId, 'SET checkoutSessionId = :session', { ':session': session.id }, owner);
       return json(200, { url: session.url, session_id: session.id });
     });
-  } catch (error) { return failure(error); }
+  } catch (error) { return failure(error, context); }
 }
