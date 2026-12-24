@@ -1,5 +1,6 @@
 import * as cdk from 'aws-cdk-lib';
 import * as cw from 'aws-cdk-lib/aws-cloudwatch';
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as budgets from 'aws-cdk-lib/aws-budgets';
@@ -8,6 +9,7 @@ import * as snsSubs from 'aws-cdk-lib/aws-sns-subscriptions';
 import { Construct } from 'constructs';
 import { AI_PROXY_NAMESPACE, BILLING_NAMESPACE, logMetric } from './metric-names';
 import type { AiProxyEmbeddedMetric, BillingEmbeddedMetric, LogMetric } from './metric-names';
+import { addOpsDigest } from './ops-digest';
 import aiConfig from '../config/jarvis-ai.json';
 
 export interface ObservabilityStackProps extends cdk.StackProps {
@@ -100,6 +102,31 @@ export class ObservabilityStack extends cdk.Stack {
       defaultInterval: cdk.Duration.hours(6),
     });
 
+    // The daily digest (lambda/ops-digest): one email about the Hong Kong day that has just ended, to the alert
+    // topic above. It reads the other stacks' log groups by the names their functions are given; a group that does
+    // not exist yet only makes its lines read "not available". Sent every day in prod only: elsewhere the function
+    // is there to be run by hand, so a change to it can be tried before it reaches prod.
+    const lambdaLogs = (fn: string) => `/aws/lambda/jarvis-${props.envName}-${fn}`;
+    const digestFn = addOpsDigest(this, {
+      envName: props.envName,
+      topic: alertTopic,
+      proxyLogGroupName: lambdaLogs('ai-proxy'),
+      meLogGroupName: lambdaLogs('me'),
+      billingLogGroupNames: ['checkout', 'topup', 'portal', 'webhook'].map(fn => lambdaLogs(`stripe-${fn}`)),
+      dailyCapMicros: (aiConfig.globalDailyCapMicrosByEnv as Record<string, number>)[props.envName],
+      scheduled: props.envName === 'prod',
+    });
+    // The function fails only when the email could not be published: without this alarm a missing digest is silence.
+    new cw.Alarm(this, 'OpsDigestErrorsAlarm', {
+      alarmName: `jarvis-${props.envName}-ops-digest-errors`,
+      alarmDescription: 'The daily operations digest failed: no digest email was sent for that day.',
+      metric: digestFn.metricErrors({ statistic: 'Sum', period: cdk.Duration.minutes(5) }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cw.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(new cwActions.SnsAction(alertTopic));
+
     // The AI proxy and Payment stacks are created after this one, so every chart finds its metric by name
     // (lib/metric-names.ts for the custom ones). A chart of a metric nothing has published yet is empty, not an error.
     const env = props.envName;
@@ -139,7 +166,7 @@ export class ObservabilityStack extends cdk.Stack {
     // and so its function, is not created in sandbox (bin/jarvis.ts).
     const functions = [
       'ai-proxy', 'me', 'stripe-webhook', 'stripe-checkout', 'stripe-topup', 'stripe-portal', 'ai-history',
-      'ai-access-request', 'ai-credit-maintenance', 'account-link', ...(env === 'sandbox' ? [] : ['registry-read']),
+      'ai-access-request', 'ai-credit-maintenance', 'account-link', 'ops-digest', ...(env === 'sandbox' ? [] : ['registry-read']),
     ];
     // API Gateway names an HTTP API's metrics by its id alone. The id is read from the Payment stack's ApiBaseUrl
     // export (https://<api-id>.execute-api.<region>.amazonaws.com), as the Registry stack reads it; while this stack

@@ -39,6 +39,7 @@ function build(props: Record<string, unknown> = {}): { template: any; fn: any } 
       meLogGroupName: ME,
       billingLogGroupNames: BILLING,
       dailyCapMicros: 10_000_000,
+      scheduled: true,
       ...props,
     });
     return { template: Template.fromStack(stack).toJSON(), fn };
@@ -116,4 +117,11 @@ test('it may start queries on the named log groups only, read and stop queries, 
     { Action: ['logs:GetQueryResults', 'logs:StopQuery'], Effect: 'Allow', Resource: '*' },
     { Action: 'sns:Publish', Effect: 'Allow', Resource: TOPIC_ARN },
   ]);
+});
+
+test('where it is not scheduled there is no rule, and nothing may invoke the function', () => {
+  const { template: unscheduled } = build({ scheduled: false });
+  assert.deepEqual(ofType('AWS::Events::Rule', unscheduled), []);
+  assert.deepEqual(ofType('AWS::Lambda::Permission', unscheduled), []);
+  assert.equal(ofType('AWS::Lambda::Function', unscheduled).length, 1);
 });

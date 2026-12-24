@@ -20,11 +20,13 @@ export interface OpsDigestProps {
   billingLogGroupNames: string[];
   /** The env's global daily ceiling in micro-dollars. When given, the digest shows the day's billed total as a share of it. */
   dailyCapMicros?: number;
+  /** True where the digest is sent every day. Where it is false the function exists and is only run by hand. */
+  scheduled: boolean;
 }
 
 /**
- * The daily operations digest (lambda/ops-digest): one function, its log group and one schedule, added to the
- * stack `scope` belongs to. Returns the function, so that the caller can alarm on its errors: a digest that could
+ * The daily operations digest (lambda/ops-digest): one function, its log group and, where it is scheduled, one
+ * schedule, added to the stack `scope` belongs to. Returns the function, so that the caller can alarm on its errors: a digest that could
  * not be published fails the invocation.
  */
 export function addOpsDigest(scope: Construct, props: OpsDigestProps): lambda.Function {
@@ -69,11 +71,13 @@ export function addOpsDigest(scope: Construct, props: OpsDigestProps): lambda.Fu
 
   // 00:05 Hong Kong time: five minutes for the last lines of the day to reach CloudWatch Logs. The scheduled
   // event is passed through as it is: the handler reads its time to find the day.
-  new events.Rule(scope, 'OpsDigestSchedule', {
-    ruleName: `jarvis-${props.envName}-ops-digest`,
-    schedule: events.Schedule.cron({ minute: '5', hour: '16' }),
-    targets: [new targets.LambdaFunction(fn, { retryAttempts: 2 })],
-  });
+  if (props.scheduled) {
+    new events.Rule(scope, 'OpsDigestSchedule', {
+      ruleName: `jarvis-${props.envName}-ops-digest`,
+      schedule: events.Schedule.cron({ minute: '5', hour: '16' }),
+      targets: [new targets.LambdaFunction(fn, { retryAttempts: 2 })],
+    });
+  }
 
   return fn;
 }

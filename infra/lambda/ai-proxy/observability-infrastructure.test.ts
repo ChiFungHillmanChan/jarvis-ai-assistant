@@ -219,3 +219,49 @@ test('every custom metric on the dashboard is one the AI proxy or Payment stack 
   assert.equal(custom.length, 17);
   for (const name of custom) assert.ok(known.has(name), `${name} is published by another stack`);
 });
+
+test('every env has the daily digest function, told its own log groups, the alert topic and its daily ceiling', () => {
+  const caps: Record<string, number> = JSON.parse(readFileSync(new URL('../../config/jarvis-ai.json', import.meta.url), 'utf8')).globalDailyCapMicrosByEnv;
+  for (const env of ['sandbox', 'dev', 'prod']) {
+    const template = observability(env);
+    const fns = ofType(template, 'AWS::Lambda::Function').filter((f: any) => f.Properties.FunctionName === `jarvis-${env}-ops-digest`);
+    assert.equal(fns.length, 1, env);
+    const topicId = Object.keys(template.Resources).find(k =>
+      template.Resources[k].Type === 'AWS::SNS::Topic' && template.Resources[k].Properties.TopicName === `jarvis-${env}-alerts`);
+    // The names the AI proxy and Payment stacks give their functions: a digest that reads another group reports nothing.
+    assert.deepEqual(fns[0].Properties.Environment.Variables, {
+      ENV_NAME: env,
+      PROXY_LOG_GROUP: `/aws/lambda/jarvis-${env}-ai-proxy`,
+      ME_LOG_GROUP: `/aws/lambda/jarvis-${env}-me`,
+      BILLING_LOG_GROUPS: ['checkout', 'topup', 'portal', 'webhook'].map(fn => `/aws/lambda/jarvis-${env}-stripe-${fn}`).join(','),
+      DIGEST_TOPIC_ARN: { Ref: topicId },
+      DAILY_CAP_MICROS: String(caps[env]),
+    }, env);
+    for (const group of ['ai-proxy', 'me', 'stripe-checkout', 'stripe-topup', 'stripe-portal', 'stripe-webhook']) {
+      assert.ok(functionNames(env).includes(`jarvis-${env}-${group}`), `${group} is a function of ${env}`);
+    }
+  }
+});
+
+test('the digest is sent every day in prod only; elsewhere the function is there to be run by hand', () => {
+  const schedules = (env: string) => ofType(observability(env), 'AWS::Events::Rule').filter((r: any) => r.Properties.ScheduleExpression).map((r: any) => [r.Properties.Name, r.Properties.ScheduleExpression]);
+  assert.deepEqual(schedules('prod'), [['jarvis-prod-ops-digest', 'cron(5 16 * * ? *)']]);
+  for (const env of ['sandbox', 'dev']) assert.deepEqual(schedules(env), [], env);
+});
+
+test('a digest that could not be sent raises an alarm on the alert topic', () => {
+  for (const env of ['sandbox', 'prod']) {
+    const template = observability(env);
+    const [fnId] = Object.keys(template.Resources).filter(k => template.Resources[k].Properties?.FunctionName === `jarvis-${env}-ops-digest`);
+    const topicId = Object.keys(template.Resources).find(k =>
+      template.Resources[k].Type === 'AWS::SNS::Topic' && template.Resources[k].Properties.TopicName === `jarvis-${env}-alerts`);
+    const alarms = ofType(template, 'AWS::CloudWatch::Alarm').filter((a: any) => a.Properties.AlarmName === `jarvis-${env}-ops-digest-errors`);
+    assert.equal(alarms.length, 1, env);
+    const a = alarms[0].Properties;
+    assert.deepEqual(
+      [a.Namespace, a.MetricName, a.Dimensions, a.Statistic, a.Period, a.EvaluationPeriods, a.Threshold, a.ComparisonOperator, a.TreatMissingData, a.AlarmActions],
+      ['AWS/Lambda', 'Errors', [{ Name: 'FunctionName', Value: { Ref: fnId } }], 'Sum', 300, 1, 1, 'GreaterThanOrEqualToThreshold', 'notBreaching', [{ Ref: topicId }]],
+    );
+    assert.ok(a.AlarmDescription);
+  }
+});
