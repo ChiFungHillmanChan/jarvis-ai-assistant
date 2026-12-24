@@ -705,22 +705,9 @@ fn execute_memory_tool(
                     Ok(_) => format!("Forgot memory entry #{}.", id),
                     Err(e) => format!("Memory error: {}", e),
                 }
-            } else if let Some(keyword) = args["keyword"].as_str().filter(|k| !k.trim().is_empty()) {
-                // An empty keyword is `LIKE '%%'`, which matches every row.
-                let pattern = format!("%{}%", keyword);
-                match conn.execute(
-                    "DELETE FROM user_memory WHERE content LIKE ?1 AND id > ?2",
-                    rusqlite::params![pattern, withheld.memories],
-                ) {
-                    Ok(0) => format!("No memory entry matched '{}'.", keyword),
-                    Ok(n) => format!(
-                        "Forgot {} memory entr{}.",
-                        n,
-                        if n == 1 { "y" } else { "ies" }
-                    ),
-                    Err(e) => format!("Memory error: {}", e),
-                }
             } else {
+                // By keyword, execute_tool_inner looks up what matches first
+                // (memories_to_forget) and deletes with forget_entries.
                 "Need either an id or a keyword to forget.".to_string()
             }
         }
@@ -746,6 +733,77 @@ fn execute_memory_tool(
         }
         _ => format!("Unknown memory tool: {}", name),
     }
+}
+
+/// The most entries one `forget` by keyword deletes: as many as the approval
+/// card lists.
+const FORGET_AT_ONCE: usize = 5;
+
+/// What `forget` by keyword would delete, as (id, text), oldest first, or the
+/// sentence the model gets when that is nothing or more than a card lists.
+/// The tool description asks for a keyword that matches one entry, which the
+/// model cannot check, and the delete used to take every entry that contained
+/// it. Entries withheld from this AI never match (see execute_memory_tool).
+fn memories_to_forget(args: &serde_json::Value, db: &crate::db::Database) -> Result<Vec<(i64, String)>, String> {
+    // An empty keyword is `LIKE '%%'`, which matches every row.
+    let Some(keyword) = args["keyword"].as_str().filter(|k| !k.trim().is_empty()) else {
+        return Err("Need either an id or a keyword to forget.".to_string());
+    };
+    // Read before the lock below: `withheld` takes it too.
+    let withheld = crate::ai::mail_policy::withheld_shown(db, "memory");
+    let conn = db.conn.lock().map_err(|e| format!("Memory error: {}", e))?;
+    let found: Vec<(i64, String)> = conn
+        .prepare("SELECT id, content FROM user_memory WHERE content LIKE ?1 AND id > ?2 ORDER BY id")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map(rusqlite::params![format!("%{}%", keyword), withheld.memories], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        })
+        .map_err(|e| format!("Memory error: {}", e))?;
+    match found.len() {
+        0 => Err(format!("No memory entry matched '{}'.", keyword)),
+        n if n > FORGET_AT_ONCE => Err(format!(
+            "{} memory entries match '{}'. Nothing was deleted: that is too many to delete at once. Use a more specific keyword, or ask the user which entries to remove and pass their ids from list_memories.",
+            n, keyword
+        )),
+        _ => Ok(found),
+    }
+}
+
+/// What the approval card shows for `forget` by keyword: the one entry, as
+/// `forget` by id shows it, or each of several, numbered, so the user sees how
+/// many would go and which. A long entry is cut so the card stays on screen.
+fn forget_detail(found: &[(i64, String)]) -> String {
+    match found {
+        [(_, text)] => format!("\u{201c}{text}\u{201d}"),
+        several => several
+            .iter()
+            .enumerate()
+            .map(|(n, (_, text))| {
+                let shown: String = text.chars().take(120).collect();
+                let cut = if shown.len() < text.len() { "\u{2026}" } else { "" };
+                format!("{}. \u{201c}{}{}\u{201d}", n + 1, shown, cut)
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// Delete exactly the entries `memories_to_forget` found. The model is told
+/// which went, so its reply can name them and the user can catch a wrong one.
+fn forget_entries(found: &[(i64, String)], db: &crate::db::Database) -> String {
+    let conn = match db.conn.lock() {
+        Ok(c) => c,
+        Err(e) => return format!("Memory error: {}", e),
+    };
+    found
+        .iter()
+        .map(|(id, text)| match conn.execute("DELETE FROM user_memory WHERE id = ?1", [id]) {
+            Ok(0) => format!("No memory entry with id {}.", id),
+            Ok(_) => format!("Forgot memory entry #{}: {}", id, text),
+            Err(e) => format!("Memory error: {}", e),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Truncate tool results to avoid blowing up context windows.
@@ -1533,10 +1591,8 @@ fn approval_detail(name: &str, args: &serde_json::Value, db: &crate::db::Databas
             .map(|(summary, start)| event_label(&summary, &start, &chrono::Local))
         }
         "update_follow_up" => lookup("SELECT '\u{201c}' || title || '\u{201d}' FROM mail_items WHERE id = ?1", &id("item_id")),
-        "forget" => match args["keyword"].as_str() {
-            Some(keyword) => Some(format!("\u{201c}{keyword}\u{201d}")),
-            None => lookup("SELECT '\u{201c}' || content || '\u{201d}' FROM user_memory WHERE id = ?1", &id("id")),
-        },
+        // By id. By keyword the card names the entries found: forget_detail.
+        "forget" => lookup("SELECT '\u{201c}' || content || '\u{201d}' FROM user_memory WHERE id = ?1", &id("id")),
         "create_notion_page" => args["title"].as_str().map(|title| format!("\u{201c}{title}\u{201d}")),
         "open_file" => args["path"].as_str().map(str::to_string),
         "open_app" => args["name"].as_str().map(str::to_string),
@@ -1600,12 +1656,28 @@ async fn execute_tool_inner(
         return GMAIL_TOOLS_OFF.to_string();
     }
 
+    // `forget` by keyword: what it matches is looked up before anything is
+    // asked or deleted, so the card names each entry and only those go.
+    let forgetting = if name == "forget" && args["id"].as_i64().is_none() {
+        match memories_to_forget(&args, db) {
+            Ok(found) => Some(found),
+            Err(nothing_to_delete) => return truncate_result(nothing_to_delete),
+        }
+    } else {
+        None
+    };
+
     // A crafted email can ask the model to change the user's data: these wait
-    // for the user's click (see tool_approval).
+    // for the user's click (see tool_approval). So does `forget` with a keyword
+    // that matches several memories, on any turn.
     if crate::tool_approval::NEEDS_APPROVAL.contains(&name)
+        || forgetting.as_ref().is_some_and(|found| found.len() > 1)
         || (ledger.saw_untrusted_read() && crate::tool_approval::NEEDS_APPROVAL_AFTER_UNTRUSTED_READ.contains(&name))
     {
-        let detail = approval_detail(name, &args, db);
+        let detail = match &forgetting {
+            Some(found) => forget_detail(found),
+            None => approval_detail(name, &args, db),
+        };
         let status = args["status"].as_str().filter(|_| name == "update_follow_up");
         if !crate::tool_approval::confirm(name, detail, status).await {
             return format!("The user did not allow {name}, so nothing was changed. Do not try again unless the user asks.");
@@ -1764,7 +1836,10 @@ async fn execute_tool_inner(
             format!("[STATUS:{}|{}]", status_type, serde_json::to_string(data).unwrap_or_default())
         }
         "remember" => execute_memory_tool("remember", &args, db),
-        "forget" => execute_memory_tool("forget", &args, db),
+        "forget" => match &forgetting {
+            Some(found) => forget_entries(found, db),
+            None => execute_memory_tool("forget", &args, db),
+        },
         "list_memories" => execute_memory_tool("list_memories", &args, db),
         _ => format!("Unknown tool: {}", name),
     };
@@ -1953,7 +2028,6 @@ mod injection_tests {
             "render_chart" => (false, false),
             "render_status" => (false, false),
             "remember" => (false, false),
-            "forget" => (false, false),
             "archive_email" => (false, false),
             "delete_event" => (false, false),
 
@@ -1972,6 +2046,8 @@ mod injection_tests {
             "search_notes" => (true, false),
             "read_note" => (true, false),
             "list_memories" => (true, false),
+            // By keyword it tells the model the text of what it deleted.
+            "forget" => (true, false),
             "list_follow_ups" => (true, false),
             "list_inbox_triage" => (true, false),
             "list_tasks" => (true, false),
@@ -2418,7 +2494,7 @@ mod memory_tests {
         // Dropping a fact and reading back what is stored plant nothing.
         let db = memory_db();
         execute_memory_tool("remember", &serde_json::json!({ "content": "fact A" }), &db);
-        execute_memory_tool("forget", &serde_json::json!({ "keyword": "fact A" }), &db);
+        execute_memory_tool("forget", &serde_json::json!({ "id": 1 }), &db);
         // The approval card one layer up (execute_tool) is what asks first.
         assert_eq!(count(&db), 0, "forget is not refused here");
         assert_eq!(
@@ -2444,15 +2520,84 @@ mod memory_tests {
 
     /// `LIKE '%%'` matches every row, so an empty keyword used to wipe the
     /// whole memory in one call.
-    #[test]
-    fn forget_with_an_empty_keyword_deletes_nothing() {
+    #[tokio::test]
+    async fn forget_with_an_empty_keyword_deletes_nothing() {
         let db = memory_db();
         execute_memory_tool("remember", &serde_json::json!({ "content": "fact A" }), &db);
         for keyword in ["", "   "] {
-            let out = execute_memory_tool("forget", &serde_json::json!({ "keyword": keyword }), &db);
+            let out = forget(&db, serde_json::json!({ "keyword": keyword }), &crate::ai::SideEffectLedger::new()).await;
             assert_eq!(out, "Need either an id or a keyword to forget.");
         }
         assert_eq!(count(&db), 1);
+    }
+
+    async fn forget(db: &Database, args: serde_json::Value, ledger: &crate::ai::SideEffectLedger) -> String {
+        let auth = std::sync::Arc::new(crate::auth::google::GoogleAuth::new_empty());
+        execute_tool("forget", &args.to_string(), db, &auth, ledger).await
+    }
+
+    fn stored(db: &Database) -> Vec<String> {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT content FROM user_memory ORDER BY id").unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// The tool description asks for a keyword that matches one entry, and the
+    /// model cannot check that: "Kenny" deleted every fact that names him, on
+    /// the user's own turn, with no card. Several matches wait for the click.
+    #[tokio::test]
+    async fn forget_by_keyword_deletes_several_entries_only_after_the_user_allows_it() {
+        let db = memory_db();
+        for fact in ["Kenny is my accountant", "Prefers tea", "Kenny's birthday is 3 May"] {
+            execute_memory_tool("remember", &serde_json::json!({ "content": fact }), &db);
+        }
+        let clean = crate::ai::SideEffectLedger::new();
+        let args = serde_json::json!({ "keyword": "kenny" });
+        let out = crate::tool_approval::TEST_ANSWER.scope(false, forget(&db, args.clone(), &clean)).await;
+        assert!(out.starts_with("The user did not allow forget"), "{out}");
+        assert_eq!(count(&db), 3, "a declined card leaves every entry");
+        let out = crate::tool_approval::TEST_ANSWER.scope(true, forget(&db, args, &clean)).await;
+        assert_eq!(out, "Forgot memory entry #1: Kenny is my accountant\nForgot memory entry #3: Kenny's birthday is 3 May");
+        assert_eq!(stored(&db), ["Prefers tea"]);
+    }
+
+    /// One match is what the description promises: it goes without a card on
+    /// the user's own turn, as `forget` by id does, and the model is told
+    /// which entry went, so its reply can name it.
+    #[tokio::test]
+    async fn forget_by_keyword_deletes_a_single_match_and_says_which() {
+        let db = memory_db();
+        for fact in ["Kenny is my accountant", "Prefers tea"] {
+            execute_memory_tool("remember", &serde_json::json!({ "content": fact }), &db);
+        }
+        let clean = crate::ai::SideEffectLedger::new();
+        // No window in tests, so a card would come back as "did not allow".
+        let out = forget(&db, serde_json::json!({ "keyword": "accountant" }), &clean).await;
+        assert_eq!(out, "Forgot memory entry #1: Kenny is my accountant");
+        assert_eq!(stored(&db), ["Prefers tea"]);
+        assert_eq!(forget(&db, serde_json::json!({ "keyword": "dentist" }), &clean).await, "No memory entry matched 'dentist'.");
+
+        // After an email was read, one entry waits for the click too.
+        let read = crate::ai::SideEffectLedger::new();
+        read.note("read_email");
+        let out = forget(&db, serde_json::json!({ "keyword": "tea" }), &read).await;
+        assert!(out.starts_with("The user did not allow forget"), "{out}");
+        assert_eq!(stored(&db), ["Prefers tea"]);
+    }
+
+    /// A keyword such as "the" matches more entries than one card can list.
+    /// Nothing is asked and nothing is deleted: the model is told to narrow it.
+    #[tokio::test]
+    async fn forget_by_keyword_leaves_more_entries_than_a_card_lists_alone() {
+        let db = memory_db();
+        for n in 1..=6 {
+            execute_memory_tool("remember", &serde_json::json!({ "content": format!("fact {n}") }), &db);
+        }
+        let clean = crate::ai::SideEffectLedger::new();
+        let out = crate::tool_approval::TEST_ANSWER.scope(true, forget(&db, serde_json::json!({ "keyword": "fact" }), &clean)).await;
+        assert!(out.starts_with("6 memory entries match 'fact'") && out.contains("Nothing was deleted"), "{out}");
+        assert_eq!(count(&db), 6);
     }
 }
 
@@ -2603,7 +2748,16 @@ mod outbound_approval_tests {
         let db = db();
         let detail = |name: &str, args: serde_json::Value| approval_detail(name, &args, &db);
         assert_eq!(detail("forget", serde_json::json!({"id": 7})), "\u{201c}Accountant is Kenny\u{201d}");
-        assert_eq!(detail("forget", serde_json::json!({"keyword": "Kenny"})), "\u{201c}Kenny\u{201d}");
+        // By keyword the card shows the entry that would go, not the keyword.
+        let by_keyword = |db: &crate::db::Database| forget_detail(&memories_to_forget(&serde_json::json!({"keyword": "Kenny"}), db).unwrap());
+        assert_eq!(by_keyword(&db), "\u{201c}Accountant is Kenny\u{201d}");
+        // Several are numbered, and one too long for the card is cut.
+        let long = "Kenny ".repeat(30);
+        db.conn.lock().unwrap().execute("INSERT INTO user_memory (id, content) VALUES (9, ?1)", [&long]).unwrap();
+        assert_eq!(
+            by_keyword(&db),
+            format!("1. \u{201c}Accountant is Kenny\u{201d} 2. \u{201c}{}\u{2026}\u{201d}", &long[..120])
+        );
         // The start is shown in the Mac's time zone; event_label's own test
         // pins the formatting with a fixed zone.
         assert_eq!(
@@ -3517,7 +3671,7 @@ mod withheld_tests {
     fn a_withheld_memory_cannot_be_matched_or_deleted_by_the_ai() {
         let db = db();
         let kept = |db: &crate::db::Database| db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM user_memory WHERE id = 1", [], |row| row.get::<_, i64>(0)).unwrap();
-        assert_eq!(execute_memory_tool("forget", &json!({ "keyword": "Kenny" }), &db), "No memory entry matched 'Kenny'.");
+        assert_eq!(memories_to_forget(&json!({ "keyword": "Kenny" }), &db), Err("No memory entry matched 'Kenny'.".to_string()));
         assert_eq!(execute_memory_tool("forget", &json!({ "id": 1 }), &db), "No memory entry with id 1.");
         assert_eq!(kept(&db), 1);
 
