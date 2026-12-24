@@ -135,13 +135,29 @@ function codeForOpenError(error: unknown): ErrorCode {
   return 'upstream_error';
 }
 
-export async function converse(deps: Deps, caller: { userId: string; username: string; appVersion: string | null }, raw: string, sink: Sink): Promise<void> {
+/**
+ * `finishBy` is the time (epoch milliseconds, on the clock of deps.now()) at which the request must be finished. The
+ * Lambda kills a request at its own limit without running any `finally`: no log line, no usage row, and the in-flight
+ * slot is never given back. So at `finishBy` the request ends by itself: a model that has not opened is given up, and
+ * an open stream is left unread and billed for what it produced.
+ */
+export async function converse(deps: Deps, caller: { userId: string; username: string; appVersion: string | null }, raw: string, sink: Sink, finishBy = Infinity): Promise<void> {
   const startedAt = deps.now().getTime();
   const entry: RequestLog = {
     userHash: userHash(caller.userId), workload: null, modelId: null, status: 'ok', code: null,
     inputTokens: 0, outputTokens: 0, billedMicros: 0, latencyMs: 0, meterFailed: false,
   };
   let streaming = false;
+
+  let pastDeadline = false;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Resolves at `finishBy`, and never when no time was given. The timer is cleared in the last `finally` below. */
+  const deadline = new Promise<void>(resolve => {
+    if (finishBy === Infinity) return;
+    deadlineTimer = setTimeout(() => { pastDeadline = true; resolve(); }, Math.max(0, finishBy - startedAt));
+  });
+  /** True when the deadline ended the request: the model was given up before it opened, or its stream was cut. */
+  let timedOut = false;
 
   // While the stream is open and quiet (a held reply, slow reasoning, metering) a keep-alive goes out every
   // KEEP_ALIVE_MS. The timer runs only between start() and the last event (`done` or `error`); the `finally`
@@ -249,27 +265,55 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
         inferenceConfig: { maxTokens: request.maxTokens },
       });
 
-      // Each model in turn until one opens; the error of the last one decides the refusal.
+      // Each model in turn until one opens; the error of the last one decides the refusal. Past the deadline no
+      // model is tried, and one that has not answered by then is given up.
       let modelId = servable[0];
       let events: AsyncIterable<Record<string, any>> | null = null;
       let lastError: unknown;
       for (const candidate of servable) {
+        if (pastDeadline) { timedOut = true; break; }
         modelId = candidate;
         try {
-          events = await deps.openStream(CATALOG[modelId], input(modelId));
+          const stream = await Promise.race([deps.openStream(CATALOG[modelId], input(modelId)), deadline]);
+          if (!stream) { timedOut = true; break; }
+          events = stream;
           break;
         } catch (error) {
           lastError = error;
         }
       }
-      if (events === null) return refuse(codeForOpenError(lastError), {}, 'error');
+      if (events === null) {
+        if (timedOut) entry.detail = 'deadline';
+        return refuse(timedOut ? 'upstream_error' : codeForOpenError(lastError), {}, 'error');
+      }
       entry.modelId = modelId;
       const catalog = CATALOG[modelId];
+
+      /**
+       * The model's events until the deadline. Past it the stream is left unread and ends with a throw, which
+       * relay() reports as a failed stream: what was streamed is billed and the client gets the error event.
+       */
+      const untilDeadline = async function* (stream: AsyncIterable<Record<string, any>>) {
+        const iterator = stream[Symbol.asyncIterator]();
+        let ended = false;
+        try {
+          for (;;) {
+            const next = await Promise.race([iterator.next(), deadline]);
+            if (!next) { timedOut = true; throw new Error('deadline'); }
+            if (next.done) { ended = true; return; }
+            yield next.value;
+          }
+        } finally {
+          // Reading stopped before the stream ended (the deadline, or relay() met a failure): the stream is closed.
+          // Not awaited, because a stalled stream may never answer.
+          if (!ended) iterator.return?.().catch(() => {});
+        }
+      };
 
       opened = true;
       start();
       streaming = true;
-      const summary = await relay(events, { dsml: catalog.dsml, hasTools: request.tools !== null }, send);
+      const summary = await relay(untilDeadline(events), { dsml: catalog.dsml, hasTools: request.tools !== null }, send);
 
       const tokens: Usage | null = summary.usage ?? (summary.streamedChars > 0 ? estimateUsage(request.requestChars, summary.streamedChars) : null);
       let billed = 0;
@@ -335,6 +379,7 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
       if (summary.failed) {
         entry.status = 'error';
         entry.code = 'upstream_error';
+        if (timedOut) entry.detail = 'deadline';
         send({ type: 'error', code: 'upstream_error' });
       } else {
         send({
@@ -357,6 +402,7 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
     else sink.fail(ERROR_STATUS.upstream_error, { error: 'upstream_error' });
   } finally {
     stopKeepAlive();
+    clearTimeout(deadlineTimer);
     entry.latencyMs = deps.now().getTime() - startedAt;
     deps.log(entry);
   }

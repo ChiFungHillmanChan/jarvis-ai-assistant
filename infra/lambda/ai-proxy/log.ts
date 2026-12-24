@@ -13,6 +13,8 @@ export interface RequestLog {
   billedMicros: number;
   latencyMs: number;
   meterFailed: boolean;
+  /** Present only when it applies. `deadline`: the request was ended ahead of the Lambda limit (see converse). */
+  detail?: 'deadline';
 }
 
 export function userHash(userId: string): string {

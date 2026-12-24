@@ -282,8 +282,10 @@ export function createDeps(env: Record<string, string | undefined>, sleep = (ms:
   const openAiKey = secret(env.OPENAI_SECRET_NAME);
   let anthropic: Anthropic | null = null;
   let openai: OpenAI | null = null;
-  // One retry, and the SDKs' own logging off: their debug output could include request content.
-  const clientOptions = { maxRetries: 1, timeout: 240_000, logLevel: 'off' as const };
+  // 25 seconds for the provider to start answering and no retry by the SDK: the candidate loop in converse is the
+  // retry, and a provider that hangs must fail while the Bedrock models still have time inside the Lambda limit.
+  // The SDKs' own logging is off: their debug output could include request content.
+  const clientOptions = { maxRetries: 0, timeout: 25_000, logLevel: 'off' as const };
 
   return {
     now: () => new Date(),

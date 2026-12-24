@@ -1393,6 +1393,205 @@ test('the credit table and the usage row never hold content from the request or 
   assert.deepEqual(spies.flatMap(s => s.mock.calls), []);
 });
 
+// ---- the request ends by itself before the Lambda limit ----
+
+/** The time at which converse is told to be finished: a minute after the fixed clock of these tests. */
+const FINISH_BY = now.getTime() + 60_000;
+/** A model stream that gives `first` and then never answers again; `closed` counts the times it was asked to stop. */
+function stalled(first: any[]) {
+  const state = { closed: 0 };
+  let i = 0;
+  const stream = {
+    [Symbol.asyncIterator]: () => ({
+      next: () => (i < first.length ? Promise.resolve({ value: first[i++], done: false }) : new Promise<never>(() => {})),
+      // Closing a stalled stream never answers either.
+      return: () => { state.closed++; return new Promise<never>(() => {}); },
+    }),
+  };
+  return { stream, state };
+}
+const deadlineLine = (calls: any) => calls.logs.map((l: any) => [l.status, l.code, l.detail]);
+
+test('at the deadline a model that has not opened is given up: refused as a failed open, no further model tried, the slot released and the log line written', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { deps, calls } = fakeDeps({ openStream: (entry: any, input: any) => { calls.opened.push({ entry, input }); return new Promise(() => {}); } });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body(), sink, FINISH_BY);
+  await settle();
+  assert.equal(calls.opened.length, 1);
+  t.mock.timers.tick(59_999);
+  await settle();
+  assert.deepEqual([calls.logs.length, calls.released], [0, 0], 'a second before the deadline the request is still waiting for the model');
+  t.mock.timers.tick(1);
+  await run;
+  assert.deepEqual([out.status, out.body, out.started], [502, { error: 'upstream_error' }, false]);
+  assert.deepEqual(calls.opened.map((o: any) => o.input.modelId), ['qwen.qwen3-32b-v1:0'], 'the fallback model is not tried once the time is up');
+  assert.deepEqual([calls.meter.length, calls.released], [0, 1]);
+  assert.deepEqual(deadlineLine(calls), [['error', 'upstream_error', 'deadline']]);
+  assert.deepEqual([calls.logs[0].modelId, calls.logs[0].billedMicros], [null, 0]);
+});
+
+test('a deadline that passes before the model is reached refuses the request without calling any model', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const claim = gate();
+  const { deps, calls } = fakeDeps({}, { claim: async () => { await claim.closed; return true; } });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body(), sink, FINISH_BY);
+  await settle();
+  t.mock.timers.tick(60_000);
+  claim.open();
+  await run;
+  assert.deepEqual([out.status, out.body, calls.opened.length, calls.released], [502, { error: 'upstream_error' }, 0, 1]);
+  assert.deepEqual(deadlineLine(calls), [['error', 'upstream_error', 'deadline']]);
+});
+
+test('a model that fails to open is still followed by the next one while there is time, and the deadline then cuts that one', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let n = 0;
+  const { deps, calls } = fakeDeps({ openStream: (entry: any, input: any) => { calls.opened.push({ entry, input }); return ++n === 1 ? Promise.reject(named('ThrottlingException')) : new Promise(() => {}); } });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body(), sink, FINISH_BY);
+  await settle();
+  assert.deepEqual(calls.opened.map((o: any) => o.input.modelId), ['qwen.qwen3-32b-v1:0', 'deepseek.v3.2']);
+  t.mock.timers.tick(60_000);
+  await run;
+  // The deadline decides the answer, not the first model's throttling (which would be 429 rate_limited).
+  assert.deepEqual([out.status, out.body], [502, { error: 'upstream_error' }]);
+  assert.deepEqual(deadlineLine(calls), [['error', 'upstream_error', 'deadline']]);
+});
+
+test('a request given up before any model opened gives its hold on top-up credit back', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+  let heldAtOpen = 0;
+  const { deps, calls } = fakeDeps({ ...TOPUP_ONLY, credits: fixture.credits, openStream: () => { heldAtOpen = fixture.holds().length; return new Promise(() => {}); } });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body(), sink, FINISH_BY);
+  await settle();
+  t.mock.timers.tick(60_000);
+  await run;
+  assert.equal(out.status, 502);
+  assert.deepEqual([heldAtOpen, fixture.holds(), fixture.lot('cs_a').remainingMicros, fixture.db.all('usage')], [1, [], 6_410_256, []]);
+  assert.deepEqual(deadlineLine(calls), [['error', 'upstream_error', 'deadline']]);
+});
+
+test('at the deadline an open stream that has stalled is left unread: the client gets the error event and what was streamed is still billed', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const model = stalled([text('partial')]);
+  const { deps, calls } = fakeDeps({ openStream: async () => model.stream });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body(), sink, FINISH_BY);
+  await settle();
+  assert.deepEqual(out.events, [{ type: 'delta', text: 'partial' }]);
+  t.mock.timers.tick(59_999);
+  await settle();
+  assert.deepEqual([out.ended, calls.logs.length], [false, 0], 'a second before the deadline the stream is still being read');
+  t.mock.timers.tick(1);
+  await run;
+  assert.deepEqual(out.events, [{ type: 'delta', text: 'partial' }, { type: 'error', code: 'upstream_error' }]);
+  assert.equal(out.ended, true);
+  assert.equal(model.state.closed, 1, 'the stream is asked to stop, and its answer is not waited for');
+  // The provider bills what it produced: the request is metered from the estimate, as any reply cut off mid-stream.
+  assert.deepEqual([calls.meter.length, calls.meter[0].status, calls.meter[0].outputTokens, calls.meter[0].inputTokens], [1, 'error', 3, Math.ceil(Buffer.byteLength(body()) / 3)]);
+  assert.deepEqual([calls.daily, calls.global], [[calls.meter[0].billedMicros], [calls.meter[0].billedMicros]]);
+  assert.equal(calls.released, 1);
+  assert.deepEqual(deadlineLine(calls), [['error', 'upstream_error', 'deadline']]);
+  assert.deepEqual([calls.logs[0].modelId, calls.logs[0].billedMicros, calls.logs[0].meterFailed], ['qwen.qwen3-32b-v1:0', calls.meter[0].billedMicros, false]);
+  // Nothing follows the error event: no keep-alive, no second end.
+  const length = out.timeline.length;
+  intervals(t, 10);
+  assert.equal(out.timeline.length, length);
+});
+
+test('a stream cut at the deadline is billed from the usage block when it had come', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { deps, calls } = fakeDeps({ openStream: async () => stalled([text('a'), usage(1000, 500)]).stream });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body(), sink, FINISH_BY);
+  await settle();
+  t.mock.timers.tick(60_000);
+  await run;
+  assert.equal(out.events.at(-1).type, 'error');
+  assert.deepEqual([calls.meter[0].inputTokens, calls.meter[0].outputTokens, calls.meter[0].billedMicros, calls.meter[0].status], [1000, 500, BILLED, 'error']);
+  assert.deepEqual(deadlineLine(calls), [['error', 'upstream_error', 'deadline']]);
+});
+
+test('a stream cut at the deadline is paid from the hold on top-up credit; one that had produced nothing gives the hold back', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const first of [[text('partial')], []]) {
+    const fixture = creditFixture([['cs_a', 6_410_256, '2026-11-01T00:00:00.000Z']]);
+    const { deps, calls } = fakeDeps({ ...TOPUP_ONLY, credits: fixture.credits, openStream: async () => stalled(first).stream });
+    const { out, sink } = fakeSink();
+    const run = converse(deps, caller, body(), sink, FINISH_BY);
+    await settle();
+    t.mock.timers.tick(60_000);
+    await run;
+    assert.deepEqual(out.events.at(-1), { type: 'error', code: 'upstream_error' });
+    assert.deepEqual(fixture.holds(), [], 'no hold is left for the sweep');
+    const rows = fixture.db.all('usage');
+    if (first.length > 0) {
+      assert.deepEqual([rows.length, rows[0].status, rows[0].topupMicros > 0], [1, 'error', true]);
+      assert.equal(fixture.lot('cs_a').remainingMicros, 6_410_256 - rows[0].topupMicros);
+    } else {
+      assert.deepEqual([rows, fixture.lot('cs_a').remainingMicros], [[], 6_410_256]);
+    }
+    assert.equal(calls.released, 1);
+    assert.deepEqual(deadlineLine(calls), [['error', 'upstream_error', 'deadline']]);
+  }
+});
+
+test('a held reply cut at the deadline delivers nothing it held, only the error event', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { deps, calls } = fakeDeps({ ...HELD, openStream: async () => stalled([text('held')]).stream });
+  const { out, sink } = fakeSink();
+  const run = converse(deps, caller, body({ tools: TOOLS }), sink, FINISH_BY);
+  await settle();
+  t.mock.timers.tick(60_000);
+  await run;
+  assert.deepEqual(out.events, [{ type: 'error', code: 'upstream_error' }]);
+  assert.deepEqual([calls.meter.length, calls.meter[0].status], [1, 'error']);
+});
+
+test('a request that ends in time is not touched by the deadline: its timer is cleared and its log line has no detail', async (t) => {
+  // Real timers here: the handle itself is inspected. Every timer that is not a keep-alive is recorded with its delay.
+  const created: [number, any][] = []; const cleared = new Set<any>();
+  const realSet = globalThis.setTimeout; const realClear = globalThis.clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn: any, ms: number, ...args: any[]) => {
+    const handle = realSet(fn, ms, ...args);
+    if (ms !== KEEP_ALIVE_MS) created.push([ms, handle]);
+    return handle;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (handle: any) => { cleared.add(handle); realClear(handle); });
+  const runs: [string, Record<string, any>, string][] = [
+    ['done', {}, 'ok'],
+    ['refused', { loadUser: async () => ({ meta: { aiSuspended: true }, grants: [] }) }, 'denied'],
+    ['the stream failed by itself', { openStream: async () => thenFail([text('a')]) }, 'error'],
+    ['no model opens', { openStream: async () => { throw named('ThrottlingException'); } }, 'error'],
+  ];
+  for (const [label, over, status] of runs) {
+    created.length = 0; cleared.clear();
+    const { deps, calls } = fakeDeps(over);
+    await converse(deps, caller, body(), fakeSink().sink, FINISH_BY);
+    assert.deepEqual(created.map(([ms]) => ms), [60_000], `${label}: one timer, set for the time left`);
+    assert.ok(cleared.has(created[0][1]), `${label}: cleared`);
+    assert.equal(calls.logs[0].status, status, label);
+    assert.ok(!('detail' in calls.logs[0]), `${label}: no detail key`);
+  }
+  // Without a deadline (every other test in this file) no such timer exists.
+  created.length = 0;
+  await converse(fakeDeps().deps, caller, body(), fakeSink().sink);
+  assert.deepEqual(created, []);
+});
+
+test('a stream that relay stops reading at a failure is still closed', async () => {
+  const model = stalled([text('a'), { modelStreamErrorException: {} }]);
+  const { deps } = fakeDeps({ openStream: async () => model.stream });
+  const { out, sink } = fakeSink();
+  await converse(deps, caller, body(), sink, FINISH_BY);
+  assert.deepEqual(out.events.at(-1), { type: 'error', code: 'upstream_error' });
+  assert.equal(model.state.closed, 1);
+});
+
 test('a credit flag is logged as a metric with its kind and id only', (t) => {
   const log = t.mock.method(console, 'log', () => {});
   const { writeCreditFlagMetric } = loadTs('lambda/ai-proxy/log.ts');

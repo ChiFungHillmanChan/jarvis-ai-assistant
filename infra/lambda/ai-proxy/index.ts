@@ -16,9 +16,14 @@ const verifier = CognitoJwtVerifier.create({
   clientId: process.env.USER_POOL_CLIENT_ID!,
 });
 const deps = createDeps(process.env);
+/**
+ * A request ends by itself this long before the Lambda limit, which would kill it without a log line, a usage row
+ * or the release of its in-flight slot. The margin is the time left for the billing writes that follow.
+ */
+const DEADLINE_MARGIN_MS = 10_000;
 
 /** Never logs the token, the request body, or error text: any of them can contain user content. */
-export const handler = awslambda.streamifyResponse(async (event, responseStream) => {
+export const handler = awslambda.streamifyResponse(async (event, responseStream, context) => {
   let out: any = null;
   let writable = true;
   let ended = false;
@@ -85,7 +90,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       },
       end,
     };
-    await converse(deps, { userId, username, appVersion }, raw, sink);
+    await converse(deps, { userId, username, appVersion }, raw, sink, Date.now() + context.getRemainingTimeInMillis() - DEADLINE_MARGIN_MS);
   } catch {
     if (!out) fail(500, { error: 'upstream_error' });
   } finally {

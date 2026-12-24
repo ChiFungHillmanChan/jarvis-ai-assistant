@@ -27,10 +27,15 @@ process.env.USER_POOL_ID = 'ap-southeast-1_fixture';
 process.env.USER_POOL_CLIENT_ID = 'fixture-client';
 
 const callers: any[] = [];
+// The time each request was told to be finished by.
+const finishBys: any[] = [];
 // Stands in for the request handler; a test may drive the response sink through `script`.
 let script: ((sink: any) => void | Promise<void>) | null = null;
-loadTs('lambda/ai-proxy/converse.ts').converse = async (_deps: any, caller: any, _raw: string, sink: any) => { callers.push(caller); await script?.(sink); };
+loadTs('lambda/ai-proxy/converse.ts').converse = async (_deps: any, caller: any, _raw: string, sink: any, finishBy: any) => { callers.push(caller); finishBys.push(finishBy); await script?.(sink); };
 const { handler } = loadTs('lambda/ai-proxy/index.ts');
+// The Lambda context, as the runtime passes it: the function's limit is 300 seconds.
+let remainingMs = 300_000;
+const context = { getRemainingTimeInMillis: () => remainingMs };
 
 const event = (version?: string) => ({
   requestContext: { http: { method: 'POST' } },
@@ -53,7 +58,7 @@ test('the proxy keeps only an app version that /me would also accept', async () 
   ];
   for (const [header, expected] of cases) {
     callers.length = 0;
-    await handler(event(header), {});
+    await handler(event(header), {}, context);
     assert.deepEqual(callers, [{ userId: 'u1', username: 'google_123', appVersion: expected }], String(header));
   }
 });
@@ -63,17 +68,30 @@ test('the caller carries the token\'s Cognito username (the AdminGetUser key for
   verifyImpl = async () => ({ sub: 'u1' });
   try {
     callers.length = 0;
-    await handler(event('0.6.0'), {});
+    await handler(event('0.6.0'), {}, context);
     assert.deepEqual(callers, [{ userId: 'u1', username: '', appVersion: '0.6.0' }]);
   } finally {
     verifyImpl = verify;
   }
 });
 
+test('the request is told to finish 10 seconds before the Lambda limit, whatever time is left when it arrives', async () => {
+  for (const left of [300_000, 42_000]) {
+    remainingMs = left;
+    finishBys.length = 0;
+    const before = Date.now();
+    await handler(event(), {}, context);
+    const after = Date.now();
+    assert.equal(finishBys.length, 1);
+    assert.ok(finishBys[0] >= before + left - 10_000 && finishBys[0] <= after + left - 10_000, `${left} ms left: finish by ${finishBys[0] - before} ms from now`);
+  }
+  remainingMs = 300_000;
+});
+
 async function denied(): Promise<{ status: number; body: unknown }> {
   responses.length = 0;
   callers.length = 0;
-  await handler(event(), {});
+  await handler(event(), {}, context);
   assert.deepEqual(callers, [], 'the request must not reach converse');
   assert.equal(responses.length, 1);
   return { status: responses[0].status, body: JSON.parse(responses[0].body) };
@@ -125,7 +143,7 @@ test('a keep-alive is the SSE comment line ": keep-alive" and a blank line, writ
     sink.end();
     results.push(sink.keepAlive());               // after the end
   };
-  await handler(event(), {});
+  await handler(event(), {}, context);
   results.push(sinkAfter.keepAlive());            // after the handler returned
   script = null;
   assert.deepEqual(results, [false, true, true, false, false]);
@@ -154,7 +172,7 @@ test('a keep-alive on a stream that no longer accepts writes reports it, so the 
     failWrites = false;
     results.push(sink.keepAlive());
   };
-  await handler(event(), {});
+  await handler(event(), {}, context);
   script = null; failWrites = false;
   assert.deepEqual(results, [true, false, false, false]);
   assert.equal(responses[0].body, ': keep-alive\n\n');

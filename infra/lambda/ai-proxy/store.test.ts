@@ -408,6 +408,40 @@ test('a ledger write the database refuses is logged by the proxy as wired with k
   assert.deepEqual([state.lots[0].remainingMicros, state.reservations.length], [6_410_256, 1]);
 });
 
+// ---- Direct providers must fail in time for the Bedrock models (audit direct-open-timeout-exceeds-lambda) ----
+
+test('a direct provider that sends no answer is given up after 25 seconds and is not asked again', async (t) => {
+  const { CATALOG } = loadTs('lambda/ai-proxy/config.ts');
+  const { SecretsManagerClient } = require('@aws-sdk/client-secrets-manager');
+  t.mock.method(SecretsManagerClient.prototype, 'send', async () => ({ SecretString: 'test-key' }));
+  // The provider accepts the request and never answers; it honours the abort the client sends at its timeout. No network is used.
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', (url: any, init: any) => {
+    requests.push(String(url));
+    return new Promise((_resolve, reject) => { init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))); });
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const turn = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const deps = createDeps({ ...ENV, ANTHROPIC_SECRET_NAME: 'anthropic', OPENAI_SECRET_NAME: 'openai' });
+  for (const model of ['claude-haiku-5-5', 'gpt-6-luna']) {
+    requests.length = 0;
+    let outcome = 'waiting';
+    deps.openStream(CATALOG[model], { modelId: model, messages: [{ role: 'user', content: [{ text: 'hi' }] }], inferenceConfig: { maxTokens: 16 } })
+      .then(() => { outcome = 'opened'; }, () => { outcome = 'failed'; });
+    await turn();
+    assert.deepEqual([requests.length, outcome], [1, 'waiting'], model);
+    t.mock.timers.tick(24_999);
+    await turn();
+    assert.equal(outcome, 'waiting', `${model}: still inside the 25 seconds`);
+    t.mock.timers.tick(1);
+    await turn();
+    assert.equal(outcome, 'failed', `${model}: the open throws, so converse moves on to the next model`);
+    // The candidate loop in converse is the retry: the client itself sends nothing more.
+    for (let i = 0; i < 10; i++) { t.mock.timers.tick(30_000); await turn(); }
+    assert.equal(requests.length, 1, `${model}: one request only`);
+  }
+});
+
 test('the proxy reads its own env ceiling when no config row is stored', async (t) => {
   for (const [env, cap] of [['prod', 20_000_000], ['dev', 5_000_000], ['sandbox', 10_000_000]] as [string, number][]) {
     const db = createFakeDynamo({ config: { key: ['config'] } });
