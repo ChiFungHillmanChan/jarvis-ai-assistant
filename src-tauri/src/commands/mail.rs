@@ -2,6 +2,7 @@
 //! tool registry: reading a mail group never implicitly activates cloud AI.
 use crate::{
     aws::credentials::AwsCredsRepo,
+    commands::google_auth::with_main_token,
     db::Database,
     mail::{
         analysis,
@@ -172,8 +173,11 @@ pub async fn mail_item_to_calendar(
         "由 JARVIS 電郵工作區建立\n郵件：{}\n寄件者：{}\n依據：{}",
         item.subject, item.sender, item.evidence
     );
+    // A token Google invalidated early is refreshed and the event asked for
+    // once more (commands::google_auth::with_main_token).
+    let (title, description) = (&item.title, &description);
     let event_id = match item.due_time.as_deref().and_then(|t| chrono::NaiveTime::parse_from_str(t, "%H:%M").ok()) {
-        None => crate::integrations::calendar::create_all_day_event(&token, &item.title, date, Some(&description)).await,
+        None => with_main_token(&auth, token, |token| async move { crate::integrations::calendar::create_all_day_event(&token, title, date, Some(description)).await }).await,
         Some(start_time) => {
             use chrono::TimeZone;
             let start = chrono::Local
@@ -187,13 +191,15 @@ pub async fn mail_item_to_calendar(
                 .and_then(|t| chrono::Local.from_local_datetime(&date.and_time(t)).earliest())
                 .filter(|end| *end > start)
                 .unwrap_or(start + chrono::Duration::hours(1));
-            crate::integrations::calendar::create_event(&token, &item.title, &start.to_rfc3339(), &end.to_rfc3339(), Some(&description), item.location.as_deref(), None)
+            let (start, end) = (start.to_rfc3339(), end.to_rfc3339());
+            let (start, end, location) = (&start, &end, item.location.as_deref());
+            with_main_token(&auth, token, |token| async move { crate::integrations::calendar::create_event(&token, title, start, end, Some(description), location, None).await })
                 .await
                 .map(|created| created.split(" | ").next().unwrap_or("").to_string())
         }
     }
     .map_err(|e| {
-        if e == "UNAUTHORIZED" {
+        if e == crate::auth::google::REVOKED {
             say(&db, "Google Calendar access is no longer valid. Please reconnect Google.", "Google 日曆授權已失效，請重新連接。")
         } else {
             say(&db, "This could not be added to Google Calendar. Please try again later.", "未能加入 Google 日曆，請稍後重試。")

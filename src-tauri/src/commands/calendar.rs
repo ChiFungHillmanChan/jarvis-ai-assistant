@@ -1,4 +1,5 @@
 use crate::auth::google::GoogleAuth;
+use crate::commands::google_auth::with_main_token;
 use crate::db::Database;
 use crate::integrations::calendar as cal;
 use serde::Serialize;
@@ -112,7 +113,7 @@ async fn sync_main(db: &Database, auth: &GoogleAuth, time_min: &str, time_max: &
         if !auth.calendar_granted() {
             return Err(calendar_not_allowed(crate::ai::bedrock::UiLanguage::read(db)));
         }
-        let fetched = cal::fetch_events_detailed(&token, time_min, time_max).await?;
+        let fetched = with_main_token(auth, token, |token| async move { cal::fetch_events_detailed(&token, time_min, time_max).await }).await?;
         cal::save_to_db(db, &fetched, time_min, time_max, cal::MAIN_ACCOUNT)?;
         Ok::<usize, String>(fetched.events.len())
     }
@@ -165,7 +166,8 @@ pub async fn sync_calendar(db: State<'_, Arc<Database>>, auth: State<'_, Arc<Goo
 #[tauri::command]
 pub async fn create_event(auth: State<'_, Arc<GoogleAuth>>, summary: String, start: String, end: String, description: Option<String>) -> Result<String, String> {
     let token = auth.ensure_access_token().await?;
-    cal::create_event(&token, &summary, &start, &end, description.as_deref(), None, None).await
+    let (summary, start, end, description) = (&summary, &start, &end, description.as_deref());
+    with_main_token(&auth, token, |token| async move { cal::create_event(&token, summary, start, end, description, None, None).await }).await
 }
 
 #[tauri::command]

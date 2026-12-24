@@ -1,4 +1,4 @@
-use crate::auth::google::{same_account, GoogleAuth, GMAIL_SCOPE, WRONG_ACCOUNT};
+use crate::auth::google::{same_account, GoogleAuth, GMAIL_SCOPE, REVOKED, WRONG_ACCOUNT};
 use crate::db::Database;
 use crate::integrations::gmail;
 use crate::mail::{additional, models::MailAccount, store};
@@ -419,6 +419,43 @@ async fn unlink(auth: &GoogleAuth, db: &Database, app: &tauri::AppHandle) -> Res
     Ok(())
 }
 
+/// One call to Google for the main account, on a click. `ensure_access_token`
+/// refreshes a token before it expires, but a token Google invalidates early
+/// (the grant revoked at Google, a changed password) still answers 401. The
+/// call is then made once more with a refreshed token, as the scheduled jobs
+/// do; if Google refuses that too, the user reads the reconnect message
+/// (`REVOKED`) and not the bare word "UNAUTHORIZED".
+pub(crate) async fn with_main_token<T, C, Fut>(auth: &GoogleAuth, token: String, call: C) -> Result<T, String>
+where
+    C: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    retry_on_401(token, call, || refreshed_token(auth)).await
+}
+
+/// A new access token after a 401. Google's `invalid_grant` means only a new
+/// sign-in helps, which is what `REVOKED` says.
+async fn refreshed_token(auth: &GoogleAuth) -> Result<String, String> {
+    auth.refresh_access_token().await.map_err(|error| if error.contains("invalid_grant") { REVOKED.to_string() } else { error })?;
+    auth.get_access_token().ok_or_else(|| "No token after refresh".to_string())
+}
+
+async fn retry_on_401<T, C, CallFut, R, RefreshFut>(token: String, call: C, refresh: R) -> Result<T, String>
+where
+    C: Fn(String) -> CallFut,
+    CallFut: std::future::Future<Output = Result<T, String>>,
+    R: FnOnce() -> RefreshFut,
+    RefreshFut: std::future::Future<Output = Result<String, String>>,
+{
+    match call(token).await {
+        Err(error) if error == "UNAUTHORIZED" => {
+            let refreshed = refresh().await?;
+            call(refreshed).await.map_err(|error| if error == "UNAUTHORIZED" { REVOKED.to_string() } else { error })
+        }
+        result => result,
+    }
+}
+
 /// Whether a connected Mail mailbox is on the main Google account. Google
 /// revokes per app and account, so revoking the main grant would sign that
 /// mailbox out too (mail::sync::revoke_unless_shared is the other direction).
@@ -551,6 +588,43 @@ pub async fn google_accounts(
 mod tests {
     use super::{connect_plan, connect_scopes, gmail_scopes, mailbox_shares_grant, reconnect_target, save_profile, shares_grant, take_reconnect, ConnectPlan, REQUESTED_SCOPES};
     use crate::auth::google::{GoogleAuth, CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE, REVOKED_IN_TESTS, WRONG_ACCOUNT};
+
+    /// The bug: a click (sync the calendar, create an event, archive a mail)
+    /// made while Google had invalidated the token early showed the word
+    /// "UNAUTHORIZED". The call is made once more with a refreshed token; a
+    /// second refusal reads as the reconnect message.
+    #[tokio::test]
+    async fn a_401_on_a_click_is_retried_once_with_a_refreshed_token() {
+        use std::sync::Mutex;
+        let unauthorized = || Err::<String, String>("UNAUTHORIZED".to_string());
+        // What the call saw: the token of each attempt.
+        let run = |answers: Vec<Result<String, String>>, refresh: Result<String, String>| async move {
+            let (seen, answers) = (Mutex::new(Vec::new()), Mutex::new(answers.into_iter()));
+            let result = super::retry_on_401(
+                "stale".to_string(),
+                |token| {
+                    seen.lock().unwrap().push(token);
+                    let answer = answers.lock().unwrap().next().expect("no third attempt");
+                    async move { answer }
+                },
+                || async move { refresh },
+            )
+            .await;
+            (result, seen.into_inner().unwrap())
+        };
+        let fresh = || Ok("fresh".to_string());
+
+        // Google accepts the token: one call, no refresh.
+        assert_eq!(run(vec![Ok("done".into())], Err("not asked".into())).await, (Ok("done".to_string()), vec!["stale".to_string()]));
+        // A 401, then the refreshed token works.
+        assert_eq!(run(vec![unauthorized(), Ok("done".into())], fresh()).await, (Ok("done".to_string()), vec!["stale".to_string(), "fresh".to_string()]));
+        // Google refuses the refreshed token too: only a new sign-in helps.
+        assert_eq!(run(vec![unauthorized(), unauthorized()], fresh()).await.0, Err(crate::auth::google::REVOKED.to_string()));
+        // The refresh itself fails: its reason, and no second call.
+        assert_eq!(run(vec![unauthorized()], Err("offline".into())).await, (Err("offline".to_string()), vec!["stale".to_string()]));
+        // Any other failure is not retried.
+        assert_eq!(run(vec![Err("Calendar API error: 500".into())], fresh()).await, (Err("Calendar API error: 500".to_string()), vec!["stale".to_string()]));
+    }
 
     /// The Keychain message was English whatever the interface language. Its
     /// English is unchanged.
