@@ -151,12 +151,21 @@ pub(crate) fn rebuilt_router(db: &Database) -> AiRouter {
     router
 }
 
-/// Test the choice with one short request, then save it.
+/// Refuses when an AI is chosen: JARVIS's own choice of JARVIS AI never
+/// replaces one the user made while its test request ran. The caller
+/// (lib/jarvis-ai-ready.ts) shows nothing for it.
+fn none_chosen(db: &Database) -> Result<(), String> {
+    if describe(&saved_chain(db)?).is_some() { Err("ai_already_chosen".into()) } else { Ok(()) }
+}
+
+/// Test the choice with one short request, then save it. With `keep_chosen`
+/// an AI chosen by then is kept, and nothing is saved.
 #[tauri::command]
 pub async fn choose_ai(
     db: State<'_, Arc<Database>>,
     router: State<'_, Mutex<AiRouter>>,
     choice: AiChoice,
+    keep_chosen: Option<bool>,
 ) -> Result<CurrentAi, String> {
     let language = UiLanguage::read(&db);
     let entry = entry_for(&choice, language)?;
@@ -188,6 +197,7 @@ pub async fn choose_ai(
         complete::Request { system: "", user: "Reply with the single word OK.", json: false, max_tokens: 1_024, feature: crate::ai::cost::Feature::Other },
     )
     .await?;
+    if keep_chosen == Some(true) { none_chosen(&db)?; }
     save(&db, &choice, &entry)?;
     crate::ai::install_live(&router, rebuilt_router(&db))?;
     describe(&[entry]).ok_or_else(|| language.pick("The chosen AI could not be read.", "未能讀取所選 AI。"))
@@ -483,6 +493,20 @@ mod tests {
     #[test]
     fn no_chain_means_no_ai_chosen() {
         assert_eq!(describe(&[]), None);
+    }
+
+    /// The choice JARVIS makes itself after a sign-in stops at an AI the user
+    /// chose while its test request ran, and goes on when there is none.
+    #[test]
+    fn jarvis_own_choice_never_replaces_one_the_user_made() {
+        let db = crate::db::test_database();
+        assert_eq!(none_chosen(&db), Ok(()));
+        let own = choice("compatible", Some(KIMI_GLOBAL), Some("kimi-k2"));
+        save(&db, &own, &entry_for(&own).unwrap()).unwrap();
+        assert_eq!(none_chosen(&db), Err("ai_already_chosen".into()));
+        let command = include_str!("ai_choice.rs").split("pub async fn choose_ai(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let at = |part: &str| command.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at("complete::complete(") < at("none_chosen(&db)?") && at("none_chosen(&db)?") < at("save(&db, "), "asked after the test request, just before the save");
     }
 
     #[test]

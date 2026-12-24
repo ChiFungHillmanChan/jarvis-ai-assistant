@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { accountSignIn, accountSignOut, accountStatus, paymentsOpenPortal, paymentsReopenUrl, paymentsStartCheckout } from "../lib/commands";
 import type { AccountStatus, PaymentPage } from "../lib/types";
-import { NOT_SIGNED_IN, SIGN_IN_CANCELLED, accountChanged, onAccountChanged, createAccountOperationGuard, isAccountSessionChanging, onAccountSessionChange, tierKey } from "../lib/account";
+import { NOT_SIGNED_IN, SIGN_IN_CANCELLED, accountChanged, accountSignedIn, onAccountChanged, createAccountOperationGuard, isAccountSessionChanging, onAccountSessionChange, tierKey } from "../lib/account";
 import { createAccountMonitor, type PaymentState } from "../lib/account-monitor";
 import { formatPlanDate, planLine } from "../lib/paywall";
 import { proOfferState } from "../lib/plan";
@@ -111,6 +111,8 @@ export default function AccountPanel() {
   const signIn = (provider?: "google") => run("signin", async current => {
     monitor.current?.cancelPayment();
     const next = await accountSignIn(provider);
+    // Before the check: Settings may have been closed while the browser was open.
+    if (next.signed_in) accountSignedIn();
     if (!current()) return;
     setStatus(next);
     accountChanged(next);

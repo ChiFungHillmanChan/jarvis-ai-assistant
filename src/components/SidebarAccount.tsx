@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { LogIn, LogOut, Plug, Settings2 } from 'lucide-react';
 import { accountSignIn, accountSignOut, accountStatus, getSettings } from '../lib/commands';
 import type { AccountStatus } from '../lib/types';
-import { SIGN_IN_CANCELLED, accountChanged, accountLabel, onAccountChanged, onDisplayNameChanged, isAccountSessionChanging, onAccountSessionChange, tierKey } from '../lib/account';
+import { SIGN_IN_CANCELLED, accountChanged, accountLabel, accountSignedIn, onAccountChanged, onDisplayNameChanged, isAccountSessionChanging, onAccountSessionChange, tierKey } from '../lib/account';
 import { useUiLocale } from '../i18n';
 import { nameToShow } from '../lib/user-name';
 import { createAccountMonitor } from '../lib/account-monitor';
@@ -117,7 +117,7 @@ export default function SidebarAccount({ active, onNavigate }: { active: Workspa
     setAccountBusy(true);
     try {
       if (signedIn) await accountSignOut();
-      else await accountSignIn();
+      else if ((await accountSignIn()).signed_in) accountSignedIn();
     } catch (e) {
       if (String(e) !== SIGN_IN_CANCELLED) console.warn('account action failed', e);
     } finally {

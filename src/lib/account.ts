@@ -94,7 +94,25 @@ export function onAccountChanged(listener: (status?: AccountStatus) => void): ()
   return () => window.removeEventListener(ACCOUNT_EVENT, receive);
 }
 
-export type TierKey = 'tierFree' | 'tierPro' | 'tierTeam' | 'tierUnknown';
+const SIGNED_IN_EVENT = 'jarvis:account-signed-in';
+
+/**
+ * Told by the controls that only sign in (the sidebar, Settings > Account)
+ * once somebody is signed in, so that JARVIS AI is chosen for an account
+ * with no AI (JarvisAiReadyNotice). signInAndUse chooses it itself.
+ */
+export function accountSignedIn() {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new Event(SIGNED_IN_EVENT));
+}
+
+export function onAccountSignedIn(listener: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener(SIGNED_IN_EVENT, listener);
+  return () => window.removeEventListener(SIGNED_IN_EVENT, listener);
+}
+
+export type TierKey ='tierFree' | 'tierPro' | 'tierTeam' | 'tierUnknown';
 
 /** Anything the server did not clearly say reads as unknown, never as a paid plan. */
 export function tierKey(tier: string | null | undefined): TierKey {
