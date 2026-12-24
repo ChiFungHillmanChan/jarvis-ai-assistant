@@ -41,6 +41,32 @@ pub async fn start_listening(engine: State<'_, Arc<VoiceEngine>>) -> Result<Stri
     Ok("Listening...".to_string())
 }
 
+/// How a push-to-talk turn ends, on every way out of `stop_listening`: a
+/// plain return, a `?` and a panic alike. Capture goes back to rest, the
+/// status the turn put on screen is cleared, and the voice state leaves
+/// Processing or Speaking. Without it one failed step left the state there,
+/// and the voice button did nothing until the app was restarted.
+struct TurnEnd<'a, E: Fn(&str, serde_json::Value)> {
+    engine: &'a VoiceEngine,
+    emit: E,
+    /// Set once the turn holds the assistant and shows its own status. Until
+    /// then the status on screen may be another task's, and is left alone.
+    status_shown: bool,
+    /// The state to end in: Idle, or the error the user has to act on.
+    state: VoiceState,
+}
+
+impl<E: Fn(&str, serde_json::Value)> Drop for TurnEnd<'_, E> {
+    fn drop(&mut self) {
+        let _ = self.engine.audio_router.lock().map(|mut r| r.rest());
+        if self.status_shown {
+            (self.emit)("chat-voice-active", json!({"active": false}));
+            (self.emit)("chat-state", json!({"state": "idle"}));
+        }
+        self.engine.set_state_and_emit(std::mem::replace(&mut self.state, VoiceState::Idle));
+    }
+}
+
 #[tauri::command]
 pub async fn stop_listening(
     app_handle: tauri::AppHandle,
@@ -63,13 +89,17 @@ pub async fn stop_listening(
     // Immediately transition to Processing so duplicate calls are rejected
     engine.set_state_and_emit(VoiceState::Processing);
     engine.stop_mic_emitter();
-    let _ = app_handle.emit(
-        "chat-status",
-        json!({
-            "status": "Transcribing your request...",
-            "phase": "transcribing"
-        }),
-    );
+    // Declared before `end`, so released after it: the assistant is free for
+    // the next task only once this turn has cleared its status.
+    let _assistant_guard;
+    let mut end = TurnEnd {
+        engine: &engine,
+        emit: |event: &str, payload: serde_json::Value| {
+            let _ = app_handle.emit(event, payload);
+        },
+        status_shown: false,
+        state: VoiceState::Idle,
+    };
 
     let samples = {
         let mut router = engine.audio_router.lock().map_err(|e| e.to_string())?;
@@ -97,7 +127,6 @@ pub async fn stop_listening(
 
     if samples.is_empty() {
         log::warn!("PTT returned empty buffer -- audio stream may have died");
-        engine.set_state_and_emit(VoiceState::Idle);
         return Ok(String::new());
     }
 
@@ -106,7 +135,6 @@ pub async fn stop_listening(
             "Audio too short ({:.2}s), skipping transcription",
             duration_secs
         );
-        engine.set_state_and_emit(VoiceState::Idle);
         return Ok(String::new());
     }
 
@@ -114,37 +142,34 @@ pub async fn stop_listening(
         log::warn!("Audio is silence (RMS {:.6}), skipping transcription", rms);
         if rms == 0.0 && samples.len() > 16000 {
             let error = "Microphone permission denied. Grant access in System Settings > Privacy & Security > Microphone.".to_string();
-            engine.set_state_and_emit(VoiceState::Error(error.clone()));
+            end.state = VoiceState::Error(error.clone());
             let _ = app_handle.emit("voice-error", json!({"error": error}));
             return Err(error);
         }
-        engine.set_state_and_emit(VoiceState::Idle);
         return Ok(String::new());
     }
 
-    let _assistant_guard = match crate::chat_session::FOREGROUND.try_lock() {
+    _assistant_guard = match crate::chat_session::FOREGROUND.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
-            engine.set_state_and_emit(VoiceState::Idle);
             return Err("另一個助理任務進行中，請等完成後再試。".into());
         }
     };
 
     // Signal that voice initiated this AI request (frontend uses this to skip token events)
     let _ = app_handle.emit("chat-voice-active", json!({"active": true}));
+    let _ = app_handle.emit(
+        "chat-status",
+        json!({
+            "status": "Transcribing your request...",
+            "phase": "transcribing"
+        }),
+    );
+    end.status_shown = true;
 
-    let text = match engine.transcribe_command(&samples).await {
-        Ok(text) => text,
-        Err(e) => {
-            let _ = app_handle.emit("chat-voice-active", json!({"active": false}));
-            engine.set_state_and_emit(VoiceState::Idle);
-            return Err(e);
-        }
-    };
+    let text = engine.transcribe_command(&samples).await?;
 
     if text.is_empty() {
-        let _ = app_handle.emit("chat-voice-active", json!({"active": false}));
-        engine.set_state_and_emit(VoiceState::Idle);
         return Ok(String::new());
     }
 
@@ -180,12 +205,6 @@ pub async fn stop_listening(
     let response = match crate::ai::jarvis_proxy::voice_turn(router.send(messages, &db, &google_auth, &app_handle, tts_tx, Workload::Tools, Feature::Chat)).await {
         Ok(response) => response,
         Err(e) => {
-            // Always clean up on error -- return the mic to rest, reset state,
-            // signal frontend
-            let _ = engine.audio_router.lock().map(|mut r| r.rest());
-            let _ = app_handle.emit("chat-voice-active", json!({"active": false}));
-            let _ = app_handle.emit("chat-state", json!({"state": "idle"}));
-            engine.set_state_and_emit(VoiceState::Idle);
             // The toast shows a sentence, not the error card's data.
             return Err(crate::ai::failure::plain(&e, crate::ai::bedrock::UiLanguage::read(&db)));
         }
@@ -207,11 +226,7 @@ pub async fn stop_listening(
     // Finish streaming TTS -- speaks any remaining buffered text
     streaming_tts.finish().await;
 
-    // Clean up -- always restore audio and state
-    let _ = engine.audio_router.lock().map(|mut r| r.rest());
-    let _ = app_handle.emit("chat-voice-active", json!({"active": false}));
-    let _ = app_handle.emit("chat-state", json!({"state": "idle"}));
-    engine.set_state_and_emit(VoiceState::Idle);
+    // `end` restores audio and state here, as on every earlier way out
     Ok(response)
 }
 
@@ -339,4 +354,89 @@ pub struct VoiceSettings {
     pub tts_rate: u32,
     pub tts_enabled: bool,
     pub keep_recordings: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TurnEnd, VoiceEngine, VoiceState};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    /// A voice turn used to leave the state in Processing or Speaking when a
+    /// step failed with `?` (saving the request, a lock, saving the reply) or
+    /// panicked: the voice button and the shortcut then did nothing until the
+    /// app was restarted. Every way out now ends the turn the same way: the
+    /// state it should end in, and the status it showed cleared, in the order
+    /// the end of a finished turn always had.
+    #[test]
+    fn a_voice_turn_ends_idle_with_its_status_cleared_on_every_way_out() {
+        let engine = VoiceEngine::new(&Arc::new(crate::db::test_database()), None);
+        let events = Mutex::new(Vec::new());
+        let emit = |event: &str, payload: serde_json::Value| events.lock().unwrap().push((event.to_string(), payload));
+        let turn = |status_shown: bool| TurnEnd { engine: &engine, emit: &emit, status_shown, state: VoiceState::Idle };
+        let cleared = vec![("chat-voice-active".to_string(), json!({"active": false})), ("chat-state".to_string(), json!({"state": "idle"}))];
+
+        // A `?` after the reply started: the state was left in Speaking.
+        engine.set_state_and_emit(VoiceState::Speaking);
+        let failed: Result<String, String> = (|| {
+            let _end = turn(true);
+            Err("the reply could not be saved".to_string())?;
+            Ok(String::new())
+        })();
+        assert_eq!(failed, Err("the reply could not be saved".to_string()), "the reason still reaches the user");
+        assert_eq!(engine.get_state(), VoiceState::Idle);
+        assert_eq!(std::mem::take(&mut *events.lock().unwrap()), cleared);
+
+        // A panic in the turn: the release build unwinds, so the end still runs.
+        engine.set_state_and_emit(VoiceState::Processing);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _end = turn(true);
+            panic!("the turn panicked");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(engine.get_state(), VoiceState::Idle);
+        assert_eq!(std::mem::take(&mut *events.lock().unwrap()), cleared);
+
+        // A recording that ends before the turn showed a status (too short,
+        // silent, another task running) leaves the status on screen alone.
+        engine.set_state_and_emit(VoiceState::Processing);
+        drop(turn(false));
+        assert_eq!(engine.get_state(), VoiceState::Idle);
+        assert_eq!(*events.lock().unwrap(), vec![], "that status may be another task's");
+
+        // An error the user has to act on is the state the turn ends in.
+        engine.set_state_and_emit(VoiceState::Processing);
+        let mut end = turn(false);
+        end.state = VoiceState::Error("no microphone access".into());
+        drop(end);
+        assert_eq!(engine.get_state(), VoiceState::Error("no microphone access".into()));
+    }
+
+    /// The stop path as written. The command needs a running app, so what it
+    /// does in order is checked in the source, like the wake-word guard.
+    fn stop_path() -> &'static str {
+        let code = include_str!("commands.rs").split("#[cfg(test)]").next().unwrap();
+        let from = code.find("pub async fn stop_listening(").expect("stop_listening");
+        let to = code.find("pub fn stop_speaking(").expect("stop_speaking");
+        &code[from..to]
+    }
+
+    /// "Transcribing your request..." stayed under the ask bar after a
+    /// recording that ended early: it was shown on every stop and cleared only
+    /// by a turn that reached its end. It is now shown once the turn holds the
+    /// assistant and is about to transcribe, and from there every way out
+    /// clears it. A recording that is empty, too short or silent, and one
+    /// that finds another task running, never shows it, so the status of that
+    /// other task stays as it is.
+    #[test]
+    fn the_transcribing_status_is_shown_only_by_a_turn_that_clears_it() {
+        let body = stop_path();
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("the stop path has no {needle}"));
+        let status = at("\"Transcribing your request...\"");
+        assert!(at("crate::chat_session::FOREGROUND.try_lock()") < status, "shown only once this turn holds the assistant");
+        assert!(at("if rms < 0.001 {") < status, "and only for a recording that is transcribed");
+        let cleared = at("end.status_shown = true;");
+        assert!(status < cleared && cleared < at("engine.transcribe_command(&samples)"), "cleared from the first step that can fail");
+        assert!(!body.contains("engine.set_state_and_emit(VoiceState::Idle)"), "no way out resets the state by hand and so none can forget to");
+    }
 }
