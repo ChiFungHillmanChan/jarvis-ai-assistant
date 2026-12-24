@@ -349,8 +349,9 @@ export class AiProxyStack extends cdk.Stack {
     // A row that fails validation makes the proxy pause every request (effectiveConfig in lambda/ai-proxy/config.ts).
     alarm('ConfigInvalidAlarm', 'config-invalid', 'The stored AI config row failed validation: the proxy pauses every request until the row is fixed.',
       sum(counted('ConfigInvalid', event('config_invalid')), 5), 1);
-    // GET /me writes the same two trial lines, and the Payment stack counts them into these same metrics.
-    alarm('TrialRefusedAlarm', 'trial-refused', 'An automatic trial was refused: the day\'s limit is reached or the account is not eligible.',
+    // GET /me writes the same two trial lines, and the Payment stack counts them into these same metrics, so these
+    // two alarms cover both functions.
+    alarm('TrialRefusedAlarm', 'trial-refused', 'An automatic trial was refused, by the AI proxy or by GET /me: the day\'s limit is reached or the account is not eligible.',
       sum(counted('TrialRefused', event('auto_trial_refused')), 5), 1);
     alarm('TrialCreatedAlarm', 'trial-created-surge', '25 or more automatic trials were created in one hour: an early sign of trial farming.',
       sum(counted('TrialCreated', event('auto_trial_created')), 60), 25);

@@ -54,13 +54,15 @@ test('GET /me counts created trials, refused trials and its own 5xx answers from
       assert.ok(JSON.stringify(f.LogGroupName).includes(`"Fn::GetAtt":["${retentionId}","LogGroupName"]`), `${name} reads the /me log group`);
     }
     const topic = topicId(template, env);
-    for (const [suffix, metric] of [['me-trial-refused', `TrialRefused-${env}`], ['me-failed', `MeFailed-${env}`]]) {
+    for (const [suffix, metric] of [['me-failed', `MeFailed-${env}`]]) {
       const a = alarm(template, `jarvis-${env}-${suffix}`);
       assert.deepEqual([a.Namespace, a.MetricName, a.Dimensions, ...fires(a), a.AlarmActions], ['Jarvis/AiProxy', metric, undefined, ...AT(1), [{ Ref: topic }]], suffix);
       assert.ok(a.AlarmDescription, suffix);
     }
-    // Created trials are charted, and alarmed on by the AI proxy stack only.
-    assert.deepEqual(ofType(template, 'AWS::CloudWatch::Alarm').filter((a: any) => a.Properties.MetricName === `TrialCreated-${env}`), []);
+    // Trials are alarmed on by the AI proxy stack only: a second alarm here on the same metric would send every email twice.
+    for (const name of ['TrialCreated', 'TrialRefused']) {
+      assert.deepEqual(ofType(template, 'AWS::CloudWatch::Alarm').filter((a: any) => a.Properties.MetricName === `${name}-${env}`), [], name);
+    }
   }
 });
 

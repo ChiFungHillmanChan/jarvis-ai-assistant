@@ -607,11 +607,11 @@ export class PaymentStack extends cdk.Stack {
     alarm('ApiThrottledAlarm', 'api-throttled', '20 or more requests were refused by a route throttle (HTTP 429) in 5 minutes.',
       counted('ApiThrottledFilter', 'ApiThrottled', BILLING_NAMESPACE, accessLogs, '$.status', '429').metric(fiveMinutes), 20);
     // GET /me gives automatic trials as the proxy does and writes the same two log lines, so they count into the
-    // proxy's metrics; the AI proxy stack alarms on created trials. meFn.logGroup comes from the retention custom
-    // resource, so each filter is created after the log group exists.
+    // proxy's metrics. The AI proxy stack alarms on both metrics, and so on the lines counted here: a second alarm
+    // in this stack would send every email twice. meFn.logGroup comes from the retention custom resource, so each
+    // filter is created after the log group exists.
     counted('MeTrialCreatedFilter', 'TrialCreated', AI_PROXY_NAMESPACE, meFn.logGroup, '$.event', 'auto_trial_created');
-    alarm('MeTrialRefusedAlarm', 'me-trial-refused', 'An automatic trial was refused, by GET /me or by the AI proxy (both count into this metric): the day\'s limit is reached or the account is not eligible.',
-      counted('MeTrialRefusedFilter', 'TrialRefused', AI_PROXY_NAMESPACE, meFn.logGroup, '$.event', 'auto_trial_refused').metric(fiveMinutes));
+    counted('MeTrialRefusedFilter', 'TrialRefused', AI_PROXY_NAMESPACE, meFn.logGroup, '$.event', 'auto_trial_refused');
     alarm('MeFailedAlarm', 'me-failed', 'GET /me answered 5xx: the app cannot load the account of a signed-in user.',
       counted('MeFailedFilter', 'MeFailed', AI_PROXY_NAMESPACE, meFn.logGroup, '$.event', 'me_failed').metric(fiveMinutes));
 
