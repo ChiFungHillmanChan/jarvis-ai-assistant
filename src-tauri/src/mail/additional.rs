@@ -191,7 +191,7 @@ pub async fn sync_calendars(db: &Database, time_min: &str, time_max: &str) -> Re
         match fetched {
             Ok(fetched) => {
                 count += fetched.events.len();
-                calendar::save_to_db(db, &fetched, time_min, time_max, &account.id)?;
+                calendar::save_to_db(db, &fetched, time_min, time_max, &account.id).map_err(|e| super::in_ui_language(db, e))?;
             }
             Err(e) => problems.push(format!("{}{}{}", account.email, super::say(db, ": ", "："), e)),
         }

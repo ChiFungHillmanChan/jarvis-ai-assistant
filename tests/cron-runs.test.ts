@@ -75,6 +75,22 @@ test('the fixed sentences of the scheduler are shown in the interface language',
   assert.equal(schedulerText('', zh), '');
 });
 
+test('a calendar run that skipped the main account and synced others reads in the interface language, with what was synced first', () => {
+  const record = 'Synced 3 events from other accounts; main account skipped: Calendar not allowed';
+  assert.equal(schedulerText(record, zh), '已從其他帳戶同步 3 項活動。主帳戶已略過：尚未允許存取日曆。');
+  assert.equal(schedulerText(record, en), record);
+  assert.equal(schedulerText('Synced 12 events from other accounts; main account skipped: not authenticated', zh), '已從其他帳戶同步 12 項活動。主帳戶已略過：未登入 Google。');
+  // An account that failed follows, in the words of the run.
+  assert.equal(schedulerText(`${record}; work@example.com：未能連接`, zh), '已從其他帳戶同步 3 項活動。主帳戶已略過：尚未允許存取日曆。work@example.com：未能連接');
+  assert.equal(schedulerText('Skipped: Calendar not allowed; work@example.com：未能連接', zh), '已略過：尚未允許存取日曆。work@example.com：未能連接');
+  // A reason it does not know is not guessed at.
+  const other = 'Synced 3 events from other accounts; main account skipped: something new';
+  assert.equal(schedulerText(other, zh), other);
+
+  const jobs = readFileSync(new URL('../src-tauri/src/scheduler/jobs.rs', import.meta.url), 'utf8');
+  assert.ok(jobs.includes('"Synced {} events from other accounts; main account skipped: {}"'), 'what the job writes');
+});
+
 test('every sentence the mapping knows is one the backend still writes', () => {
   const backend = ['scheduler/engine.rs', 'scheduler/scheduled_briefing.rs', 'scheduler/jobs.rs', 'commands/cron.rs', 'plan.rs']
     .map(file => readFileSync(new URL(`../src-tauri/src/${file}`, import.meta.url), 'utf8'))

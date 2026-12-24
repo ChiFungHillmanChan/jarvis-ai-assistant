@@ -280,7 +280,7 @@ fn parse_offset(value: Option<&str>) -> Option<FixedOffset> {
 
 /// `known` are the ids offered as known_follow_ups; any other id is ignored.
 pub fn parse_luna<Tz: TimeZone>(value: &Value, subject: &str, text: &str, received: NaiveDate, local: &Tz, known: &[i64]) -> Result<LunaExtraction, String> {
-    let bad = || "OpenAI 回覆格式無效。".to_string();
+    let bad = || "AI 回覆的格式無效。".to_string();
     let category = value.get("category").and_then(Value::as_str).ok_or_else(bad)?;
     if !MAIL_CATEGORIES.contains(&category) {
         return Err(bad());

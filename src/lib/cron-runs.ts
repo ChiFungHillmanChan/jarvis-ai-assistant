@@ -94,7 +94,12 @@ const SCHEDULER_TEXT: Record<string, string> = {
 const SCHEDULER_TEXT_WITH_DETAIL: Record<string, string> = {
   "Briefing shown from what is saved on this Mac; the AI summary failed: ": "已根據此 Mac 上儲存的資料顯示簡報；未能取得 AI 摘要：",
   "Briefing time must be HH:MM between 00:00 and 23:59, not ": "簡報時間必須是 00:00 至 23:59 之間的時間（HH:MM），不能是 ",
+  // The calendars of other accounts that did not sync follow.
+  "Skipped: Calendar not allowed; ": "已略過：尚未允許存取日曆。",
 };
+
+/** The calendar job when it skipped the main account and synced others: how many events, why, then any calendar that did not sync (calendar_sync_outcome in scheduler/jobs.rs). */
+const OTHERS_SYNCED = /^Synced (\d+) events from other accounts; main account skipped: (Calendar not allowed|not authenticated)(?:; ([^]*))?$/;
 
 /** Text from the scheduler in the interface language. Anything it does not know is shown as it came. */
 export function schedulerText(message: string, text: Text): string {
@@ -103,6 +108,8 @@ export function schedulerText(message: string, text: Text): string {
   for (const [start, chinese] of Object.entries(SCHEDULER_TEXT_WITH_DETAIL)) {
     if (message.startsWith(start)) return text(message, chinese + message.slice(start.length));
   }
+  const synced = OTHERS_SYNCED.exec(message);
+  if (synced) return text(message, `已從其他帳戶同步 ${synced[1]} 項活動。主帳戶已略過：${synced[2] === "Calendar not allowed" ? "尚未允許存取日曆" : "未登入 Google"}。${synced[3] ?? ""}`);
   return message;
 }
 

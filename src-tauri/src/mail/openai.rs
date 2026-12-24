@@ -159,7 +159,7 @@ async fn request(
                     match content {
                         OutputContent::Text { text: part } => text.push_str(&part),
                         OutputContent::Refusal => {
-                            return Err("OpenAI 未能提供呢次分析，請調整資料或者重試。".into());
+                            return Err("OpenAI 未能提供這次分析，請調整資料或者重試。".into());
                         }
                         OutputContent::Unsupported => {
                             return Err("OpenAI 回覆格式無效，請重試。".into());

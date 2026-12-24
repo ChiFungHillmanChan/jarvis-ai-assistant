@@ -7,7 +7,7 @@ import { useTauriCommand } from "../hooks/useTauriCommand";
 import type { CalendarEventView, Task } from "../lib/types";
 import { listen } from "@tauri-apps/api/event";
 import { createEvent, getTasks, googleAccounts, googleCancelConnect, googleConnect, syncCalendar, type GoogleAccounts } from "../lib/commands";
-import { GOOGLE_REVOKED, isGoogleRevoked } from "../lib/google-reconnect";
+import { GOOGLE_REVOKED, isGoogleRevoked, reconnectErrorText } from "../lib/google-reconnect";
 import { googleSignInError } from "../lib/setup";
 import ReconnectGoogle from "../components/ReconnectGoogle";
 import GoogleConnectSteps from "../components/GoogleConnectSteps";
@@ -18,7 +18,7 @@ import { useUiLocale } from "../i18n";
 import { addDays, dayKey, dayStart, eventsWhileLoading, stepAnchor, toEntries, todaySummary, viewRange, type CalendarEntry, type CalendarView } from "../lib/calendar-layout";
 import TimeGrid from "../components/calendar/TimeGrid";
 import MonthGrid from "../components/calendar/MonthGrid";
-import TodayPanel from "../components/calendar/TodayPanel";
+import TodayPanel, { DueSection } from "../components/calendar/TodayPanel";
 
 // get_events matches on start date, so reach back far enough to catch
 // multi-day events that began before the visible range.
@@ -100,7 +100,7 @@ export default function CalendarPage() {
   const main = google?.main;
   // New events go to the main account's calendar; a Mail mailbox's calendar is read-only.
   const mainCalendar = main?.state === "reconnect" || (main?.state === "connected" && main.calendar);
-  const othersCalendar = !!google?.others.some(account => account.connected && account.calendar);
+  const othersCalendar = !!main?.mailbox_calendar || !!google?.others.some(account => account.connected && account.calendar);
   const hasCalendar = mainCalendar || othersCalendar;
   // Read when a fetch ends: an account may have been connected while it ran.
   const others = useRef(othersCalendar); others.current = othersCalendar;
@@ -167,7 +167,8 @@ export default function CalendarPage() {
     catch (error) {
       // Cancelling a sign-in the user abandoned is not a failure.
       if (connectCancelled.current) setNotice(text("Google sign-in cancelled.", "已取消 Google 登入。"));
-      else setActionError(googleSignInError(error, text));
+      // A reconnect that ended on another account changed nothing; say which account it is for.
+      else setActionError(reconnectErrorText(error, main?.email ?? "", text) ?? googleSignInError(error, text));
     }
     finally { await readGoogle(); setConnecting(false); }
   }
@@ -201,6 +202,8 @@ export default function CalendarPage() {
   const stale = hasCalendar && [rangeKey, todayKey].some(key => fetched.current.get(key)?.ok === false)
     ? text("JARVIS could not get everything from Google Calendar just now. This is the copy saved on this Mac, and it may be incomplete. Choose Sync calendar to try again.", "JARVIS 暫時未能從 Google 日曆取得全部資料。現時顯示的是儲存在此 Mac 的副本，內容可能不完整。請按「同步日曆」重試。")
     : null;
+  // What is due comes from this Mac, not from Google: it stays while a notice about Google stands in for Today.
+  const due = selection !== "new" && summary.due.length > 0 && <DueSection due={summary.due} text={text} onSelectMail={id => setSelection(`mail-${id}`)} />;
   const panel = selectedMail ? <>
     <div className="tool-panel__heading"><h2>{text("From your email", "來自郵件")}</h2>{backToToday}</div>
     <div className="cal-panel__body">
@@ -217,7 +220,8 @@ export default function CalendarPage() {
     <div className="tool-panel__heading"><h2>{text("Connect Google Calendar", "連接 Google 日曆")}</h2>{selection === "new" && backToToday}</div>
     <div className="cal-panel__body">
       <p className="tool-help">{main?.state === "connected"
-        ? text("Calendar access was not allowed, so JARVIS cannot see your calendar. Choose Allow Calendar and tick the calendar box on Google's page.", "未授權日曆，JARVIS 無法讀取你的日曆。請按「允許日曆」，並在 Google 頁面剔選日曆方格。")
+        ? hasCalendar ? text("Creating an event needs Calendar access. Choose Allow Calendar and tick the calendar box on Google's page.", "新增活動需要日曆權限。請按「允許日曆」，並在 Google 頁面剔選日曆方格。")
+          : text("Calendar access was not allowed, so JARVIS cannot see your calendar. Choose Allow Calendar and tick the calendar box on Google's page.", "未授權日曆，JARVIS 無法讀取你的日曆。請按「允許日曆」，並在 Google 頁面剔選日曆方格。")
         : selection === "new"
           ? text("Creating an event needs Google Calendar. Connect Google to continue. This sign-in does not ask for Gmail.", "新增活動需要連接 Google 日曆。請先連接 Google；這次登入不會要求 Gmail 權限。")
           : text("Google Calendar is not connected, so JARVIS has no events to show here. Connect Google to see your calendar. This sign-in does not ask for Gmail.", "尚未連接 Google 日曆，因此 JARVIS 沒有活動可在此顯示。連接 Google 後即可查看你的日曆；這次登入不會要求 Gmail 權限。")}</p>
@@ -228,6 +232,7 @@ export default function CalendarPage() {
       </div>
       {connecting && <p className="tool-help">{text("Finish in your browser. JARVIS comes back to the front when Google is done.", "請在瀏覽器完成。Google 完成後，JARVIS 會自動回到前景。")}</p>}
     </div>
+    {due}
   </> : selection === "new" ? <>
     <div className="tool-panel__heading"><h2>{text("Create personal event", "新增個人活動")}</h2>{backToToday}</div>
     <div className="cal-panel__body">
@@ -237,6 +242,7 @@ export default function CalendarPage() {
   </> : todayPending ? <>
     <div className="tool-panel__heading"><h2>{text("Today", "今日")}</h2></div>
     <div className="cal-panel__body"><p className="tool-help" role="status">{google === undefined ? text("Loading…", "載入中…") : text("Syncing your calendar with Google…", "正在與 Google 同步你的日曆…")}</p></div>
+    {due}
   </> : <TodayPanel summary={summary} now={now} loading={todays.loading && !todays.data} locale={locale} text={text} onSelect={select} onSelectMail={id => setSelection(`mail-${id}`)} />;
 
   return <main className="tool-page calendar-tool-page">

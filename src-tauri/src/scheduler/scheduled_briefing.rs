@@ -854,7 +854,7 @@ impl BriefingHost for BriefingService {
 
     async fn notify(&self, title: &str, body: &str) {
         if let Err(e) = crate::system::control::send_notification(title, body, true).await {
-            log::warn!("Daily briefing could not post a notification: {}", e);
+            log::warn!("Daily briefing could not post a notification: {}", crate::diagnostics::error_kind(&e));
         }
     }
 

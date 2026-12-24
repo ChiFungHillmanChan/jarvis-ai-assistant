@@ -19,13 +19,25 @@ function duration(minutes: number, text: Props["text"]) {
   return text(`${hours}h ${rest}m`, `${hours} 小時 ${rest} 分鐘`);
 }
 
+/** Tasks and email follow-ups that are due. They are on this Mac, so the Calendar page also shows them without Google. */
+export function DueSection({ due, text, onSelectMail }: { due: DueItem[] } & Pick<Props, "text" | "onSelectMail">) {
+  const dueLabel = (item: DueItem) => item.overdueDays > 0
+    ? text(item.overdueDays === 1 ? "Overdue 1 day" : `Overdue ${item.overdueDays} days`, `已逾期 ${item.overdueDays} 天`)
+    : item.time ? text(`Due by ${item.time}`, `${item.time} 前到期`) : text("Due today", "今天到期");
+  return <section className="cal-today__section">
+    <h3>{text("Due", "到期事項")}</h3>
+    {due.length ? <ul>{due.map(item => <li key={`${item.source}-${item.id}`}>
+      {item.source === "mail"
+        ? <button className="cal-today__row cal-today__row--mail" onClick={() => onSelectMail(item.id)}><span>{item.title}</span><small className={item.overdueDays ? "is-overdue" : undefined}>{text("Email", "郵件")} · {dueLabel(item)}</small></button>
+        : <div className="cal-today__row"><span>{item.title}</span><small className={item.overdueDays ? "is-overdue" : undefined}>{text("Task", "工作")} · {dueLabel(item)}</small></div>}
+    </li>)}</ul> : <p className="cal-today__empty">{text("Nothing due today.", "今天沒有到期事項。")}</p>}
+  </section>;
+}
+
 /** Facts about today, worked out in code: agenda, now/next, free working time, and what is due. */
 export default function TodayPanel({ summary, now, loading, locale, text, onSelect, onSelectMail }: Props) {
   const { entries, current, next, free, due } = summary;
   const minutesTo = (value: Date) => Math.max(1, Math.round((value.getTime() - now.getTime()) / 60_000));
-  const dueLabel = (item: DueItem) => item.overdueDays > 0
-    ? text(item.overdueDays === 1 ? "Overdue 1 day" : `Overdue ${item.overdueDays} days`, `已逾期 ${item.overdueDays} 天`)
-    : item.time ? text(`Due by ${item.time}`, `${item.time} 前到期`) : text("Due today", "今天到期");
   const workStart = new Date(2000, 0, 1, WORKDAY_START_HOUR).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
   const workEnd = new Date(2000, 0, 1, WORKDAY_END_HOUR).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
 
@@ -52,13 +64,6 @@ export default function TodayPanel({ summary, now, loading, locale, text, onSele
       </li>)}</ul> : <p className="cal-today__empty">{text(`No free block of 30 minutes or more left between ${workStart} and ${workEnd}.`, `${workStart} 至 ${workEnd} 之間已沒有 30 分鐘或以上的空檔。`)}</p>}
     </section>
 
-    <section className="cal-today__section">
-      <h3>{text("Due", "到期事項")}</h3>
-      {due.length ? <ul>{due.map(item => <li key={`${item.source}-${item.id}`}>
-        {item.source === "mail"
-          ? <button className="cal-today__row cal-today__row--mail" onClick={() => onSelectMail(item.id)}><span>{item.title}</span><small className={item.overdueDays ? "is-overdue" : undefined}>{text("Email", "郵件")} · {dueLabel(item)}</small></button>
-          : <div className="cal-today__row"><span>{item.title}</span><small className={item.overdueDays ? "is-overdue" : undefined}>{text("Task", "工作")} · {dueLabel(item)}</small></div>}
-      </li>)}</ul> : <p className="cal-today__empty">{text("Nothing due today.", "今天沒有到期事項。")}</p>}
-    </section>
+    <DueSection due={due} text={text} onSelectMail={onSelectMail} />
   </div>;
 }

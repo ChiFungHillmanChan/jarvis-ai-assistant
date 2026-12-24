@@ -538,6 +538,10 @@ pub struct MainGoogleAccount {
     gmail: bool,
     /// Whether Google granted Calendar; Settings asks to allow it when not.
     calendar: bool,
+    /// Whether, without that grant, this account's own Mail mailbox supplies
+    /// its calendar (mail::additional::accounts). That mailbox is not among
+    /// `others`, so the Calendar page could not tell.
+    mailbox_calendar: bool,
 }
 
 /// The main account and the additional ones, for Settings > Google.
@@ -554,24 +558,33 @@ pub async fn google_accounts(
     auth: State<'_, Arc<GoogleAuth>>,
     db: State<'_, Arc<Database>>,
 ) -> Result<GoogleAccounts, String> {
-    let state = main_state(&auth).await;
+    read_accounts(&auth, &db).await
+}
+
+async fn read_accounts(auth: &GoogleAuth, db: &Database) -> Result<GoogleAccounts, String> {
+    let state = main_state(auth).await;
     if state == "connected" && auth.gmail_granted() {
         if let Ok(token) = auth.ensure_access_token().await {
-            additional::remember_main_email(&db, &token).await;
+            additional::remember_main_email(db, &token).await;
         }
     }
-    let email = if state == "not_connected" { None } else { additional::main_email(&db) };
+    let email = if state == "not_connected" { None } else { additional::main_email(db) };
     let name = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row("SELECT value FROM user_preferences WHERE key = 'user_name'", [], |r| r.get::<_, String>(0))
             .ok()
             .filter(|name| !name.trim().is_empty())
     };
-    let mut others: Vec<MailAccount> = store::list_accounts(&db)?
+    let mut others: Vec<MailAccount> = store::list_accounts(db)?
         .into_iter()
         .filter(|a| email.as_deref().is_none_or(|main| !main.eq_ignore_ascii_case(&a.email)))
         .collect();
-    additional::mark_extra(&db, &mut others)?;
+    additional::mark_extra(db, &mut others)?;
+    // `accounts` holds the main account's mailbox only while the main
+    // connection cannot read Calendar itself.
+    let mailbox_calendar = additional::accounts(db, additional::Reads::Calendar)?
+        .iter()
+        .any(|a| a.calendar && email.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(&a.email)));
     Ok(GoogleAccounts {
         main: MainGoogleAccount {
             state,
@@ -579,6 +592,7 @@ pub async fn google_accounts(
             email,
             gmail: state != "not_connected" && auth.gmail_granted(),
             calendar: state != "not_connected" && auth.calendar_granted(),
+            mailbox_calendar,
         },
         others,
     })
@@ -679,6 +693,42 @@ mod tests {
         crate::mail::store::upsert_account(&db, "me", "me@example.com", true).unwrap();
         assert!(mailbox_shares_grant(&calendar_only, &db).await, "the main account's own mailbox: keep");
         assert_eq!(crate::util::display_name(&db), "Alex");
+    }
+
+    /// The bug: Calendar was left unticked for the main account, its own Mail
+    /// mailbox supplied the calendar, and the Calendar page, told of neither,
+    /// said it could not read the calendar whose events it was showing.
+    #[tokio::test]
+    async fn the_accounts_say_when_the_main_accounts_own_mailbox_supplies_the_calendar() {
+        const PROFILE: &str = "https://www.googleapis.com/auth/userinfo.profile";
+        let db = crate::db::test_database();
+        save_profile(&db, &serde_json::json!({"given_name": "Alex", "email": "me@example.com"})).unwrap();
+        crate::mail::store::upsert_account(&db, "m", "Me@Example.com", true).unwrap();
+        crate::mail::store::upsert_account(&db, "w", "work@example.com", true).unwrap();
+        let answer = |scopes: &'static [&'static str]| {
+            // As a sign-in records what Google granted.
+            db.conn.lock().unwrap().execute(
+                "INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('google_granted_scopes', ?1)",
+                [scopes.join(" ")],
+            ).unwrap();
+            let db = &db;
+            async move { serde_json::to_value(super::read_accounts(&GoogleAuth::signed_in_for_tests(scopes), db).await.unwrap()).unwrap() }
+        };
+
+        let main = &answer(&[PROFILE]).await["main"];
+        assert_eq!((&main["calendar"], &main["mailbox_calendar"]), (&false.into(), &false.into()), "that mailbox has no Calendar permission either");
+
+        crate::mail::store::set_calendar(&db, "w", true).unwrap();
+        assert_eq!(answer(&[PROFILE]).await["main"]["mailbox_calendar"], false, "another account's calendar is not this account's");
+
+        crate::mail::store::set_calendar(&db, "m", true).unwrap();
+        let accounts = answer(&[PROFILE]).await;
+        assert_eq!((&accounts["main"]["calendar"], &accounts["main"]["mailbox_calendar"]), (&false.into(), &true.into()));
+        let others: Vec<&str> = accounts["others"].as_array().unwrap().iter().map(|a| a["email"].as_str().unwrap()).collect();
+        assert_eq!(others, ["work@example.com"], "who is listed does not change");
+
+        let main = &answer(&[PROFILE, CALENDAR_EVENTS_SCOPE]).await["main"];
+        assert_eq!((&main["calendar"], &main["mailbox_calendar"]), (&true.into(), &false.into()), "the main connection reads it itself");
     }
 
     /// Disconnecting the Assistant's Google used to revoke the grant a Mail
@@ -806,6 +856,25 @@ mod tests {
         assert_eq!(reconnect_target(&ConnectPlan::Reuse, false, record()), None, "a live grant is not reconnected");
         assert_eq!(reconnect_target(&ConnectPlan::Relink, false, record()), None, "Switch account may choose any account");
         assert_eq!(reconnect_target(&ConnectPlan::Fresh, false, record()), None, "a first connect may choose any account");
+    }
+
+    /// The bug: Reconnect answered "Already connected" for up to an hour after
+    /// Google withdrew the connection, because the cached token's hour was not
+    /// over. It must sign the main account in again, and Settings must offer
+    /// the same.
+    #[tokio::test]
+    async fn reconnect_signs_in_again_although_the_refused_token_had_time_left() {
+        let auth = GoogleAuth::signed_in_for_tests(&[CALENDAR_EVENTS_SCOPE]);
+        assert_eq!(super::main_state(&auth).await, "connected");
+        auth.refuse_for_tests();
+
+        // As `google_connect(false)` decides.
+        let plan = connect_plan(auth.is_linked(), false);
+        assert_eq!(plan, ConnectPlan::Reuse);
+        let dead = auth.ensure_access_token().await.is_err();
+        assert!(dead, "a live grant would be answered with ALREADY_CONNECTED");
+        assert_eq!(reconnect_target(&plan, dead, Some("me@example.com".to_string())).as_deref(), Some("me@example.com"));
+        assert_eq!(super::main_state(&auth).await, "reconnect");
     }
 
     /// Another account chosen in the browser must not become the main

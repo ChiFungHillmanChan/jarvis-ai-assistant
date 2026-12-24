@@ -7,7 +7,7 @@ import { createElement, useEffect, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import type { MailAccount, MailItem, MailTriageStatus } from '../src/lib/mail.ts';
-import type { CalendarEventView } from '../src/lib/types.ts';
+import type { CalendarEventView, Task } from '../src/lib/types.ts';
 import { dayKey } from '../src/lib/calendar-layout.ts';
 import { GOOGLE_REVOKED } from '../src/lib/google-reconnect.ts';
 
@@ -457,6 +457,21 @@ test('the not-connected Calendar page is in written Chinese when the interface i
   }
 });
 
+test('choosing another Google account on the Calendar page is explained in the interface language, naming the account', async () => {
+  const page = calendar({ google_accounts: withoutCalendar(), get_settings: { values: { ui_locale: 'zh-HK' } } });
+  try {
+    await until(() => page.canClick('允許日曆'), 'the sign-in, in Chinese');
+    page.click('允許日曆');
+    await until(() => sent('google_connect').length === 1, 'the sign-in starts');
+    sent('google_connect')[0].reject('Another Google account was chosen');
+    await until(() => page.said('alert').includes('所選的並非 me@example.com，因此未有重新連接'), 'which account to choose, in Chinese');
+    assert.doesNotMatch(page.said('alert'), /Another Google account|Google 登入出現問題/);
+  } finally {
+    void setUiLocale('en');
+    page.close();
+  }
+});
+
 test('connecting Google on the Calendar page fetches the days on screen, and only then states what the calendar holds', async () => {
   const page = calendar({ google_accounts: google('not_connected') });
   await until(() => page.canClick('Connect Google'), 'not connected');
@@ -508,6 +523,42 @@ test("a Mail mailbox's calendar is a calendar to show, and New event asks for Go
   assert.ok(page.text().includes('Creating an event needs Google Calendar.'));
   assert.ok(!page.has('Create personal event'));
   page.close();
+});
+
+/** Google connected with the Calendar box left unticked; `mailbox_calendar`: that account's own Mail mailbox supplies its calendar. */
+const withoutCalendar = (others: MailAccount[] = [], mailbox_calendar = false) => {
+  const connected = google('connected', others);
+  return { ...connected, main: { ...connected.main, calendar: false, mailbox_calendar } };
+};
+
+test("with Calendar not allowed for the main account, a sync of the other account's calendar is complete", async () => {
+  // The backend no longer lists the main account's missing permission as a problem (commands/calendar.rs, sync_main).
+  const page = calendar({ google_accounts: withoutCalendar([box()]), sync_calendar: 'Synced 0 events' });
+  await until(() => page.text().includes('Synced with Google at'), 'the fetch is stated with its time');
+  assert.ok(!page.text().includes('JARVIS could not get everything'));
+  page.click('Sync calendar');
+  await until(() => page.said('status').includes('Calendar synced.'), 'and Sync calendar ends in synced');
+  page.close();
+});
+
+test("a calendar read through the main account's own mailbox can be synced, and the page does not say it cannot see it", async () => {
+  const page = calendar({ google_accounts: withoutCalendar([], true), sync_calendar: 'Synced 0 events' });
+  await until(() => sent('sync_calendar').length === 1 && page.text().includes('Synced with Google at'), 'the days on screen are fetched');
+  assert.ok(page.canClick('Sync calendar'), 'Sync calendar can be pressed');
+  const CANNOT_SEE = 'so JARVIS cannot see your calendar';
+  assert.ok(!page.text().includes(CANNOT_SEE) && !page.has('Allow Calendar'), 'the events are on screen');
+  assert.ok(page.text().includes('No events today.'), 'Today states what the calendar holds');
+  // That mailbox is read-only: a new event still needs the permission, and that is what is said.
+  page.click('New event');
+  await until(() => page.canClick('Allow Calendar'), 'the permission is asked for');
+  assert.ok(!page.text().includes(CANNOT_SEE), 'still not true');
+  assert.ok(page.text().includes('Creating an event needs Calendar access.'));
+  page.close();
+
+  // When that mailbox could not sync, the page says so as for any other account.
+  const failed = calendar({ google_accounts: withoutCalendar([], true), sync_calendar: 'Synced 0 events (me@example.com: offline)' });
+  await until(() => failed.said('status').includes('JARVIS could not get everything from Google Calendar just now'), 'said, with what to do');
+  failed.close();
 });
 
 test('when its own fetch fails the Calendar page says the saved copy may be incomplete, and offers Reconnect when Google refused the account', async () => {
@@ -578,6 +629,36 @@ test('the sync summary the Calendar page reads still ends with the accounts that
   const rust = readFileSync(new URL('../src-tauri/src/commands/calendar.rs', import.meta.url), 'utf8');
   assert.ok(rust.includes('let mut summary = format!("Synced {} events", main + others);'));
   assert.ok(rust.includes('summary.push_str(&format!(" ({})", problems.join(" ")));'));
+});
+
+test('what is due today stays on the Calendar page without Google Calendar, and while the first sync runs', async () => {
+  const task = (over: Partial<Task>): Task => ({ id: 1, title: 'Renew the domain', description: null, deadline: today, priority: 0, status: 'pending', source: 'manual', created_at: null, ...over });
+  const due = {
+    get_tasks: [task({}), task({ id: 2, title: 'Send the invoice', deadline: dayKey(new Date(Date.now() - 2 * 86_400_000)) }), task({ id: 3, title: 'Next year', deadline: '2099-01-01' })],
+    mail_list_items: [{ ...reply, due_date: today, due_time: '17:00' }],
+  };
+  const page = calendar({ ...due, google_accounts: google('not_connected') });
+  await until(() => page.text().includes('Renew the domain'), 'a task due today is on the page');
+  assert.ok(page.canClick('Connect Google') && page.text().includes('Google Calendar is not connected'), 'under the notice, not in place of it');
+  assert.ok(page.text().includes('Task · Due today') && page.text().includes('Send the invoiceTask · Overdue 2 days'));
+  assert.ok(!page.text().includes('Next year'), 'only what is due');
+  for (const fact of EMPTY_FACTS) assert.ok(!page.text().includes(fact), fact);
+  // A mail follow-up opens from here as it does from Today.
+  page.click('Reply to Dana about the venueEmail · Due by 17:00');
+  await until(() => page.text().includes('From your email'), 'the follow-up opens');
+  page.click('Back to today');
+  await until(() => page.text().includes('Renew the domain'), 'and the list is back');
+  page.close();
+
+  const syncing = calendar({ ...due, google_accounts: google('connected') });
+  await until(() => syncing.text().includes('Syncing your calendar with Google…'), 'the first sync runs');
+  assert.ok(syncing.text().includes('Renew the domain') && syncing.text().includes('Reply to Dana about the venue'), 'what is due does not wait for it');
+  sent('sync_calendar')[0].resolve('Synced 0 events');
+  await until(() => syncing.text().includes('No events today.'), 'then Today itself');
+  assert.equal(syncing.text().split('Renew the domain').length, 2, 'which lists it once');
+  syncing.click('Reply to Dana about the venueEmail · Due by 17:00');
+  await until(() => syncing.text().includes('From your email'), 'and opens a follow-up the same way');
+  syncing.close();
 });
 
 // Last: useTauriCommand keeps answers for 30 seconds across pages, so only this test puts an event on screen.
