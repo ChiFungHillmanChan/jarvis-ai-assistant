@@ -59,6 +59,11 @@ test('the fixed sentences of the scheduler are shown in the interface language',
   assert.equal(schedulerText('Briefing shown; AI summary added', zh), '已顯示簡報，並已加入 AI 摘要。');
   assert.equal(schedulerText('Already shown today', zh), '今天已顯示過簡報。');
   assert.equal(schedulerText('Not shown: this briefing was for an earlier day', zh), '沒有顯示：這次簡報屬於較早的日子。');
+  // The calendar job standing down while Calendar is not allowed for the main account.
+  assert.equal(schedulerText('Skipped: Calendar not allowed', zh), '已略過：尚未允許存取日曆。');
+  // A run the scheduler stopped: at its time limit, or on a panic in the job.
+  assert.equal(schedulerText('Stopped: this run took too long and was ended. It runs again at its next scheduled time.', zh), '已停止：這次執行需時過長而被終止，下次排程時間會再執行。');
+  assert.equal(schedulerText('Stopped: this run ended on an internal error. It runs again at its next scheduled time.', zh), '已停止：這次執行因內部錯誤而中止，下次排程時間會再執行。');
   // A sentence with a detail of its own keeps the detail.
   assert.equal(
     schedulerText('Briefing shown from what is saved on this Mac; the AI summary failed: No AI provider is set up', zh),

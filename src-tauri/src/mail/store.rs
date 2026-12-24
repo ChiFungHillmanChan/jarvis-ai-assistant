@@ -665,6 +665,31 @@ fn sender_domain(sender: &str) -> String {
     address.rsplit_once('@').map(|(_, domain)| domain.trim().trim_matches('"').to_lowercase()).unwrap_or_default()
 }
 
+/// Mailbox providers anyone can sign up to. Two senders on one of these share
+/// the domain and nothing else.
+const FREE_MAIL_DOMAINS: &[&str] = &[
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "hotmail.co.uk", "live.com", "msn.com",
+    "yahoo.com", "yahoo.com.hk", "yahoo.co.uk", "icloud.com", "me.com", "mac.com", "aol.com",
+    "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com", "yandex.com",
+    "qq.com", "foxmail.com", "163.com", "126.com", "sina.com", "netvigator.com",
+];
+
+/// Who counts as the same sender for duplicate checks: the organisation's
+/// domain, so a booking and its confirmation from two addresses merge, but the
+/// whole address on a free mail domain, where a domain is not one sender.
+fn sender_key(sender: &str) -> String {
+    let domain = sender_domain(sender);
+    if !FREE_MAIL_DOMAINS.contains(&domain.as_str()) {
+        return domain;
+    }
+    let address = sender
+        .rsplit_once('<')
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .map(|(address, _)| address)
+        .unwrap_or(sender);
+    address.trim().trim_matches('"').to_lowercase()
+}
+
 /// An open follow-up from another email by the same sender, shown to the
 /// extractor so it can tell a repeat or a correction from something new.
 #[derive(Debug, Clone, PartialEq)]
@@ -782,7 +807,7 @@ pub fn save_triage(
         rows
     };
     let same_slot = |a: &NewItem, date: &Option<String>, event: bool| a.due_date.is_some() && &a.due_date == date && (a.kind == "event") == event;
-    let domain = sender_domain(sender);
+    let sender = sender_key(sender);
     for item in items {
         let mut links = Vec::new();
         for id in &item.same_as {
@@ -817,7 +842,7 @@ pub fn save_triage(
         }
         let replaced: Vec<i64> = if corrects_earlier { links.iter().filter(|l| !l.later && !l.same_moment(item)).map(|l| l.id).collect() } else { Vec::new() };
         let repeat = links.iter().find(|l| l.same_moment(item)).map(|l| l.id);
-        if links.is_empty() && kept.is_none() && is_same_day_duplicate(&tx, message_id, &domain, item)? {
+        if links.is_empty() && kept.is_none() && is_same_day_duplicate(&tx, message_id, &sender, item)? {
             continue;
         }
         let id = match kept.or(repeat) {
@@ -838,10 +863,10 @@ pub fn save_triage(
 /// A booking and its confirmation arrive as two emails from the same sender
 /// for the same moment; keep one follow-up. Untimed items only merge when
 /// kind and title also match, so two different things due the same day from
-/// one organisation both survive.
-fn is_same_day_duplicate(conn: &Connection, message_id: i64, domain: &str, item: &NewItem) -> Result<bool, String> {
+/// one organisation both survive. `sender` is a `sender_key`.
+fn is_same_day_duplicate(conn: &Connection, message_id: i64, sender: &str, item: &NewItem) -> Result<bool, String> {
     let Some(due_date) = item.due_date.as_deref() else { return Ok(false) };
-    if domain.is_empty() {
+    if sender.is_empty() {
         return Ok(false);
     }
     let mut stmt = conn.prepare("SELECT i.kind,i.title,i.due_time,m.sender FROM mail_items i JOIN mail_messages m ON m.id=i.message_id WHERE i.message_id!=?1 AND i.due_date=?2 AND i.status!='dismissed'").map_err(err)?;
@@ -851,7 +876,7 @@ fn is_same_day_duplicate(conn: &Connection, message_id: i64, domain: &str, item:
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
     Ok(candidates.iter().any(|(kind, title, due_time, other)| {
-        sender_domain(other) == domain
+        sender_key(other) == sender
             && match (&item.due_time, due_time) {
                 (Some(a), Some(b)) => a == b,
                 (None, None) => kind == &item.kind && title.trim() == item.title.trim(),
@@ -1030,6 +1055,29 @@ mod tests {
         save_triage(&db, 5, "Ideation <b@hkstp.org>", &triage, None,false, &[report, session]).unwrap();
         assert_eq!(list_items(&db, Some(5), true).unwrap().len(), 1, "the repeated session merges, the report stays");
         assert_eq!(sender_domain("\"alice@corp.com\" <alice@corp.com>"), "corp.com");
+    }
+
+    /// Two friends on gmail.com share a domain and nothing else. Each one's
+    /// follow-up at the same hour is kept: dropping the second as a duplicate
+    /// of the first was a missed commitment with nothing to say so. The same
+    /// person writing twice still merges.
+    #[test]
+    fn different_people_on_a_free_mail_domain_keep_their_own_follow_ups() {
+        let db = crate::db::test_database();
+        upsert_account(&db, "a", "me@example.com", true).unwrap();
+        db.conn.lock().unwrap().execute_batch("INSERT INTO mail_messages(id,account_id,provider_id,sender,received_at) VALUES
+            (1,'a','p1','Friend A <a.friend@gmail.com>','2026-09-20T10:00:00Z'),
+            (2,'a','p2','Friend B <b.friend@Gmail.com>','2026-09-20T10:05:00Z'),
+            (3,'a','p3','\"a.friend@gmail.com\" <A.Friend@gmail.com>','2026-09-20T10:10:00Z');").unwrap();
+        let triage = MailTriage { category: "schedule".into(), category_confidence: 0.9, needs_reply: 0.0, action_required: 0.2, has_date: 0.9, importance: 1.6, sent_by_owner: false, attention: true, summary: None, decided_by: "ai".into() };
+        let coffee = NewItem { kind: "event".into(), title: "Coffee".into(), due_date: Some("2026-10-02".into()), due_time: Some("15:00".into()), end_time: None, location: None, evidence: String::new(), evidence_verified: true, same_as: vec![] };
+        let call = NewItem { title: "Call".into(), ..coffee.clone() };
+        save_triage(&db, 1, "Friend A <a.friend@gmail.com>", &triage, None, false, &[coffee.clone()]).unwrap();
+        save_triage(&db, 2, "Friend B <b.friend@Gmail.com>", &triage, None, false, &[call]).unwrap();
+        assert_eq!(list_items(&db, None, false).unwrap().len(), 2, "two people, two follow-ups");
+        save_triage(&db, 3, "\"a.friend@gmail.com\" <A.Friend@gmail.com>", &triage, None, false, &[coffee]).unwrap();
+        assert_eq!(list_items(&db, None, false).unwrap().len(), 2, "the same person again is still a repeat");
+        assert_eq!(sender_key("Airbnb <Express@Airbnb.com>"), "airbnb.com", "an organisation is one sender whatever the address");
     }
 
     const AWS: &str = "AWS Startups Hong Kong <aws-startups-hk@amazon.com>";
