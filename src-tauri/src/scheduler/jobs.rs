@@ -279,11 +279,24 @@ fn waits_for_an_encrypted_database(action_type: &str) -> bool {
     matches!(action_type, "email_sync" | "mail_workspace_sync" | "calendar_sync") && crate::db::stored_unencrypted()
 }
 
+/// What the calendar job reports for the main account while it is linked
+/// with the Calendar box on Google's page left unticked: a completed run, not
+/// Google's refusal as a failed run on every tick.
+const CALENDAR_NOT_ALLOWED_SKIP: &str = "Skipped: Calendar not allowed";
+
 async fn sync_main_calendar(db: &Arc<Database>, auth: &Arc<GoogleAuth>, time_min: &str, time_max: &str) -> Result<String, String> {
     use calendar::MAIN_ACCOUNT;
     let Some(token) = main_token(auth).await? else {
         return Ok("Skipped: not authenticated".to_string());
     };
+    if !auth.calendar_granted() {
+        // Said once per launch: the job stands down every five minutes.
+        static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::info!("[calendar] the main Google account is linked without the Calendar permission; its calendar is not synced until Calendar is allowed");
+        }
+        return Ok(CALENDAR_NOT_ALLOWED_SKIP.to_string());
+    }
     // Before the additional calendars sync, so a mailbox on the main account
     // is not read a second time.
     crate::mail::additional::remember_main_email(db, &token).await;
@@ -910,6 +923,21 @@ mod tests {
         let calendar_only = Arc::new(GoogleAuth::signed_in_for_tests(&["https://www.googleapis.com/auth/calendar.events"]));
         assert_eq!(run_email_sync(&db, &calendar_only).await, Ok(GMAIL_NOT_CONNECTED_SKIP.to_string()));
         assert_eq!(run_auto_archive(&db, &calendar_only).await, Ok(GMAIL_NOT_CONNECTED_SKIP.to_string()));
+    }
+
+    /// Google's consent screen lists Calendar as a box that starts unticked,
+    /// so an account linked with only its name and address is a supported
+    /// state. The calendar job skips it as a completed run: no Calendar call
+    /// for Google to refuse, and no failed run every five minutes.
+    #[tokio::test]
+    async fn the_calendar_job_skips_quietly_without_the_calendar_grant() {
+        let db = Arc::new(crate::db::test_database());
+        let no_calendar = Arc::new(GoogleAuth::signed_in_for_tests(&[
+            "https://www.googleapis.com/auth/userinfo.profile",
+            "https://www.googleapis.com/auth/userinfo.email",
+        ]));
+        let skipped = sync_main_calendar(&db, &no_calendar, "2026-12-24T00:00:00Z", "2026-12-31T00:00:00Z").await;
+        assert_eq!(skipped, Ok(CALENDAR_NOT_ALLOWED_SKIP.to_string()));
     }
 
     /// While the database is not encrypted the jobs that save Gmail or

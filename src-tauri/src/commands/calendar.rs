@@ -92,6 +92,33 @@ pub fn get_events(db: State<Arc<Database>>, days: Option<i32>, date_from: Option
     Ok(events)
 }
 
+/// What a manual sync says while the main account is linked with the
+/// Calendar box on Google's page left unticked, in place of Google's 403.
+fn calendar_not_allowed(language: crate::ai::bedrock::UiLanguage) -> String {
+    language.pick(
+        "Calendar access was not allowed, so JARVIS cannot sync your calendar. Open Settings, Connections, choose Allow Calendar, then tick \"View and edit events on all your calendars\" on Google's page.",
+        "未授權日曆，JARVIS 無法同步你的日曆。請開啟「設定」的「連接」，按「允許日曆」，並在 Google 頁面剔選日曆權限（View and edit events on all your calendars）。",
+    )
+}
+
+/// The main account's part of a manual sync: the number of events stored, or
+/// None when no main account is linked.
+async fn sync_main(db: &Database, auth: &GoogleAuth, time_min: &str, time_max: &str) -> Option<Result<usize, String>> {
+    if !auth.is_linked() {
+        return None;
+    }
+    Some(async {
+        let token = auth.ensure_access_token().await?;
+        if !auth.calendar_granted() {
+            return Err(calendar_not_allowed(crate::ai::bedrock::UiLanguage::read(db)));
+        }
+        let fetched = cal::fetch_events_detailed(&token, time_min, time_max).await?;
+        cal::save_to_db(db, &fetched, time_min, time_max, cal::MAIN_ACCOUNT)?;
+        Ok::<usize, String>(fetched.events.len())
+    }
+    .await)
+}
+
 #[tauri::command]
 pub async fn sync_calendar(db: State<'_, Arc<Database>>, auth: State<'_, Arc<GoogleAuth>>, date_from: Option<String>, date_to: Option<String>) -> Result<String, String> {
     let (time_min,time_max) = match (date_from,date_to) {
@@ -109,18 +136,8 @@ pub async fn sync_calendar(db: State<'_, Arc<Database>>, auth: State<'_, Arc<Goo
     };
     // The main calendar, when one is connected, then each additional one; a
     // failing main account does not stop the others.
-    let main = if auth.is_linked() {
-        Some(async {
-            let token = auth.ensure_access_token().await?;
-            let fetched = cal::fetch_events_detailed(&token, &time_min, &time_max).await?;
-            cal::save_to_db(&db, &fetched, &time_min, &time_max, cal::MAIN_ACCOUNT)?;
-            Ok::<usize, String>(fetched.events.len())
-        }
-        .await)
-    } else {
-        None
-    };
-    let has_others = crate::mail::additional::accounts(&db)?.iter().any(|a| a.calendar);
+    let main = sync_main(&db, &auth, &time_min, &time_max).await;
+    let has_others = crate::mail::additional::accounts(&db, crate::mail::additional::Reads::Calendar)?.iter().any(|a| a.calendar);
     let (others, mut problems) = crate::mail::additional::sync_calendars(&db, &time_min, &time_max).await?;
     let main = match main {
         Some(Ok(count)) => count,
@@ -324,5 +341,21 @@ mod tests {
                        WHERE date(start_time) = date('2026-07-26 23:00:00') \
                        ORDER BY datetime(start_time) ASC";
         assert_eq!(ids(&hk, utc_day, &[], 0), Vec::<String>::new());
+    }
+
+    /// Linked with the Calendar box on Google's page left unticked: a manual
+    /// sync says how to allow Calendar, in the interface language, instead of
+    /// calling Google to be refused with a 403.
+    #[tokio::test]
+    async fn a_manual_sync_without_the_calendar_grant_says_how_to_allow_it() {
+        let db = crate::db::test_database();
+        let no_calendar = GoogleAuth::signed_in_for_tests(&["https://www.googleapis.com/auth/userinfo.profile"]);
+        let window = ("2026-12-24T00:00:00Z", "2026-12-31T00:00:00Z");
+        let said = sync_main(&db, &no_calendar, window.0, window.1).await.unwrap().unwrap_err();
+        assert!(said.contains("Allow Calendar") && said.contains("Settings, Connections"), "{said}");
+        db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
+        let said = sync_main(&db, &no_calendar, window.0, window.1).await.unwrap().unwrap_err();
+        assert!(said.contains("「設定」的「連接」") && said.contains("「允許日曆」"), "{said}");
+        assert!(sync_main(&db, &GoogleAuth::new_empty(), window.0, window.1).await.is_none(), "no main account: nothing to say");
     }
 }

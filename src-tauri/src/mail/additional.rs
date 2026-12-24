@@ -46,9 +46,40 @@ pub async fn remember_main_email(db: &Database, main_token: &str) {
     }
 }
 
-/// Connected mailboxes other than the main account.
-pub fn accounts(db: &Database) -> Result<Vec<MailAccount>, String> {
-    Ok(others(store::list_accounts(db)?, main_email(db).as_deref()))
+/// What an additional account is read for.
+#[derive(Clone, Copy)]
+pub enum Reads {
+    Mail,
+    Calendar,
+}
+
+/// user_preferences key for the scopes Google granted the main account.
+/// auth::google records them at sign-in and forgets them at disconnect.
+const MAIN_SCOPES_KEY: &str = "google_granted_scopes";
+
+/// Whether the main Google connection reads `what` itself. Gmail is asked for
+/// only when the user turns on the Assistant's mail tools, and Calendar is a
+/// box on Google's page that starts unticked, so a linked account can have
+/// neither. No record at all is an account linked before scopes were
+/// recorded, whose grant covers both.
+fn main_reads(db: &Database, what: Reads) -> bool {
+    use crate::auth::google::{CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE};
+    let recorded: Option<String> = db.conn.lock().ok().and_then(|conn| {
+        conn.query_row("SELECT value FROM user_preferences WHERE key = ?1", [MAIN_SCOPES_KEY], |r| r.get(0)).ok()
+    });
+    let Some(recorded) = recorded else { return true };
+    recorded.split_whitespace().any(|scope| match what {
+        Reads::Mail => scope == GMAIL_SCOPE,
+        Reads::Calendar => scope == CALENDAR_EVENTS_SCOPE || scope == "https://www.googleapis.com/auth/calendar",
+    })
+}
+
+/// Connected mailboxes read as additional accounts for `what`: every one but
+/// the main account's, and that one too while the main connection cannot read
+/// `what` itself. Its own read-only grant is then the only one that can.
+pub fn accounts(db: &Database, what: Reads) -> Result<Vec<MailAccount>, String> {
+    let main = main_email(db).filter(|_| main_reads(db, what));
+    Ok(others(store::list_accounts(db)?, main.as_deref()))
 }
 
 // Free includes Gmail and Calendar on one Google account; a second and any
@@ -118,11 +149,11 @@ pub fn mark_extra(db: &Database, accounts: &mut [MailAccount]) -> Result<(), Str
     Ok(())
 }
 
-/// The additional mailboxes this account may still read live: all of them
-/// with Pro, without it only the one Free includes (when that is not the
-/// main account's).
-fn usable(db: &Database, pro: bool) -> Result<Vec<MailAccount>, String> {
-    let all = accounts(db)?;
+/// The additional mailboxes this account may still read live for `what`: all
+/// of them with Pro, without it only the one Free includes (when it is one
+/// of them).
+fn usable(db: &Database, pro: bool, what: Reads) -> Result<Vec<MailAccount>, String> {
+    let all = accounts(db, what)?;
     if pro {
         return Ok(all);
     }
@@ -146,11 +177,12 @@ pub async fn sync_calendars(db: &Database, time_min: &str, time_max: &str) -> Re
     let Some(_operation) = sync::try_operation() else {
         return Ok((0, vec!["其他帳戶的日曆會在郵件操作完成後同步。".to_string()]));
     };
+    drop_events_the_main_calendar_holds(db)?;
     let mut count = 0;
     let mut problems = Vec::new();
     // With one mailbox connected nothing is extra, and /me is not asked.
     let pro = connected_count(db)? <= 1 || crate::plan::checked().await.has_pro();
-    for account in usable(db, pro)?.into_iter().filter(|a| a.calendar) {
+    for account in usable(db, pro, Reads::Calendar)?.into_iter().filter(|a| a.calendar) {
         let fetched = async {
             let (_, token) = sync::mailbox_session(db, &account.id).await?;
             calendar::fetch_events_detailed(&token, time_min, time_max).await
@@ -167,11 +199,29 @@ pub async fn sync_calendars(db: &Database, time_min: &str, time_max: &str) -> Re
     Ok((count, problems))
 }
 
+/// The mailbox on the main account supplies its calendar only while the main
+/// connection has no Calendar access. Once it has, the main calendar holds
+/// those events: the mailbox's copies would never be refreshed again, and
+/// each event would show twice.
+fn drop_events_the_main_calendar_holds(db: &Database) -> Result<(), String> {
+    let Some(main) = main_email(db).filter(|_| main_reads(db, Reads::Calendar)) else {
+        return Ok(());
+    };
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    // `email` is COLLATE NOCASE.
+    conn.execute(
+        "DELETE FROM calendar_events WHERE account_id IN (SELECT id FROM mail_accounts WHERE email = ?1)",
+        [main.trim()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Events on every additional calendar in the window, one line each, for the
 /// assistant's list_events. Read live, like the main account's.
 pub async fn event_lines(db: &Database, time_min: &str, time_max: &str) -> Vec<String> {
     let mut lines = Vec::new();
-    for account in usable(db, crate::plan::known().has_pro()).unwrap_or_default().into_iter().filter(|a| a.calendar) {
+    for account in usable(db, crate::plan::known().has_pro(), Reads::Calendar).unwrap_or_default().into_iter().filter(|a| a.calendar) {
         let events = async {
             let (_, token) = sync::mailbox_session(db, &account.id).await?;
             calendar::fetch_events(&token, time_min, time_max).await
@@ -194,7 +244,7 @@ pub async fn event_lines(db: &Database, time_min: &str, time_max: &str) -> Vec<S
 /// Gmail search across every additional mailbox, one line per message.
 pub async fn search_lines(db: &Database, query: &str) -> Vec<String> {
     let mut lines = Vec::new();
-    for account in usable(db, crate::plan::known().has_pro()).unwrap_or_default() {
+    for account in usable(db, crate::plan::known().has_pro(), Reads::Mail).unwrap_or_default() {
         let found = async {
             let (_, token) = sync::mailbox_session(db, &account.id).await?;
             gmail::search_messages(&token, query).await
@@ -218,9 +268,10 @@ pub async fn search_lines(db: &Database, query: &str) -> Vec<String> {
 }
 
 /// One message's full text from the additional mailbox at `email`, or None
-/// when `email` is not one (it is the main account's, or unknown).
+/// when `email` is not one (it is the main account's and the main connection
+/// reads Gmail itself, or it is unknown).
 pub async fn read_message(db: &Database, email: &str, message_id: &str) -> Option<Result<String, String>> {
-    let account = usable(db, crate::plan::known().has_pro())
+    let account = usable(db, crate::plan::known().has_pro(), Reads::Mail)
         .ok()?
         .into_iter()
         .find(|a| a.email.eq_ignore_ascii_case(email.trim()))?;
@@ -317,7 +368,9 @@ mod tests {
         assert_eq!(included_mailbox(&db).unwrap().as_deref(), Some("w"));
         assert!(!needs_pro(&db, "w").unwrap(), "it syncs");
         assert!(!connection_needs_pro(&db, "work@example.com", Some("w")).unwrap(), "it reconnects");
-        assert_eq!(usable(&db, false).unwrap().into_iter().map(|a| a.id).collect::<Vec<_>>(), ["w"], "live search and calendar");
+        for what in [Reads::Mail, Reads::Calendar] {
+            assert_eq!(usable(&db, false, what).unwrap().into_iter().map(|a| a.id).collect::<Vec<_>>(), ["w"], "live search and calendar");
+        }
         let mut listed = store::list_accounts(&db).unwrap();
         mark_extra(&db, &mut listed).unwrap();
         assert!(!listed[0].extra);
@@ -336,12 +389,95 @@ mod tests {
         let db = crate::db::test_database();
         store::upsert_account(&db, "a", "first@example.com", true).unwrap();
         store::upsert_account(&db, "b", "second@example.com", true).unwrap();
-        let ids = |pro| usable(&db, pro).unwrap().into_iter().map(|a| a.id).collect::<Vec<_>>();
+        let ids = |pro| usable(&db, pro, Reads::Mail).unwrap().into_iter().map(|a| a.id).collect::<Vec<_>>();
         assert_eq!(ids(true), ["a", "b"]);
         assert_eq!(ids(false), ["a"]);
         set_main(&db, "first@example.com");
         assert_eq!(ids(true), ["b"], "the main account is read through its own connection");
         assert!(ids(false).is_empty());
+    }
+
+    fn set_main_scopes(db: &Database, scopes: &[&str]) {
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO user_preferences (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            [MAIN_SCOPES_KEY, scopes.join(" ").as_str()],
+        ).unwrap();
+    }
+
+    const PROFILE: &str = "https://www.googleapis.com/auth/userinfo.profile";
+
+    /// The main account is linked for Calendar only, which is what the first
+    /// connect asks for, and the same Google account is a mailbox on the Mail
+    /// page. The main connection cannot read that mail, so the mailbox's own
+    /// read-only grant does: the assistant can search and open it. The same
+    /// holds for its calendar while the Calendar box was left unticked.
+    #[test]
+    fn the_main_accounts_mailbox_is_read_for_what_the_main_connection_cannot_read() {
+        use crate::auth::google::{CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE};
+        let db = crate::db::test_database();
+        store::upsert_account(&db, "m", "Me@Example.com", true).unwrap();
+        store::upsert_account(&db, "w", "work@example.com", true).unwrap();
+        set_main(&db, "me@example.com");
+        let ids = |pro, what| usable(&db, pro, what).unwrap().into_iter().map(|a| a.id).collect::<Vec<_>>();
+
+        // Linked before scopes were recorded: that grant covers both.
+        assert_eq!(ids(true, Reads::Mail), ["w"]);
+        assert_eq!(ids(true, Reads::Calendar), ["w"]);
+
+        set_main_scopes(&db, &[CALENDAR_EVENTS_SCOPE, PROFILE]);
+        assert_eq!(ids(true, Reads::Mail), ["m", "w"], "no Gmail on the main connection: its mailbox is read");
+        assert_eq!(ids(false, Reads::Mail), ["m"], "and it is the mailbox Free includes");
+        assert_eq!(ids(true, Reads::Calendar), ["w"], "its calendar still comes through the main connection");
+
+        set_main_scopes(&db, &[PROFILE]);
+        assert_eq!(ids(true, Reads::Calendar), ["m", "w"], "Calendar left unticked: the mailbox supplies it");
+        assert_eq!(ids(false, Reads::Calendar), ["m"]);
+
+        set_main_scopes(&db, &[CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE, PROFILE]);
+        assert_eq!(ids(true, Reads::Mail), ["w"], "the main connection reads both: never read twice");
+        assert_eq!(ids(true, Reads::Calendar), ["w"]);
+    }
+
+    /// The scopes are read from the row auth::google writes. Its key is
+    /// private to that file; this fails if the two ever disagree.
+    #[test]
+    fn the_main_scopes_are_read_from_the_row_the_sign_in_writes() {
+        let recorded = format!("const GRANTED_SCOPES_KEY: &str = \"{MAIN_SCOPES_KEY}\";");
+        assert!(include_str!("../auth/google.rs").contains(&recorded));
+    }
+
+    /// While the mailbox supplied the main account's calendar its events sit
+    /// under the mailbox. Once Calendar is allowed on the main connection the
+    /// same events arrive there, and the mailbox's copies must go: nothing
+    /// would refresh them, and every event would show twice.
+    #[test]
+    fn the_mailboxs_copy_of_the_main_calendar_goes_once_the_main_connection_reads_it() {
+        use crate::auth::google::CALENDAR_EVENTS_SCOPE;
+        let db = crate::db::test_database();
+        store::upsert_account(&db, "m", "Me@Example.com", true).unwrap();
+        store::upsert_account(&db, "w", "work@example.com", true).unwrap();
+        set_main(&db, "me@example.com");
+        for (account, event) in [("m", "e1"), ("w", "e2"), (calendar::MAIN_ACCOUNT, "e3")] {
+            db.conn.lock().unwrap().execute(
+                "INSERT INTO calendar_events (account_id, google_id, summary, start_time, end_time)
+                 VALUES (?1, ?2, 'meeting', '2026-12-24T09:00:00Z', '2026-12-24T10:00:00Z')",
+                [account, event],
+            ).unwrap();
+        }
+        let stored = || {
+            let conn = db.conn.lock().unwrap();
+            let mut rows = conn.prepare("SELECT google_id FROM calendar_events ORDER BY google_id").unwrap();
+            let ids = rows.query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+            ids
+        };
+
+        set_main_scopes(&db, &[PROFILE]);
+        drop_events_the_main_calendar_holds(&db).unwrap();
+        assert_eq!(stored(), ["e1", "e2", "e3"], "the mailbox is the only source of the main calendar");
+
+        set_main_scopes(&db, &[CALENDAR_EVENTS_SCOPE, PROFILE]);
+        drop_events_the_main_calendar_holds(&db).unwrap();
+        assert_eq!(stored(), ["e2", "e3"], "only the copies under the main account's mailbox go");
     }
 
     #[test]
