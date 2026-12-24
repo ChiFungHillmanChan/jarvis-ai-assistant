@@ -26,7 +26,7 @@ Object.assign(globalThis, {
   },
 });
 const { useJarvisAiSetup, setupFailureLine } = await import('../src/hooks/useJarvisAiSetup.ts');
-const { NOT_AVAILABLE, NOT_OFFERED, actionLabel, offered, status } = await import('../src/lib/jarvis-ai-service.ts');
+const { NOT_AVAILABLE, NOT_OFFERED, SIGN_IN_BROWSER_FAILED, SIGN_IN_PORTS_BUSY, SIGN_IN_TIMED_OUT, actionLabel, offered, signInFailureLine, status } = await import('../src/lib/jarvis-ai-service.ts');
 const { jarvisAiAvailable } = await import('../src/settings/ai-choice.ts');
 
 // What the hook writes to the console for a tester's report.
@@ -82,8 +82,14 @@ function refusal(code: Refusal, chinese = false): string {
   return JSON.stringify({ jarvis_ai: { kind: 'failure', failure: { feature: 'other', model, code, capability: null, message: SENTENCES[code][chinese ? 1 : 0], provider_reason: null, alternatives: [], actions_ran: 0 } } });
 }
 const NO_CREDIT = refusal('not_entitled');
-// What a sign-in that failed is rejected with (auth/cognito.rs): the backend's words, in English only.
-const SIGN_IN_FAILURES = ['Sign-in did not complete: access_denied', 'Ports 47821-47823 are all in use', 'Could not open the browser'];
+// What a sign-in that failed is rejected with (auth/cognito.rs) where it has no code of its own: the backend's words, in English only.
+const SIGN_IN_FAILURES = ['Sign-in did not complete: access_denied', 'Token exchange failed: HTTP 502', 'Sign-in listener failed: connection reset'];
+// The three ends of a sign-in the backend names by a code, each with its own line in both languages.
+const SIGN_IN_CODES = {
+  sign_in_timed_out: ['Sign-in ran out of time before you finished in the browser. If you created an account there, it was saved. Please sign in again.', '登入已逾時，未能及時在瀏覽器完成登入。如你剛才已建立帳戶，帳戶仍然有效，請再登入一次。'],
+  sign_in_ports_busy: ['JARVIS could not start the sign-in: another program is using the ports it needs (47821 to 47823). Quit that program or restart your Mac, then sign in again.', '未能開始登入：另一個程式正在使用登入所需的連接埠（47821 至 47823）。請結束該程式或重新啟動 Mac，然後再登入。'],
+  sign_in_browser_failed: ['JARVIS could not open your browser for the sign-in. Check that your Mac has a default web browser set, then sign in again.', '未能開啟瀏覽器以進行登入。請確認此 Mac 已設定預設網頁瀏覽器，然後再登入。'],
+} as const;
 
 /** The hook as ChooseAi mounts it: the first status read is answered with `first`. */
 async function mount(first: JarvisAiStatus | 'unreadable') {
@@ -291,7 +297,7 @@ test('the step follows what happens: signed in by what the screen last read, sig
   assert.equal(count('account_cancel_sign_in'), 1);
   pending.length = 0;
 
-  // The wait running out, and what the backend says in English only, read as on any sign-in.
+  // A sign-in another control ended, and what the backend says in English only, read as on any sign-in.
   for (const raw of ['sign_in_cancelled', ...SIGN_IN_FAILURES]) {
     sent.length = 0;
     const waited = await mount(SIGNED_IN);
@@ -341,6 +347,41 @@ test('a sign-in that failed reads as not finished in the interface language, nev
   assert.equal(setupFailureLine(NOT_AVAILABLE, zh, 'sign-in'), '這個帳戶目前未能使用 JARVIS AI。');
 });
 
+test('a sign-in that ran out of time, found its ports taken or could not open a browser says which, and what to do', async () => {
+  for (const [code, lines] of Object.entries(SIGN_IN_CODES)) {
+    sent.length = 0;
+    const screen = await mount(SIGNED_OUT);
+    void screen.hook().use();
+    await settle();
+    await answer('jarvis_ai_status', SIGNED_OUT);
+    await refuse('account_sign_in', code);
+    assert.deepEqual([count('choose_ai'), screen.used.length, screen.hook().step], [0, 0, null], code);
+    assert.deepEqual([screen.failed, screen.during], [[code], ['sign-in']], code);
+    assert.deepEqual([setupFailureLine(screen.failed[0], en, screen.during[0]), setupFailureLine(screen.failed[0], zh, screen.during[0])], lines, code);
+    // Written Chinese, never colloquial.
+    assert.doesNotMatch(lines[1], /[嘅咗唔冇啲喺嚟]/, code);
+    screen.unmount();
+    pending.length = 0;
+  }
+  // Trying again cannot free a port or set a browser: those two lines say what can.
+  assert.match(SIGN_IN_CODES.sign_in_ports_busy.join(' '), /Quit that program or restart your Mac.*請結束該程式或重新啟動 Mac/);
+  assert.match(SIGN_IN_CODES.sign_in_browser_failed.join(' '), /default web browser.*預設網頁瀏覽器/);
+  // The codes and the ports named are the backend's own (auth/cognito.rs).
+  const cognito = source('../src-tauri/src/auth/cognito.rs');
+  for (const [name, code] of [['SIGN_IN_TIMED_OUT', SIGN_IN_TIMED_OUT], ['SIGN_IN_PORTS_BUSY', SIGN_IN_PORTS_BUSY], ['SIGN_IN_BROWSER_FAILED', SIGN_IN_BROWSER_FAILED]]) {
+    assert.match(cognito, new RegExp(`pub const ${name}: &str = "${code}";`), name);
+  }
+  assert.deepEqual([SIGN_IN_TIMED_OUT, SIGN_IN_PORTS_BUSY, SIGN_IN_BROWSER_FAILED], Object.keys(SIGN_IN_CODES));
+  assert.match(cognito, /pub const LOOPBACK_PORTS: \[u16; 3\] = \[47821, 47822, 47823\];/);
+  // The time-out is the backend's own value now, not its cancel value, which stays "nothing to show".
+  assert.match(cognito, /FlowError::TimedOut => AccountError::Failed\(SIGN_IN_TIMED_OUT\.to_string\(\)\),/);
+  // The account's own sign-in controls word the same ends the same way, and anything else as not finished.
+  for (const [code, lines] of Object.entries(SIGN_IN_CODES)) assert.deepEqual([signInFailureLine(code, en), signInFailureLine(code, zh)], lines, code);
+  for (const raw of [...SIGN_IN_FAILURES, 'not_signed_in', 'Accounts are not configured for this build.']) {
+    assert.deepEqual([signInFailureLine(raw, en), signInFailureLine(raw, zh)], ['Sign-in did not finish. Please try again.', '登入未完成，請再試一次。'], raw);
+  }
+});
+
 test('Cancel ends the sign-in in the backend too, and what the user cancelled is not an error', async () => {
   const screen = await mount(SIGNED_OUT);
   void screen.hook().use();
@@ -351,11 +392,11 @@ test('Cancel ends the sign-in in the backend too, and what the user cancelled is
   assert.equal(screen.hook().step, null, 'the screen is free at once');
   assert.equal(count('account_cancel_sign_in'), 1, 'the backend is told, so its wait and its port are let go');
   await answer('account_cancel_sign_in', null);
-  // The backend ends the wait with the value it also uses when the wait runs out.
+  // The backend ends the wait with the value it also uses when another control ends the sign-in.
   await refuse('account_sign_in', 'sign_in_cancelled');
   assert.equal(count('choose_ai'), 0);
   assert.deepEqual([screen.used, screen.failed], [[], []], 'the user pressed Cancel here: no line');
-  assert.equal(setupFailureLine('sign_in_cancelled', en, 'sign-in'), 'Sign-in did not finish. Please try again.', 'the same value with no Cancel pressed is the wait running out (the refusals test above)');
+  assert.equal(setupFailureLine('sign_in_cancelled', en, 'sign-in'), 'Sign-in did not finish. Please try again.', 'the same value with no Cancel pressed here is a sign-in another control ended (the refusals test above)');
   screen.unmount();
   pending.length = 0;
 });
@@ -424,7 +465,7 @@ test('a screen that was left reports nothing, and a sign-in it was waiting for i
 test('every refusal has its line in both languages, and none sends a first-run user to Settings', () => {
   assert.equal(setupFailureLine(NOT_AVAILABLE, en, 'sign-in'), 'JARVIS AI is not available for this account right now.');
   assert.equal(setupFailureLine(NOT_AVAILABLE, zh, 'sign-in'), '這個帳戶目前未能使用 JARVIS AI。');
-  // Not finished, and given up after the wait: the same line.
+  // Not finished, and ended by another control: the same line.
   for (const reason of ['not_signed_in', 'sign_in_cancelled']) {
     assert.equal(setupFailureLine(reason, en, 'sign-in'), 'Sign-in did not finish. Please try again.');
     assert.equal(setupFailureLine(reason, zh, 'sign-in'), '登入未完成，請再試一次。');
@@ -456,7 +497,7 @@ test('every refusal has its line in both languages, and none sends a first-run u
     }
     if (code !== 'signed_out' && code !== 'unreachable') assert.match(lines[code].join(' '), /your own API key below.*在下方使用自己的 API 密鑰/, code);
   }
-  // The wait for the browser running out reads the same whatever the step was.
+  // A sign-in another control ended reads the same whatever the step was.
   assert.deepEqual([setupFailureLine('sign_in_cancelled', en, 'test'), setupFailureLine('sign_in_cancelled', zh, 'test')], ['Sign-in did not finish. Please try again.', '登入未完成，請再試一次。']);
   // Anything else is never shown as it came: the backend's words may be in one language only.
   for (const raw of ['network down', '未能讀取所選 AI。', new Error('no such command')]) {

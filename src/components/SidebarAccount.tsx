@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { LogIn, LogOut, Plug, Settings2 } from 'lucide-react';
-import { accountSignIn, accountSignOut, accountStatus, getSettings } from '../lib/commands';
+import { accountCancelSignIn, accountSignIn, accountSignOut, accountStatus, getSettings } from '../lib/commands';
 import type { AccountStatus } from '../lib/types';
-import { SIGN_IN_CANCELLED, accountChanged, accountLabel, accountSignedIn, onAccountChanged, onDisplayNameChanged, isAccountSessionChanging, onAccountSessionChange, tierKey } from '../lib/account';
+import { SIGN_IN_CANCELLED, accountChanged, accountLabel, accountSignedIn, onAccountChanged, onDisplayNameChanged, isAccountSessionChanging, isAccountSigningIn, onAccountSessionChange, tierKey } from '../lib/account';
+import { signInFailureLine } from '../lib/jarvis-ai-service';
 import { useUiLocale } from '../i18n';
 import { nameToShow } from '../lib/user-name';
 import { createAccountMonitor } from '../lib/account-monitor';
@@ -21,11 +22,14 @@ import { confirmSignOut } from './ConfirmDialog';
 const CLOSE_DELAY_MS = 120;
 
 export default function SidebarAccount({ active, onNavigate }: { active: WorkspaceView | undefined; onNavigate: (view: WorkspaceView) => void }) {
-  const { t } = useUiLocale();
+  const { t, text } = useUiLocale();
   const [name, setName] = useState<string | null>(null);
   const [account, setAccount] = useState<AccountStatus | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
   const [sessionChanging, setSessionChanging] = useState(isAccountSessionChanging);
+  const [signingIn, setSigningIn] = useState(isAccountSigningIn);
+  // Why the sign-in started here ended with nobody signed in; shown until it is dismissed or a sign-in starts.
+  const [signInFailed, setSignInFailed] = useState<string | null>(null);
   useEffect(() => {
     const watcher = createAccountMonitor({
       fetchStatus: accountStatus,
@@ -40,6 +44,8 @@ export default function SidebarAccount({ active, onNavigate }: { active: Workspa
     });
     const stopSession = onAccountSessionChange(changing => {
       setSessionChanging(changing);
+      setSigningIn(isAccountSigningIn());
+      if (changing) setSignInFailed(null);
       watcher.cancelPayment();
       if (!changing) void watcher.refresh(true);
     });
@@ -108,8 +114,12 @@ export default function SidebarAccount({ active, onNavigate }: { active: Workspa
   }, [open]);
 
   const signedIn = Boolean(account?.signed_in);
+  // A sign-in is waiting for the browser: started here or by any other control. Cancel ends it for all of them.
+  const waiting = signingIn && !signedIn;
+  const cancelSignIn = () => { setOpen(false); void accountCancelSignIn().catch(() => {}); };
   const badge = accountLabel(name, signedIn ? account?.email : null, t('navSettings'));
   const signInOrOut = async () => {
+    if (waiting) { cancelSignIn(); return; }
     if (accountBusy || sessionChanging) return;
     setOpen(false);
     // Spec 6.3: sign out asks first, with the same question as Settings.
@@ -119,7 +129,10 @@ export default function SidebarAccount({ active, onNavigate }: { active: Workspa
       if (signedIn) await accountSignOut();
       else if ((await accountSignIn()).signed_in) accountSignedIn();
     } catch (e) {
-      if (String(e) !== SIGN_IN_CANCELLED) console.warn('account action failed', e);
+      if (String(e) !== SIGN_IN_CANCELLED) {
+        console.warn('account action failed', e);
+        if (!signedIn) setSignInFailed(String(e));
+      }
     } finally {
       setAccountBusy(false);
       accountChanged();
@@ -131,7 +144,20 @@ export default function SidebarAccount({ active, onNavigate }: { active: Workspa
   };
   const { openSettings } = useSettingsDialog();
 
-  return (
+  return (<>
+    {/* The menu closes on a click, so a sign-in that waits, and one that failed, are said here, where they stay in view. */}
+    {waiting && (
+      <div className="sidebar-confirm">
+        <small role="status">{t('signingIn')}</small>
+        <div><button type="button" className="text-button" onClick={cancelSignIn}>{text('Cancel sign-in', '取消登入')}</button></div>
+      </div>
+    )}
+    {signInFailed && !waiting && !signedIn && (
+      <div className="sidebar-confirm">
+        <small role="alert">{signInFailureLine(signInFailed, text)}</small>
+        <div><button type="button" className="text-button" onClick={() => setSignInFailed(null)}>{text('Dismiss', '關閉')}</button></div>
+      </div>
+    )}
     <div
       className="sidebar-account"
       data-open={open}
@@ -148,8 +174,8 @@ export default function SidebarAccount({ active, onNavigate }: { active: Workspa
             <Settings2 size={16} /><span>{t('navSettings')}</span>
           </button>
           {account?.available && (
-            <button role="menuitem" className="sidebar-item" disabled={accountBusy || sessionChanging} onClick={() => void signInOrOut()}>
-              {signedIn ? <LogOut size={16} /> : <LogIn size={16} />}<span>{signedIn ? t('signOut') : t('signIn')}</span>
+            <button role="menuitem" className="sidebar-item" disabled={!waiting && (accountBusy || sessionChanging)} onClick={() => void signInOrOut()}>
+              {signedIn ? <LogOut size={16} /> : <LogIn size={16} />}<span>{signedIn ? t('signOut') : waiting ? text('Cancel sign-in', '取消登入') : t('signIn')}</span>
             </button>
           )}
         </div>
@@ -169,5 +195,5 @@ export default function SidebarAccount({ active, onNavigate }: { active: Workspa
         {signedIn && <span className="sidebar-account-tier">{t(tierKey(account?.tier))}</span>}
       </button>
     </div>
-  );
+  </>);
 }

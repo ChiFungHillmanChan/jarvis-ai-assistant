@@ -143,17 +143,18 @@ function refusedLine(code: FailureCode | null, text: Text): string {
  * The line for an attempt that failed, `during` the step it ended; never
  * the error as it came, which may be the backend's English. A refused test
  * request has its own (`refusedLine`), and the service module words "no
- * JARVIS AI for this account". A sign-in that did not finish: the wait for
- * the browser running out in any step (a sign-in the user cancelled on this
- * screen never gets here, see `cancel`), and whatever else ended the
- * sign-in step (a port in use, a browser that would not open). Anything
- * else reads as a test that could not be made.
+ * JARVIS AI for this account" and what the backend says ended a sign-in:
+ * the wait for the browser running out, every sign-in port in use, a
+ * browser that would not open. A sign-in that did not finish: one another
+ * control ended in any step (a sign-in the user cancelled on this screen
+ * never gets here, see `cancel`), and whatever else ended the sign-in step.
+ * Anything else reads as a test that could not be made.
  */
 export function setupFailureLine(error: unknown, text: Text, during: JarvisAiStep): string {
   const code = refusalCode(error);
   if (!code) {
     const unfinished = signInCancelled(error) || (during === 'sign-in' && error !== NOT_AVAILABLE);
-    const own = refusalLine(unfinished ? NOT_SIGNED_IN : error, text);
+    const own = refusalLine(error, text) ?? (unfinished ? refusalLine(NOT_SIGNED_IN, text) : null);
     if (own) return own;
   }
   return refusedLine(code, text);

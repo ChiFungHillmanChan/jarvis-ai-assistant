@@ -89,6 +89,15 @@ export interface JarvisAiStatus {
 /** signInAndUse rejects with this when JARVIS AI is not offered: by this build, or by the server for this account. */
 export const NOT_AVAILABLE = 'jarvis_ai_not_available';
 
+/**
+ * Why a browser sign-in ended with nobody signed in, as auth/cognito.rs
+ * says it: the browser did not come back in time, another program holds
+ * every port the sign-in can use, or no browser could be opened.
+ */
+export const SIGN_IN_TIMED_OUT = 'sign_in_timed_out';
+export const SIGN_IN_PORTS_BUSY = 'sign_in_ports_busy';
+export const SIGN_IN_BROWSER_FAILED = 'sign_in_browser_failed';
+
 /** What every caller shows when the status cannot be read: no JARVIS AI. */
 export const NOT_OFFERED: JarvisAiStatus = { offered: false, signed_in: false, in_use: false, credit: null };
 
@@ -123,10 +132,11 @@ export async function inBuild(): Promise<boolean> {
  * an account that may not use the service is told before anything is saved.
  * `onSignIn` is told just before the browser sign-in starts: that is when
  * nobody is signed in by the status read here, whatever the caller last saw.
- * Rejects with what went wrong: NOT_AVAILABLE, NOT_SIGNED_IN, the refusal
- * of the test request, or SIGN_IN_CANCELLED (lib/account.ts) when the
- * sign-in was cancelled, which `signInCancelled` recognises and which is
- * not an error to show.
+ * Rejects with what went wrong: NOT_AVAILABLE, NOT_SIGNED_IN, why the
+ * browser sign-in ended (SIGN_IN_TIMED_OUT and the two beside it), the
+ * refusal of the test request, or SIGN_IN_CANCELLED (lib/account.ts) when
+ * the sign-in was cancelled, which `signInCancelled` recognises and which
+ * is not an error to show.
  */
 export async function signInAndUse(provider?: 'google', use: (choice: AiChoice) => Promise<unknown> = chooseAi, onSignIn?: () => void): Promise<void> {
   const now = await status();
@@ -162,12 +172,31 @@ export function signInCancelled(error: unknown): boolean {
   return typeof error === 'string' && error === SIGN_IN_CANCELLED;
 }
 
-/** The line for one of signInAndUse's own rejections; null for a cancelled sign-in (see signInCancelled) and for any other error, which the caller words as it does elsewhere. */
+/**
+ * The line for one of signInAndUse's own rejections, and for a browser
+ * sign-in the backend could not start or stopped waiting for; null for a
+ * cancelled sign-in (see signInCancelled) and for any other error, which the
+ * caller words as it does elsewhere.
+ */
 export function refusalLine(error: unknown, text: Text): string | null {
   const reason = String(error);
   if (reason === NOT_AVAILABLE) return text('JARVIS AI is not available for this account right now.', '這個帳戶目前未能使用 JARVIS AI。');
   if (reason === NOT_SIGNED_IN) return text('Sign-in did not finish. Please try again.', '登入未完成，請再試一次。');
+  if (reason === SIGN_IN_TIMED_OUT) return text('Sign-in ran out of time before you finished in the browser. If you created an account there, it was saved. Please sign in again.', '登入已逾時，未能及時在瀏覽器完成登入。如你剛才已建立帳戶，帳戶仍然有效，請再登入一次。');
+  if (reason === SIGN_IN_PORTS_BUSY) return text('JARVIS could not start the sign-in: another program is using the ports it needs (47821 to 47823). Quit that program or restart your Mac, then sign in again.', '未能開始登入：另一個程式正在使用登入所需的連接埠（47821 至 47823）。請結束該程式或重新啟動 Mac，然後再登入。');
+  if (reason === SIGN_IN_BROWSER_FAILED) return text('JARVIS could not open your browser for the sign-in. Check that your Mac has a default web browser set, then sign in again.', '未能開啟瀏覽器以進行登入。請確認此 Mac 已設定預設網頁瀏覽器，然後再登入。');
   return null;
+}
+
+/**
+ * The line for a browser sign-in that ended with nobody signed in, for the
+ * account's own sign-in controls (the sidebar, Settings > Account, the
+ * paywall). The backend's own English is never shown as it came: whatever
+ * refusalLine has no line for reads "did not finish". A cancelled sign-in is
+ * not an error, and the caller leaves it out first.
+ */
+export function signInFailureLine(error: unknown, text: Text): string {
+  return refusalLine(error, text) ?? refusalLine(NOT_SIGNED_IN, text)!;
 }
 
 /** Micro-US$ as "US$1.50": the server's figure in whole cents, rounded down, so never more than there is. */
