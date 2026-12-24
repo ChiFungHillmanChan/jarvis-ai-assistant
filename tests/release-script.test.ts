@@ -204,7 +204,7 @@ test('the list of build settings is the list of settings the build reads at comp
   }
   // Two are never read from .env: release.sh sets JARVIS_ACCOUNTS_ONLY itself,
   // and JARVIS_REGISTRY_URL is given on the command line only (registry/README.md).
-  assert.deepEqual([...listed, 'JARVIS_ACCOUNTS_ONLY', 'JARVIS_REGISTRY_URL'].sort(), [...compiled].sort());
+  assert.deepEqual([...listed, 'JARVIS_ACCOUNTS_ONLY', 'JARVIS_REGISTRY_URL'].sort(), [...compiled].sort(), 'BUILD_SETTINGS in scripts/release.sh lists every option_env! name the build reads from .env, and nothing else');
 });
 
 /** The question release.sh has when no Google client id is set, with `typed` waiting on its input. */
@@ -475,6 +475,46 @@ test('the manifest is not written into a website checkout where it would be comm
     assert.match(run.out, reason, state);
     assert.match(run.out, /It is at \/tmp\/latest\.json; publishing it is among the manual steps listed at the end\./, state);
   }
+});
+
+/** The download check of release.sh, with `curl` answering `reachable` and the manifest written into the website checkout or not. */
+function downloadCheck(t: TestContext, reachable: boolean, manifestInWebsite: boolean) {
+  const root = scratch(t);
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'curl'), `#!/bin/bash\nexit ${reachable ? 0 : 22}\n`);
+  // The signature check reads the manifest in /tmp; here it is taken as well-formed.
+  writeFileSync(join(bin, 'jq'), '#!/bin/bash\necho ok\n');
+  for (const name of ['curl', 'jq']) chmodSync(join(bin, name), 0o755);
+  const block = part('echo "==> Verifying the published artifacts', 'echo "==> Committing release artifacts');
+  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho DOWNLOADS-REACHABLE`], {
+    cwd: root, encoding: 'utf8',
+    env: {
+      PATH: `${bin}:/usr/bin:/bin`, BUCKET: 'releases', PROFILE: 'release-bot',
+      DMG_PUBLIC_URL: 'https://releases.example.test/JARVIS_9.9.9_aarch64.dmg',
+      UPDATER_URL: 'https://releases.example.test/JARVIS_9.9.9_aarch64.app.tar.gz',
+      WEBSITE_MANIFEST: '/work/jarvis-official-website/public/latest.json',
+      MANIFEST_IN_WEBSITE: manifestInWebsite ? '1' : '0',
+    },
+  });
+  return { status: run.status, out: run.stdout + run.stderr };
+}
+
+test('when the uploaded files cannot be downloaded the release stops, and says not to publish the manifest it wrote', t => {
+  const written = downloadCheck(t, false, true);
+  assert.equal(written.status, 1, written.out);
+  assert.match(written.out, /RELEASE NOT SHIPPED\. Users cannot download or update from this build\./);
+  assert.match(written.out, /Do NOT commit \/work\/jarvis-official-website\/public\/latest\.json: it describes this build\. The next run writes it again\./);
+  assert.doesNotMatch(written.out, /DOWNLOADS-REACHABLE/);
+
+  const notWritten = downloadCheck(t, false, false);
+  assert.equal(notWritten.status, 1, notWritten.out);
+  assert.doesNotMatch(notWritten.out, /Do NOT commit/);
+
+  const reachable = downloadCheck(t, true, true);
+  assert.equal(reachable.status, 0, reachable.out);
+  assert.match(reachable.out, /DOWNLOADS-REACHABLE/);
+  assert.doesNotMatch(reachable.out, /RELEASE NOT SHIPPED|Do NOT commit/);
 });
 
 /** The end of release.sh, from the release commit on, after a run in which `settings` held. */

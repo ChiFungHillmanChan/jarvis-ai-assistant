@@ -468,6 +468,9 @@ if [ "${RELEASE_OK}" -ne 1 ]; then
   echo "overrides the bucket policy in infra/releases-bucket-policy.json. Check with:"
   echo "  aws s3api get-public-access-block --bucket ${BUCKET} --profile ${PROFILE}"
   echo "Fix that (or front the bucket with CloudFront), then re-run this script."
+  if [ "${MANIFEST_IN_WEBSITE}" -eq 1 ]; then
+    echo "Do NOT commit ${WEBSITE_MANIFEST}: it describes this build. The next run writes it again."
+  fi
   exit 1
 fi
 
