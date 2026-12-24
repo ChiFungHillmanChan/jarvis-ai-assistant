@@ -195,11 +195,17 @@ fn until_stopped<'a>(
 /// sent to the model again together with the user's next one. The run is
 /// also recorded as one that may have carried out an action, so it is never
 /// sent again (`refuse_acted_retry`): a stop can arrive after a tool ran.
+/// Which tools ran is not known here (the turn that counted them has been
+/// dropped), so the answer always says that what was done stays.
 fn stopped_answer(db: &Database, session_id: &str, run_id: &str) -> Result<ChatMessage, String> {
     crate::ai::failure::note_acted(run_id);
     let language = crate::ai::bedrock::UiLanguage::read(db);
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    answer(&conn, language.pick("Stopped at your request.", "已按你的要求停止。"), session_id, false, language)
+    let stopped = language.pick(
+        "Stopped at your request. Anything already carried out, such as a calendar event or a draft, was not undone.",
+        "已按你的要求停止。停止前已執行的操作（例如日曆活動或草稿）不會撤銷。",
+    );
+    answer(&conn, stopped, session_id, false, language)
 }
 
 /// Runs a turn to its end. A panic inside it ends it with `panicked`'s error
@@ -1411,22 +1417,25 @@ mod tests {
     /// A stopped turn is answered in the saved conversation, in the
     /// interface language. Left unanswered, its message was sent to the
     /// model again together with the next one, so a request the user had
-    /// stopped could still be carried out. The run is never sent again.
+    /// stopped could still be carried out. The run is never sent again. The
+    /// answer says that what a tool already did stays: neither the user nor
+    /// the model was told, and the next request could create it twice.
     #[test]
     fn a_stopped_turn_is_answered_so_its_message_is_not_sent_again_with_the_next() {
+        const STOPPED_ANSWER: &str = "Stopped at your request. Anything already carried out, such as a calendar event or a draft, was not undone.";
         let db = crate::db::test_database();
         save_turn(&db, "s1", "Create an event at 3pm").unwrap();
         let run = uuid::Uuid::new_v4().to_string();
         assert!(crate::ai::failure::may_retry(&run));
         let stopped = stopped_answer(&db, "s1", &run).unwrap();
-        assert_eq!((stopped.role.as_str(), stopped.content.as_str(), stopped.note.as_deref()), ("assistant", "Stopped at your request.", None));
+        assert_eq!((stopped.role.as_str(), stopped.content.as_str(), stopped.note.as_deref()), ("assistant", STOPPED_ANSWER, None));
         assert!(!crate::ai::failure::may_retry(&run), "a stop can arrive after a tool ran");
         let (_, history) = save_turn(&db, "s1", "Create an event at 4pm").unwrap();
         let said: Vec<(&str, &str)> = history.iter().map(|(role, content)| (role.as_str(), content.as_str())).collect();
-        assert_eq!(said, [("user", "Create an event at 3pm"), ("assistant", "Stopped at your request."), ("user", "Create an event at 4pm")]);
+        assert_eq!(said, [("user", "Create an event at 3pm"), ("assistant", STOPPED_ANSWER), ("user", "Create an event at 4pm")]);
 
         db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
-        assert_eq!(stopped_answer(&db, "s1", &run).unwrap().content, "已按你的要求停止。");
+        assert_eq!(stopped_answer(&db, "s1", &run).unwrap().content, "已按你的要求停止。停止前已執行的操作（例如日曆活動或草稿）不會撤銷。");
     }
 
     /// Only the running turn can be stopped, and only while it runs. A turn
