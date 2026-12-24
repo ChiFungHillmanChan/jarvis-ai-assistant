@@ -581,6 +581,8 @@ test('what is due today stays on the Calendar page without Google Calendar, and 
   sent('sync_calendar')[0].resolve('Synced 0 events');
   await until(() => syncing.text().includes('No events today.'), 'then Today itself');
   assert.equal(syncing.text().split('Renew the domain').length, 2, 'which lists it once');
+  syncing.click('Reply to Dana about the venueEmail · Due by 17:00');
+  await until(() => syncing.text().includes('From your email'), 'and opens a follow-up the same way');
   syncing.close();
 });
 
