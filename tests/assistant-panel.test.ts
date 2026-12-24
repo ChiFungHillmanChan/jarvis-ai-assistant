@@ -121,6 +121,22 @@ test('a stopped run is not sent again, while one that only failed still can be',
   void failing.chat().retry(null);
   await until(() => sent('send_message').length === 2, 'a failed run is sent again when asked');
   assert.equal(sent('send_message')[1].args.retryOf, failed.args.runId);
+
+  // A Stop the backend had nothing to stop for (the run was not on record
+  // yet, or had just ended) stops nothing: a failure of that run keeps its card.
+  const late = show({ cancel_chat: false });
+  const kept = await sendFirstMessage(late, 'Create an event at 3pm');
+  await until(() => late.has('Stop this request'), 'Stop is offered');
+  late.click('Stop this request');
+  await until(() => sent('cancel_chat').length === 1, 'the backend is asked');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  kept.reject(JSON.stringify({ jarvis_ai: { kind: 'failure', failure: {
+    feature: 'chat', code: 'server_error', capability: null, alternatives: [], actions_ran: 0,
+    model: { pick: { provider_type: 'jarvis_ai', base_url: null, endpoint_id: null, model_id: null }, provider: 'jarvis_ai', model: null, label: 'JARVIS AI' },
+    message: 'JARVIS AI could not answer just now. Try again shortly, or pick another model.',
+  } } }));
+  await until(() => !late.chat().busy, 'the run has failed');
+  await until(() => late.has('Try again'), 'the card stays, with its resend');
 });
 
 /** What Settings reports for the assistant's Google account. */

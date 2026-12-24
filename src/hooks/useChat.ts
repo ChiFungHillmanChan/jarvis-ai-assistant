@@ -15,7 +15,8 @@ const empty = (): SessionState => ({ historyLoading: true, messages: [], loading
 // roundEnded: a status arrived after some text, so the model is on a new round
 // (tool call, then more text). Rounds are separate replies and need a break
 // between them, or "calendar." and "Tomorrow" run together.
-// stopped: the user pressed Stop on this run.
+// stopped: the user pressed Stop and the backend stopped this run. Not set
+// for a Stop that found nothing to stop (the run had just ended).
 interface Stream { sessionId: string; runId: string; text: string; held: string; buffer: string; steps: ChatStep[]; roundEnded: boolean; stopped: boolean }
 
 // The selected conversation is a view; an in-flight run always belongs to its origin.
@@ -132,8 +133,7 @@ export function useChat() {
   const stop = useCallback(() => {
     const run = stream.current;
     if (!run) return;
-    run.stopped = true;
-    void invoke('cancel_chat', { runId: run.runId }).catch(() => {});
+    void invoke<boolean>('cancel_chat', { runId: run.runId }).then(stopped => { if (stopped) run.stopped = true; }).catch(() => {});
   }, []);
   const acceptsRun = useCallback((payload: Scoped) => matchesRun(payload, stream.current), []);
   // The card's pick (or, after the consent card, the saved choice): the
