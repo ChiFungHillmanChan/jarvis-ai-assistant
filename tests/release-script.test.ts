@@ -326,10 +326,10 @@ function versionedCheckout(t: TestContext): string {
 }
 
 /** Step 1 of release.sh for version 9.9.9 in such a checkout, followed by `ending`: what the rest of the script did. */
-function bumpThen(t: TestContext, ending: string) {
+function bumpThen(t: TestContext, ending: string, env: Record<string, string> = {}) {
   const work = versionedCheckout(t);
   const block = part('echo "==> 1/10', 'echo "==> 2/10');
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\nVERSION=9.9.9\n${block}\n${ending}`], { cwd: work, encoding: 'utf8', env: gitEnv });
+  const run = spawnSync('bash', ['-c', `set -euo pipefail\nVERSION=9.9.9\n${block}\n${ending}`], { cwd: work, encoding: 'utf8', env: { ...gitEnv, ...env } });
   return { work, status: run.status, out: run.stdout + run.stderr, dirty: git(work, 'status', '--porcelain'), version: JSON.parse(readFileSync(join(work, 'package.json'), 'utf8')).version };
 }
 
@@ -405,6 +405,138 @@ test('everything that can refuse a release comes before the version bump, and th
   assert.deepEqual(order.filter((_, index) => at[index] < 0), [], 'each of these is in release.sh');
   assert.deepEqual(at, [...at].sort((a, b) => a - b), 'in this order');
   assert.equal(script.split('\ntrap ').length - 1, 2, 'the restore is armed once and removed once');
+});
+
+/**
+ * Step 10 of release.sh where it hands the manifest to the website checkout,
+ * which `prepare` has put into the state under test (null: there is none).
+ * `cp` is a stand-in that records its call: the manifest itself lives in /tmp.
+ */
+function manifestHandover(t: TestContext, prepare: ((website: string) => void) | null) {
+  const root = scratch(t);
+  const website = join(root, 'jarvis-official-website');
+  const bin = join(root, 'bin');
+  mkdirSync(join(root, 'jarvis-ai-assistant'));
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'cp'), '#!/bin/bash\necho "cp $*" >> "$CALLS"\n');
+  chmodSync(join(bin, 'cp'), 0o755);
+  if (prepare) {
+    mkdirSync(join(website, 'public'), { recursive: true });
+    prepare(website);
+  }
+  const block = part('WEBSITE_REPO="${REPO_ROOT}/../jarvis-official-website"', '# Optional S3 mirror');
+  const calls = join(root, 'calls');
+  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho "MANIFEST_IN_WEBSITE=\${MANIFEST_IN_WEBSITE}"`], {
+    cwd: root, encoding: 'utf8', env: { ...gitEnv, PATH: `${bin}:${gitEnv.PATH}`, CALLS: calls, REPO_ROOT: join(root, 'jarvis-ai-assistant') },
+  });
+  const copied = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [];
+  return { status: run.status, out: run.stdout + run.stderr, copied, destination: `${join(root, 'jarvis-ai-assistant')}/../jarvis-official-website/public/latest.json` };
+}
+
+/** A website checkout on main with the last release's manifest committed. */
+function websiteOnMain(website: string) {
+  git(website, 'init', '-q', '-b', 'main');
+  writeFileSync(join(website, 'public/latest.json'), '{"version":"1.0.2"}\n');
+  writeFileSync(join(website, 'page.tsx'), 'export default function Page() {}\n');
+  git(website, 'add', '.');
+  git(website, 'commit', '-q', '-m', 'release: JARVIS v1.0.2');
+}
+
+test('the manifest is written into the website checkout when it is on main with nothing else changed', t => {
+  for (const [state, prepare] of [
+    ['a clean main', websiteOnMain],
+    ['main with the manifest of a run that stopped', (website: string) => { websiteOnMain(website); writeFileSync(join(website, 'public/latest.json'), '{"version":"9.9.8"}\n'); }],
+    ['main with a file git does not track', (website: string) => { websiteOnMain(website); writeFileSync(join(website, 'notes.txt'), 'scratch\n'); }],
+  ] as const) {
+    const run = manifestHandover(t, prepare);
+    assert.equal(run.status, 0, `${state}: ${run.out}`);
+    assert.deepEqual(run.copied, [`cp /tmp/latest.json ${run.destination}`], state);
+    assert.match(run.out, /MANIFEST_IN_WEBSITE=1/, state);
+    assert.ok(run.out.includes(`Wrote ${run.destination}`), state);
+  }
+});
+
+test('the manifest is not written into a website checkout where it would be committed in the wrong place', t => {
+  // Each of these went unnoticed before: the file was written wherever the
+  // checkout happened to be, and the release never reached a user.
+  for (const [state, prepare, reason] of [
+    ['a feature branch', (website: string) => { websiteOnMain(website); git(website, 'checkout', '-q', '-b', 'content/new-page'); }, /the website checkout is on branch content\/new-page, not main/],
+    ['a commit that is not on a branch', (website: string) => { websiteOnMain(website); git(website, 'checkout', '-q', '--detach'); }, /the website checkout is on branch HEAD, not main/],
+    ['main with another file changed', (website: string) => { websiteOnMain(website); writeFileSync(join(website, 'page.tsx'), 'export default function Page() { return null }\n'); }, /the website checkout has uncommitted changes besides public\/latest\.json/],
+    ['main with another change staged', (website: string) => { websiteOnMain(website); writeFileSync(join(website, 'page.tsx'), 'export default function Page() { return null }\n'); git(website, 'add', 'page.tsx'); }, /the website checkout has uncommitted changes besides public\/latest\.json/],
+    ['a folder that is not a git checkout', () => {}, /is not a git checkout/],
+    ['no website folder', null, /the website repository was not found at/],
+  ] as const) {
+    const run = manifestHandover(t, prepare);
+    assert.equal(run.status, 0, `${state}: the release goes on, and the step is left to the operator: ${run.out}`);
+    assert.deepEqual(run.copied, [], state);
+    assert.match(run.out, /MANIFEST_IN_WEBSITE=0/, state);
+    assert.match(run.out, /WARNING: latest\.json was NOT written into the website repository: /, state);
+    assert.match(run.out, reason, state);
+    assert.match(run.out, /It is at \/tmp\/latest\.json; publishing it is among the manual steps listed at the end\./, state);
+  }
+});
+
+/** The end of release.sh, from the release commit on, after a run in which `settings` held. */
+function ending(t: TestContext, settings: Record<string, string>) {
+  const tail = script.slice(script.indexOf('echo "==> Committing release artifacts'));
+  return bumpThen(t, tail, {
+    DMG_PUBLIC_URL: 'https://releases.example.test/JARVIS_9.9.9_aarch64.dmg',
+    UPDATER_URL: 'https://releases.example.test/JARVIS_9.9.9_aarch64.app.tar.gz',
+    WEBSITE_REPO: '/work/jarvis-official-website',
+    WEBSITE_MANIFEST: '/work/jarvis-official-website/public/latest.json',
+    MANIFEST_IN_WEBSITE: '1',
+    WEBSITE_REFUSAL: '',
+    ...settings,
+  });
+}
+
+/** `lines` appear in `out` in this order. */
+function inOrder(out: string, lines: string[]) {
+  const at = lines.map(line => out.indexOf(line));
+  assert.deepEqual(lines.filter((_, index) => at[index] < 0), [], 'each of these is printed');
+  assert.deepEqual(at, [...at].sort((a, b) => a - b), 'in this order');
+}
+
+test('the script does not say "Released": it says what it checked and what is still to do by hand before any user gets the update', t => {
+  const run = ending(t, {});
+  assert.equal(run.status, 0, run.out);
+  assert.doesNotMatch(run.out, /^Released\b/m);
+  inOrder(run.out, [
+    'v9.9.9 is built, notarized, uploaded, committed and tagged here. It is NOT released yet:',
+    'Checked by this run:',
+    'you confirmed that the local install started cleanly',
+    'https://releases.example.test/JARVIS_9.9.9_aarch64.dmg',
+    'https://releases.example.test/JARVIS_9.9.9_aarch64.app.tar.gz',
+    'NOT checked, and still to do by hand, in this order:',
+    'git push origin main',
+    'git push origin v9.9.9',
+    'git -C "/work/jarvis-official-website" add public/latest.json',
+    'git -C "/work/jarvis-official-website" commit -m "release: JARVIS v9.9.9"',
+    'git -C "/work/jarvis-official-website" push origin main',
+    "Wait for the website's GitHub Actions run for that push (verify, then deploy-production) to finish.",
+    'curl -fsS https://jarvis-automation.com/latest.json | jq -r .version',
+  ]);
+  assert.doesNotMatch(run.out, /cp \/tmp\/latest\.json/, 'the manifest is already in the website checkout');
+  // The website is deployed by its GitHub Actions run, not by Vercel on push.
+  assert.ok(!script.includes('Vercel auto-deploys'));
+});
+
+test('when the manifest was not written into the website checkout, copying it is the first part of that manual step', t => {
+  const run = ending(t, { MANIFEST_IN_WEBSITE: '0', WEBSITE_REFUSAL: 'the website checkout is on branch content/new-page, not main' });
+  assert.equal(run.status, 0, run.out);
+  inOrder(run.out, [
+    'It was NOT written into the website repository (the website checkout is on branch content/new-page, not main).',
+    'cp /tmp/latest.json "/work/jarvis-official-website/public/latest.json"',
+    'git -C "/work/jarvis-official-website" add public/latest.json',
+  ]);
+});
+
+test('a non-interactive release says that the app was never started', t => {
+  const run = ending(t, { JARVIS_RELEASE_NONINTERACTIVE: '1' });
+  assert.equal(run.status, 0, run.out);
+  assert.match(run.out, /the app was NOT started by this run/);
+  assert.doesNotMatch(run.out, /you confirmed that the local install started cleanly/);
 });
 
 test('release.sh is the only script that publishes a build', () => {

@@ -400,22 +400,34 @@ jq . /tmp/latest.json > /dev/null
 
 echo "==> 10/10 Publishing latest.json"
 # The in-app updater and the website /download page both read the manifest from
-# the public website (Vercel-served, publicly readable), NOT from the private S3
-# bucket. Write it into the website repo's public/ so a commit + push deploys the
-# new release. This is the "update on jarvis-automation" step.
-WEBSITE_MANIFEST="${REPO_ROOT}/../jarvis-official-website/public/latest.json"
-if [ -d "$(dirname "${WEBSITE_MANIFEST}")" ]; then
+# the public website (publicly readable), NOT from the private S3 bucket: it is
+# the file public/latest.json of the website repo. It goes live only when that
+# file is committed on main and pushed, and the website's GitHub Actions run
+# for that push (verify, then deploy-production) has finished; Vercel does not
+# deploy from git by itself. This script only writes the file. The commit and
+# the push are done by hand and are listed at the end of this script. This is
+# the "update on jarvis-automation" step.
+#
+# The file is written only into a checkout that is on main with no other
+# tracked file changed. Written into a feature branch it is committed there,
+# and the release never reaches a user, without an error anywhere.
+WEBSITE_REPO="${REPO_ROOT}/../jarvis-official-website"
+WEBSITE_MANIFEST="${WEBSITE_REPO}/public/latest.json"
+website_takes_manifest() {
+  local branch
+  [ -d "${WEBSITE_REPO}/public" ] || { echo "the website repository was not found at ${WEBSITE_REPO}"; return 1; }
+  branch="$(git -C "${WEBSITE_REPO}" rev-parse --abbrev-ref HEAD 2>/dev/null)" || { echo "${WEBSITE_REPO} is not a git checkout"; return 1; }
+  [ "${branch}" = "main" ] || { echo "the website checkout is on branch ${branch}, not main"; return 1; }
+  [ -z "$(git -C "${WEBSITE_REPO}" status --porcelain --untracked-files=no -- . ':(exclude)public/latest.json')" ] || { echo "the website checkout has uncommitted changes besides public/latest.json"; return 1; }
+}
+MANIFEST_IN_WEBSITE=0
+if WEBSITE_REFUSAL="$(website_takes_manifest)"; then
   cp /tmp/latest.json "${WEBSITE_MANIFEST}"
+  MANIFEST_IN_WEBSITE=1
   echo "Wrote ${WEBSITE_MANIFEST}"
-  echo ""
-  echo "ACTION REQUIRED — commit + push the website to publish this release:"
-  echo "  git -C \"${REPO_ROOT}/../jarvis-official-website\" add public/latest.json"
-  echo "  git -C \"${REPO_ROOT}/../jarvis-official-website\" commit -m \"release: JARVIS v${VERSION}\""
-  echo "  git -C \"${REPO_ROOT}/../jarvis-official-website\" push"
-  echo "  (Vercel auto-deploys; manifest goes live at https://jarvis-automation.com/latest.json)"
 else
-  echo "WARNING: website repo not found at ${WEBSITE_MANIFEST}."
-  echo "Copy /tmp/latest.json to jarvis-official-website/public/latest.json manually, then commit + push."
+  echo "WARNING: latest.json was NOT written into the website repository: ${WEBSITE_REFUSAL}."
+  echo "         It is at /tmp/latest.json; publishing it is among the manual steps listed at the end."
 fi
 
 # Optional S3 mirror of the manifest (harmless; not authoritative).
@@ -467,14 +479,43 @@ git commit -m "release: v${VERSION}"
 trap - EXIT
 git tag "v${VERSION}"
 
+# What this run checked, and what it did not. Nobody is offered the update
+# until the website serves the new manifest, and nothing in this script can
+# see that happen: the steps to it are the operator's, so it does not say
+# "Released".
 echo ""
-echo "Released v${VERSION}"
-echo "Manifest (live after website deploy): https://jarvis-automation.com/latest.json"
-echo "Download (DMG):  ${DMG_PUBLIC_URL}"
-echo "Updater payload: ${UPDATER_URL}"
+echo "v${VERSION} is built, notarized, uploaded, committed and tagged here. It is NOT released yet:"
+echo "no installed copy and no visitor of the download page gets it until the website serves the new manifest."
 echo ""
-echo "Push this repo:"
-echo "  git push origin main"
-echo "  git push origin v${VERSION}"
-echo "Push the website repo:"
-echo "  git -C \"${REPO_ROOT}/../jarvis-official-website\" push"
+echo "Checked by this run:"
+echo "  - the checks CI runs: frontend build, frontend tests, Rust tests, large futures guard"
+if [ "${JARVIS_RELEASE_NONINTERACTIVE:-}" = "1" ]; then
+  echo "  - the code signature of the app and of the DMG, Gatekeeper's verdict on both (Notarized Developer ID)"
+  echo "    and the notarization ticket on the DMG; the app was NOT started by this run"
+else
+  echo "  - you confirmed that the local install started cleanly"
+fi
+echo "  - both downloads are publicly reachable:"
+echo "      DMG:             ${DMG_PUBLIC_URL}"
+echo "      updater payload: ${UPDATER_URL}"
+echo "  - the update signature in latest.json is well-formed"
+echo ""
+echo "NOT checked, and still to do by hand, in this order:"
+echo "  1. Push this repo:"
+echo "       git push origin main"
+echo "       git push origin v${VERSION}"
+if [ "${MANIFEST_IN_WEBSITE}" -eq 1 ]; then
+  echo "  2. Publish the manifest. It is in the website repo, at ${WEBSITE_MANIFEST}. Commit it on main and push:"
+else
+  echo "  2. Publish the manifest. It was NOT written into the website repository (${WEBSITE_REFUSAL})."
+  echo "     Copy it into a website checkout that is on main and up to date, then commit it and push:"
+  echo "       cp /tmp/latest.json \"${WEBSITE_MANIFEST}\""
+fi
+echo "       git -C \"${WEBSITE_REPO}\" add public/latest.json"
+echo "       git -C \"${WEBSITE_REPO}\" commit -m \"release: JARVIS v${VERSION}\""
+echo "       git -C \"${WEBSITE_REPO}\" push origin main"
+echo "  3. Wait for the website's GitHub Actions run for that push (verify, then deploy-production) to finish."
+echo "     If it fails, the manifest is not live and nobody is offered the update."
+echo "  4. Confirm that the live manifest names this version. This must print ${VERSION}:"
+echo "       curl -fsS https://jarvis-automation.com/latest.json | jq -r .version"
+echo "  5. Let an installed copy of the previous version update itself from the update notice, and see that it starts."
