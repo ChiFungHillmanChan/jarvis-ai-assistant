@@ -7,7 +7,7 @@ import { createElement, useEffect, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import type { MailAccount, MailItem } from '../src/lib/mail.ts';
-import type { CalendarEventView } from '../src/lib/types.ts';
+import type { CalendarEventView, Task } from '../src/lib/types.ts';
 import { dayKey } from '../src/lib/calendar-layout.ts';
 import { GOOGLE_REVOKED } from '../src/lib/google-reconnect.ts';
 
@@ -554,6 +554,34 @@ test('the sync summary the Calendar page reads still ends with the accounts that
   const rust = readFileSync(new URL('../src-tauri/src/commands/calendar.rs', import.meta.url), 'utf8');
   assert.ok(rust.includes('let mut summary = format!("Synced {} events", main + others);'));
   assert.ok(rust.includes('summary.push_str(&format!(" ({})", problems.join(" ")));'));
+});
+
+test('what is due today stays on the Calendar page without Google Calendar, and while the first sync runs', async () => {
+  const task = (over: Partial<Task>): Task => ({ id: 1, title: 'Renew the domain', description: null, deadline: today, priority: 0, status: 'pending', source: 'manual', created_at: null, ...over });
+  const due = {
+    get_tasks: [task({}), task({ id: 2, title: 'Send the invoice', deadline: dayKey(new Date(Date.now() - 2 * 86_400_000)) }), task({ id: 3, title: 'Next year', deadline: '2099-01-01' })],
+    mail_list_items: [{ ...reply, due_date: today, due_time: '17:00' }],
+  };
+  const page = calendar({ ...due, google_accounts: google('not_connected') });
+  await until(() => page.text().includes('Renew the domain'), 'a task due today is on the page');
+  assert.ok(page.canClick('Connect Google') && page.text().includes('Google Calendar is not connected'), 'under the notice, not in place of it');
+  assert.ok(page.text().includes('Task · Due today') && page.text().includes('Send the invoiceTask · Overdue 2 days'));
+  assert.ok(!page.text().includes('Next year'), 'only what is due');
+  for (const fact of EMPTY_FACTS) assert.ok(!page.text().includes(fact), fact);
+  // A mail follow-up opens from here as it does from Today.
+  page.click('Reply to Dana about the venueEmail · Due by 17:00');
+  await until(() => page.text().includes('From your email'), 'the follow-up opens');
+  page.click('Back to today');
+  await until(() => page.text().includes('Renew the domain'), 'and the list is back');
+  page.close();
+
+  const syncing = calendar({ ...due, google_accounts: google('connected') });
+  await until(() => syncing.text().includes('Syncing your calendar with Google…'), 'the first sync runs');
+  assert.ok(syncing.text().includes('Renew the domain') && syncing.text().includes('Reply to Dana about the venue'), 'what is due does not wait for it');
+  sent('sync_calendar')[0].resolve('Synced 0 events');
+  await until(() => syncing.text().includes('No events today.'), 'then Today itself');
+  assert.equal(syncing.text().split('Renew the domain').length, 2, 'which lists it once');
+  syncing.close();
 });
 
 // Last: useTauriCommand keeps answers for 30 seconds across pages, so only this test puts an event on screen.

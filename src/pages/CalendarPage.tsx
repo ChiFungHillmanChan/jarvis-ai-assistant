@@ -202,6 +202,18 @@ export default function CalendarPage() {
   const stale = hasCalendar && [rangeKey, todayKey].some(key => fetched.current.get(key)?.ok === false)
     ? text("JARVIS could not get everything from Google Calendar just now. This is the copy saved on this Mac, and it may be incomplete. Choose Sync calendar to try again.", "JARVIS 暫時未能從 Google 日曆取得全部資料。現時顯示的是儲存在此 Mac 的副本，內容可能不完整。請按「同步日曆」重試。")
     : null;
+  // What is due comes from this Mac, not from Google: it stays while a notice about Google stands in for Today. The same rows as in TodayPanel.
+  const due = selection !== "new" && summary.due.length > 0 && <section className="cal-today__section">
+    <h3>{text("Due", "到期事項")}</h3>
+    <ul>{summary.due.map(item => {
+      const row = <><span>{item.title}</span><small className={item.overdueDays ? "is-overdue" : undefined}>{item.source === "mail" ? text("Email", "郵件") : text("Task", "工作")} · {item.overdueDays > 0
+        ? text(item.overdueDays === 1 ? "Overdue 1 day" : `Overdue ${item.overdueDays} days`, `已逾期 ${item.overdueDays} 天`)
+        : item.time ? text(`Due by ${item.time}`, `${item.time} 前到期`) : text("Due today", "今天到期")}</small></>;
+      return <li key={`${item.source}-${item.id}`}>{item.source === "mail"
+        ? <button className="cal-today__row cal-today__row--mail" onClick={() => setSelection(`mail-${item.id}`)}>{row}</button>
+        : <div className="cal-today__row">{row}</div>}</li>;
+    })}</ul>
+  </section>;
   const panel = selectedMail ? <>
     <div className="tool-panel__heading"><h2>{text("From your email", "來自郵件")}</h2>{backToToday}</div>
     <div className="cal-panel__body">
@@ -230,6 +242,7 @@ export default function CalendarPage() {
       </div>
       {connecting && <p className="tool-help">{text("Finish in your browser. JARVIS comes back to the front when Google is done.", "請在瀏覽器完成。Google 完成後，JARVIS 會自動回到前景。")}</p>}
     </div>
+    {due}
   </> : selection === "new" ? <>
     <div className="tool-panel__heading"><h2>{text("Create personal event", "新增個人活動")}</h2>{backToToday}</div>
     <div className="cal-panel__body">
@@ -239,6 +252,7 @@ export default function CalendarPage() {
   </> : todayPending ? <>
     <div className="tool-panel__heading"><h2>{text("Today", "今日")}</h2></div>
     <div className="cal-panel__body"><p className="tool-help" role="status">{google === undefined ? text("Loading…", "載入中…") : text("Syncing your calendar with Google…", "正在與 Google 同步你的日曆…")}</p></div>
+    {due}
   </> : <TodayPanel summary={summary} now={now} loading={todays.loading && !todays.data} locale={locale} text={text} onSelect={select} onSelectMail={id => setSelection(`mail-${id}`)} />;
 
   return <main className="tool-page calendar-tool-page">
