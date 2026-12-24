@@ -53,21 +53,38 @@ require_origin_main() {
 [ -z "$(git status --porcelain)" ] || { echo "commit or stash first"; exit 1; }
 require_origin_main
 
-# Source .env so option_env! macros (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
-# JARVIS_PAYMENT_API, public Cognito settings and JARVIS_AI_PROXY_URL) get baked into the release binary at compile time. dotenvy
-# at runtime is enough for `tauri dev`, but a packaged DMG has no .env to read —
-# these values must be in the env when `tauri build` runs. `set -a` exports every
-# variable the file defines, which is what option_env! reads.
-if [ -f "${REPO_ROOT}/.env" ]; then
-  set -a
-  # shellcheck disable=SC1091
-  . "${REPO_ROOT}/.env"
-  set +a
-fi
-# The dev .env also holds AI provider keys for local testing. No build reads
-# them (none is an option_env! value), and the test suite below must run as
-# CI does, with no key in the environment: some tests count which providers
-# have a key, and resolve_key reads the environment before the Keychain.
+# Read from .env the settings option_env! bakes into the release binary at
+# compile time: Google sign-in, the GitHub connection, the account settings and
+# the JARVIS AI address. dotenvy at runtime is enough for `tauri dev`, but a
+# packaged DMG has no .env to read — these values must be in the env when
+# `tauri build` runs. Only these are exported. The dev .env also holds AI
+# provider keys, payment keys and an app password for local work, and every
+# command this script runs (npm, cargo, the Tauri bundler, notarytool, aws)
+# would inherit whatever is exported here. JARVIS_REGISTRY_URL is compiled in
+# too and is deliberately not in this list: it is given on the command line
+# only, never in .env (registry/README.md).
+BUILD_SETTINGS=(GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET JARVIS_GITHUB_CLIENT_ID JARVIS_PAYMENT_API JARVIS_COGNITO_DOMAIN JARVIS_COGNITO_CLIENT_ID JARVIS_AI_PROXY_URL)
+# .env is loaded in a subshell, so nothing else it defines reaches this shell.
+# As before, a value in .env replaces one given on the command line, and a
+# .env that does not load stops the script.
+export_build_settings() {
+  local env_file="$1" exports name
+  [ -f "${env_file}" ] || return 0
+  exports="$(
+    set -e
+    # shellcheck disable=SC1090
+    . "${env_file}" >&2
+    for name in "${BUILD_SETTINGS[@]}"; do
+      [ -z "${!name+x}" ] || printf 'export %s=%q\n' "${name}" "${!name}"
+    done
+  )"
+  eval "${exports}"
+}
+export_build_settings "${REPO_ROOT}/.env"
+# The shell this script is started from may hold AI provider keys as well. No
+# build reads them (none is an option_env! value), and the test suite below
+# must run as CI does, with no key in the environment: some tests count which
+# providers have a key, and resolve_key reads the environment before the Keychain.
 unset GEMINI_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY TYPESAFE_API_KEY
 if [ -z "${GOOGLE_CLIENT_ID:-}" ]; then
   echo "WARNING: GOOGLE_CLIENT_ID not set — the shipped DMG will have no Google sign-in."
