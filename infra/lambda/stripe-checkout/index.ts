@@ -11,31 +11,73 @@ export { isLiveSubscriptionStatus } from './billing';
 const cognito = new CognitoIdentityProviderClient({});
 const RECOVERY_WINDOW_MS = 23 * 60 * 60 * 1000;
 
+// Stripe answered and refused (an expired key, a missing permission, an invalid
+// request, a rate limit), so nothing was created under the attempt. A key
+// conflict (409: another request with the key is still running), a network
+// error or a timeout is not such an answer: Stripe may hold the object.
+const REFUSALS = ['StripeAuthenticationError', 'StripePermissionError', 'StripeInvalidRequestError', 'StripeRateLimitError'];
+function definitelyRefused(error: unknown): boolean {
+  const { type, statusCode } = (error ?? {}) as { type?: string; statusCode?: number };
+  return REFUSALS.includes(type ?? '') && statusCode !== 409;
+}
+
+// Drops the marker of an attempt Stripe definitely refused, under the caller's
+// lease, so one failed call cannot keep the account from paying later. A failed
+// write leaves the marker for the next request and never hides Stripe's answer.
+async function clearAttempt(userId: string, fields: string, owner: string) {
+  try { await updateUser(userId, `REMOVE ${fields}`, {}, owner); }
+  catch { console.warn('Billing attempt not cleared; the next request recovers it'); }
+}
+
+// The customer an earlier attempt created for this account, looked up by the
+// email it was created with. The Stripe account is shared and an email proves
+// nothing, so only the identity verifyCustomer checks is accepted.
+async function customerLeftBy(stripe: Stripe, email: string, userId: string): Promise<string | null> {
+  let after: string | undefined;
+  do {
+    const page = await stripe.customers.list({ email, limit: 100, ...(after ? { starting_after: after } : {}) });
+    const own = page.data.find(c => c.metadata.userId === userId && c.metadata.project === 'jarvis');
+    if (own) return own.id;
+    after = page.has_more ? page.data.at(-1)?.id : undefined;
+  } while (after);
+  return null;
+}
+
 export async function customerFor(stripe: Stripe, userId: string, username: string, owner: string) {
   let row = await userRow(userId);
   if (row.stripeCustomerId) {
     await verifyCustomer(stripe, row.stripeCustomerId, userId);
     return row.stripeCustomerId as string;
   }
-  if (!row.customerAttemptAt) {
-    const account = await cognito.send(new AdminGetUserCommand({ UserPoolId: process.env.USER_POOL_ID!, Username: username }));
-    const email = account.UserAttributes?.find(a => a.Name === 'email')?.Value;
-    if (!email) throw new BillingError('account_email_missing', 400);
-    await updateUser(userId, 'SET customerAttemptAt = :at, customerAttemptEmail = :email', { ':at': Date.now(), ':email': email }, owner);
-    row = await userRow(userId);
-  }
   // After Stripe's idempotency window an ambiguous create cannot safely be
-  // repeated. Keep the record for reconciliation instead of risking billing
-  // the same account under another customer.
-  if (Date.now() - row.customerAttemptAt > RECOVERY_WINDOW_MS) throw new BillingError('billing_customer_reconciliation_required', 503);
-  const customer = await stripe.customers.create({ email: row.customerAttemptEmail, metadata: { userId, project: 'jarvis' } }, {
-    idempotencyKey: `customer:${process.env.ENV}:${userId}`,
-  });
-  await updateUser(userId, 'SET stripeCustomerId = :customer, email = :email REMOVE customerAttemptAt, customerAttemptEmail', { ':customer': customer.id, ':email': row.customerAttemptEmail }, owner);
-  return customer.id;
+  // repeated under its key. Reconcile instead: adopt the customer that attempt
+  // left in Stripe, or, when it left none, start a new attempt.
+  const stale = row.customerAttemptAt && Date.now() - row.customerAttemptAt > RECOVERY_WINDOW_MS;
+  let customerId = stale ? await customerLeftBy(stripe, row.customerAttemptEmail, userId) : null;
+  if (!customerId) {
+    if (!row.customerAttemptAt || stale) {
+      const account = await cognito.send(new AdminGetUserCommand({ UserPoolId: process.env.USER_POOL_ID!, Username: username }));
+      const email = account.UserAttributes?.find(a => a.Name === 'email')?.Value;
+      if (!email) throw new BillingError('account_email_missing', 400);
+      await updateUser(userId, 'SET customerAttemptAt = :at, customerAttemptEmail = :email', { ':at': Date.now(), ':email': email }, owner);
+      row = await userRow(userId);
+    }
+    try {
+      customerId = (await stripe.customers.create({ email: row.customerAttemptEmail, metadata: { userId, project: 'jarvis' } }, {
+        idempotencyKey: `customer:${process.env.ENV}:${userId}`,
+      })).id;
+    } catch (error) {
+      if (definitelyRefused(error)) await clearAttempt(userId, 'customerAttemptAt, customerAttemptEmail', owner);
+      throw error;
+    }
+  }
+  await updateUser(userId, 'SET stripeCustomerId = :customer, email = :email REMOVE customerAttemptAt, customerAttemptEmail', { ':customer': customerId, ':email': row.customerAttemptEmail }, owner);
+  return customerId;
 }
 
 async function createAttempt(stripe: Stripe, userId: string, customer: string, row: Record<string, any>) {
+  // The handler clears such an attempt before coming here; this keeps a create
+  // from ever being sent under a key older than the window.
   if (Date.now() - row.checkoutAttemptAt > RECOVERY_WINDOW_MS) throw new BillingError('billing_checkout_reconciliation_required', 503);
   // Older durable attempts omitted Stripe's locale parameter. Preserve that
   // exact request on recovery; adding it would change an existing idempotency key.
@@ -78,7 +120,10 @@ async function activePromotionCode(stripe: Stripe, code: string) {
 
 // Stripe refusing a discount (expired, redeemed out, restricted) is a definite
 // answer: no session exists under this attempt, so it is cleared and the app
-// shows "code not recognised". Any other failure keeps the attempt for recovery.
+// shows "code not recognised". Any other definite refusal clears the attempt
+// too, so the next request starts a new one with the settings then in force,
+// and is rethrown as it is. A failure that is no such answer keeps the attempt
+// for recovery.
 async function createOrRejectCode(stripe: Stripe, userId: string, customer: string, row: Record<string, any>, owner: string) {
   try {
     return await createAttempt(stripe, userId, customer, row);
@@ -89,6 +134,7 @@ async function createOrRejectCode(stripe: Stripe, userId: string, customer: stri
       await updateUser(userId, `REMOVE ${ATTEMPT_FIELDS}`, {}, owner);
       throw new BillingError('invalid_code', 400);
     }
+    if (definitelyRefused(error)) await clearAttempt(userId, ATTEMPT_FIELDS, owner);
     throw error;
   }
 }
@@ -143,7 +189,13 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
       if (code && !promotionCode) throw new BillingError('invalid_code', 400);
       const trialDays = promotionCode || history.some(s => s.status !== 'incomplete_expired') ? 0 : trialDaysFor(tier, configuredTrialDays);
       let row = await userRow(userId);
-      if (row.checkoutAttemptId) {
+      // An attempt past the recovery window that never recorded a session
+      // cannot be repeated under its key, and its URL was returned to no one.
+      // It is cleared: every open session of the customer is expired below and
+      // the subscriptions are listed again before a new session is created.
+      if (row.checkoutAttemptId && !row.checkoutSessionId && Date.now() - row.checkoutAttemptAt > RECOVERY_WINDOW_MS) {
+        await updateUser(userId, `REMOVE ${ATTEMPT_FIELDS}`, {}, owner);
+      } else if (row.checkoutAttemptId) {
         // Recover an ambiguous create before permitting a different tier. The
         // durable attempt keeps exactly the same Stripe parameters on retries.
         const sessionId = row.checkoutSessionId || (await createOrRejectCode(stripe, userId, customer, row, owner)).id;
