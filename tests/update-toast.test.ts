@@ -9,6 +9,7 @@ import {
   isToastVisible,
   type PendingUpdate,
 } from '../src/lib/update.ts';
+import { translate, type UiLocale } from '../src/i18n/catalog.ts';
 
 // The toast is the only update affordance in the app, so the rules that decide
 // when an update downloads, when the toast is on screen and what Restart does
@@ -185,6 +186,18 @@ test('after a few failed downloads the toast says so, and the download is tried 
   state = runner.getState();
   assert.equal(state.phase, 'ready');
   assert.equal(isToastVisible(state), true);
+});
+
+test('the failure notice says what happens next: JARVIS tries again by itself, without being opened again', async () => {
+  const { runner, fire, attempts } = await afterFailedQuickTries();
+  const state = runner.getState();
+  assert.equal(state.phase, 'download-failed');
+  // The heading UpdateToast.tsx shows in this phase.
+  const said = (locale: UiLocale) => translate(locale, 'updateDownloadFailed', { version: state.version! });
+  assert.equal(said('en'), 'Could not download JARVIS 0.5.17. JARVIS will try again later.');
+  assert.equal(said('zh-HK'), '未能下載 JARVIS 0.5.17。JARVIS 稍後會自動再試。');
+  await fire(RECHECK_MS);
+  assert.equal(attempts.length, MAX_DOWNLOAD_ATTEMPTS + 1, 'and it does, in the same session');
 });
 
 test('the failure notice goes away when a later check finds the update was withdrawn', async () => {
