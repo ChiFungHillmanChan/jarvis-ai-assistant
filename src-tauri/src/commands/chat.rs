@@ -176,6 +176,25 @@ fn answered<'a>(
     }
 }
 
+/// What a message asks to find in earlier chat: the words after the phrase
+/// that asks ("what did I say about the budget" asks for "about the
+/// budget"). None when the message holds no such phrase.
+///
+/// "search for" and "remember when" are not such phrases: they open ordinary
+/// requests ("search for emails from Mary"), which were answered with a
+/// summary of earlier chat whenever an earlier message held the same words.
+///
+/// The phrase is found in an ASCII-lowercased copy, whose byte offsets are
+/// the message's own. `to_lowercase` changes the length of a few letters
+/// ("İ" grows by a byte), and an offset found in that copy panicked when the
+/// message was cut at it.
+fn history_search_topic(message: &str) -> Option<String> {
+    const ASKS: [&str; 4] = ["what did i tell you", "what did i say", "find our conversation about", "what did we discuss"];
+    let lower = message.to_ascii_lowercase();
+    let after = ASKS.iter().find_map(|ask| lower.find(ask).map(|at| &message[at + ask.len()..]))?;
+    Some(after.trim().trim_matches(|c: char| c == '?' || c == '.' || c == '"').to_string())
+}
+
 async fn send_scoped(
     app_handle: &tauri::AppHandle,
     db: &Arc<Database>,
@@ -220,25 +239,8 @@ async fn send_scoped(
     let router = router.lock().map_err(|e| e.to_string())?.clone();
 
     // Check if user is searching conversation history
-    let search_keywords = [
-        "what did i tell you",
-        "what did i say",
-        "remember when",
-        "search for",
-        "find our conversation about",
-        "what did we discuss",
-    ];
     let msg_lower = message.to_lowercase();
-    if search_keywords.iter().any(|kw| msg_lower.contains(kw)) {
-        let topic = search_keywords
-            .iter()
-            .filter_map(|kw| msg_lower.find(kw).map(|pos| &message[pos + kw.len()..]))
-            .next()
-            .unwrap_or(&message)
-            .trim()
-            .trim_matches(|c: char| c == '?' || c == '.' || c == '"')
-            .to_string();
-
+    if let Some(topic) = history_search_topic(&message) {
         if !topic.is_empty() {
             let db_arc2 = db.clone();
             let search_session = session_id.clone();
@@ -704,6 +706,33 @@ mod tests {
         let found = search_history(&db, "s1", "flights", Some(next)).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].1, "book flights to Tokyo");
+    }
+
+    /// "İ" grows by a byte when lowercased, so the place a phrase was found
+    /// in the lowercased message was past the end of the message itself, or
+    /// inside the character after the phrase: the turn panicked and the
+    /// window waited for an answer until the app was relaunched.
+    #[test]
+    fn a_letter_that_changes_length_when_lowercased_does_not_panic_the_history_search() {
+        assert_eq!(history_search_topic("İ what did i say").as_deref(), Some(""));
+        assert_eq!(history_search_topic("İ what did i say你好").as_deref(), Some("你好"));
+        // "ẞ" shrinks by a byte instead, which cut the topic short.
+        assert_eq!(history_search_topic("ẞ what did we discuss about rent?").as_deref(), Some("about rent"));
+    }
+
+    /// Only a message that asks about earlier chat in so many words is
+    /// answered from it. "search for" and "remember when" were on the list,
+    /// so "search for emails from Mary" got a summary of earlier chat in
+    /// place of the search whenever an earlier message held the same words.
+    #[test]
+    fn only_a_question_about_earlier_chat_searches_the_history() {
+        assert_eq!(history_search_topic("What did I say about the budget?").as_deref(), Some("about the budget"));
+        assert_eq!(history_search_topic("what did I tell you about my sister").as_deref(), Some("about my sister"));
+        assert_eq!(history_search_topic("Find our conversation about \"flights\".").as_deref(), Some("flights"));
+        assert_eq!(history_search_topic("What did we discuss yesterday").as_deref(), Some("yesterday"));
+        for ordinary in ["search for emails from Mary", "Search for flights to Tokyo", "Remember when my flight leaves", "remember when we met? Add it to my calendar", "What is on my calendar today?"] {
+            assert_eq!(history_search_topic(ordinary), None, "{ordinary}");
+        }
     }
 
     #[test]
