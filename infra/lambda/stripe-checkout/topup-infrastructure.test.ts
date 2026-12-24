@@ -39,7 +39,7 @@ const routeTarget = (t: any, routeKey: string) => {
   return { route, functionId: integration.Properties.IntegrationUri['Fn::GetAtt'][0] };
 };
 
-test('POST /topup, GET /usage and GET /billing/history need a Cognito access token; /topup is throttled like /checkout', () => {
+test('POST /topup, GET /usage and GET /billing/history need a Cognito access token; /topup has its own throttle, the same as /checkout', () => {
   const t = template();
   const targets: Record<string, string> = { 'POST /topup': 'stripe-topup', 'GET /usage': 'ai-history', 'GET /billing/history': 'ai-history' };
   for (const [routeKey, name] of Object.entries(targets)) {
@@ -49,7 +49,8 @@ test('POST /topup, GET /usage and GET /billing/history need a Cognito access tok
     assert.equal(functionId, fnId(t, name), routeKey);
   }
   const [stageId, stage] = entries(t, 'AWS::ApiGatewayV2::Stage')[0];
-  assert.deepEqual(stage.Properties.RouteSettings['POST /topup'], { ThrottlingRateLimit: 2, ThrottlingBurstLimit: 5 });
+  assert.deepEqual(stage.Properties.RouteSettings['POST /topup'], { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 });
+  assert.deepEqual(stage.Properties.RouteSettings['POST /topup'], stage.Properties.RouteSettings['POST /checkout']);
   // API Gateway refuses route settings for a route that does not exist yet.
   const topUpRouteId = entries(t, 'AWS::ApiGatewayV2::Route').find(([, r]) => r.Properties.RouteKey === 'POST /topup')![0];
   assert.ok(asList(t.Resources[stageId].DependsOn).includes(topUpRouteId), 'the stage waits for the /topup route');

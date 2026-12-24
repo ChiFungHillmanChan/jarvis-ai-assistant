@@ -18,6 +18,8 @@ import { HttpJwtAuthorizer } from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
 import { Construct } from 'constructs';
 import * as path from 'path';
 import type { AiTables } from './data-stack';
+import { AI_PROXY_NAMESPACE, BILLING_NAMESPACE, logMetric } from './metric-names';
+import type { BillingEmbeddedMetric, LogMetric } from './metric-names';
 
 export interface PaymentStackProps extends cdk.StackProps {
   envName: string;
@@ -42,6 +44,10 @@ export class PaymentStack extends cdk.Stack {
     const stripeSecrets = new sm.Secret(this, 'StripeSecrets', {
       secretName: `jarvis/${props.envName}/stripe`,
       description: 'Stripe webhook signing secret + restricted API key',
+      // DO NOT EDIT generateSecretString, in any env (audit id DATA-08). The real Stripe key and signing secret are
+      // written into this secret by hand after the first deploy. Any change to this block makes CloudFormation
+      // generate the secret value again, which overwrites them with the placeholder below and stops checkout, the
+      // portal and the webhook. lambda/stripe-webhook/monitoring-infrastructure.test.ts pins the block.
       generateSecretString: {
         secretStringTemplate: JSON.stringify({
           webhookSecret: 'PLACEHOLDER_whsec_xxx',
@@ -49,6 +55,8 @@ export class PaymentStack extends cdk.Stack {
         }),
         generateStringKey: 'placeholder',
       },
+      // The prod secret holds the live key: it stays when the stack is deleted or CloudFormation replaces the resource.
+      removalPolicy: props.envName === 'prod' ? cdk.RemovalPolicy.RETAIN : undefined,
     });
 
     // Supply the independent Stripe account's real price IDs at synth time.
@@ -122,13 +130,16 @@ export class PaymentStack extends cdk.Stack {
     // the same name fails the deployment with "already exists". logRetention is a custom resource that sets the
     // retention on the existing group, and creates the group where it is missing.
     const logRetention = logs.RetentionDays.ONE_MONTH;
+    // The four functions that call Stripe: a slow Stripe answer must not end the invocation half way through a
+    // change. 25 seconds stays below API Gateway's 30 second limit and far below the 120 second billing lock.
+    const stripeTimeout = cdk.Duration.seconds(25);
 
     const webhookFn = new nodejs.NodejsFunction(this, 'StripeWebhookFn', {
       functionName: `jarvis-${props.envName}-stripe-webhook`,
       runtime: lambda.Runtime.NODEJS_24_X,
       entry: path.join(__dirname, '../lambda/stripe-webhook/index.ts'),
       handler: 'handler',
-      timeout: cdk.Duration.seconds(10),
+      timeout: stripeTimeout,
       memorySize: 256,
       logRetention,
       environment: {
@@ -155,7 +166,7 @@ export class PaymentStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_24_X,
       entry: path.join(__dirname, '../lambda/stripe-checkout/index.ts'),
       handler: 'handler',
-      timeout: cdk.Duration.seconds(10),
+      timeout: stripeTimeout,
       memorySize: 256,
       logRetention,
       environment: {
@@ -179,7 +190,7 @@ export class PaymentStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_24_X,
       entry: path.join(__dirname, '../lambda/stripe-checkout/topup.ts'),
       handler: 'handler',
-      timeout: cdk.Duration.seconds(10),
+      timeout: stripeTimeout,
       memorySize: 256,
       logRetention,
       environment: {
@@ -206,7 +217,7 @@ export class PaymentStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_24_X,
       entry: path.join(__dirname, '../lambda/stripe-portal/index.ts'),
       handler: 'handler',
-      timeout: cdk.Duration.seconds(10),
+      timeout: stripeTimeout,
       memorySize: 256,
       logRetention,
       environment: {
@@ -443,7 +454,7 @@ export class PaymentStack extends cdk.Stack {
       description: 'JARVIS control-plane API (payments, account)',
       corsPreflight: undefined,
     });
-    httpApi.addRoutes({
+    const webhookRoutes = httpApi.addRoutes({
       path: '/stripe/webhook',
       methods: [apigwv2.HttpMethod.POST],
       integration: new apigwv2Integ.HttpLambdaIntegration('WebhookIntegration', webhookFn),
@@ -460,7 +471,7 @@ export class PaymentStack extends cdk.Stack {
       integration: new apigwv2Integ.HttpLambdaIntegration('PortalIntegration', portalFn),
       ...authorised,
     });
-    httpApi.addRoutes({
+    const meRoutes = httpApi.addRoutes({
       path: '/me',
       methods: [apigwv2.HttpMethod.GET],
       integration: new apigwv2Integ.HttpLambdaIntegration('MeIntegration', meFn),
@@ -473,9 +484,8 @@ export class PaymentStack extends cdk.Stack {
       ...authorised,
     });
     const historyIntegration = new apigwv2Integ.HttpLambdaIntegration('AiHistoryIntegration', historyFn);
-    for (const historyPath of ['/usage', '/billing/history']) {
-      httpApi.addRoutes({ path: historyPath, methods: [apigwv2.HttpMethod.GET], integration: historyIntegration, ...authorised });
-    }
+    const historyRoutes = ['/usage', '/billing/history'].flatMap(historyPath =>
+      httpApi.addRoutes({ path: historyPath, methods: [apigwv2.HttpMethod.GET], integration: historyIntegration, ...authorised }));
     const accessRequestRoutes = httpApi.addRoutes({
       path: '/me/ai-access-request',
       methods: [apigwv2.HttpMethod.POST],
@@ -491,33 +501,112 @@ export class PaymentStack extends cdk.Stack {
     // RouteSettings uses plain route-key strings, so CloudFormation cannot infer
     // these dependencies. API Gateway rejects stage updates until every named
     // route exists; ordering also keeps routes present during stage rollback.
-    for (const route of [...checkoutRoutes, ...portalRoutes, ...accessRequestRoutes, ...topUpRoutes]) {
+    for (const route of [...webhookRoutes, ...checkoutRoutes, ...portalRoutes, ...meRoutes, ...topUpRoutes, ...historyRoutes, ...accessRequestRoutes]) {
       defaultStage.addDependency(route.node.defaultChild as apigwv2.CfnRoute);
     }
+    // What a route with no entry below gets: today only GET /v1/registry, which the Registry stack adds to this API.
     defaultStage.defaultRouteSettings = {
       throttlingRateLimit: 10,
       throttlingBurstLimit: 20,
     };
+    // A route's bucket is shared by all its callers, so each route has its own, large enough that one caller cannot
+    // empty it and lock everyone else out (audit id shared-route-throttle-lockout).
+    const read = { ThrottlingRateLimit: 50, ThrottlingBurstLimit: 100 };
+    const toStripe = { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 };
     // routeSettings is untyped JSON passed to CloudFormation verbatim, so its keys must be PascalCase.
     defaultStage.routeSettings = {
-      // Real usage is single-digit requests per minute: one click per upgrade.
-      'POST /portal': {
-        ThrottlingRateLimit: 2,
-        ThrottlingBurstLimit: 5,
-      },
-      'POST /checkout': {
-        ThrottlingRateLimit: 2,
-        ThrottlingBurstLimit: 5,
-      },
+      'GET /me': read,
+      'GET /usage': read,
+      'GET /billing/history': read,
+      // Each of these calls Stripe.
+      'POST /checkout': toStripe,
+      'POST /portal': toStripe,
+      'POST /topup': toStripe,
+      // Its own bucket: Stripe's events are never refused because app users emptied another route's.
+      'POST /stripe/webhook': read,
+      // Unchanged: neither a read nor a call to Stripe, and a user asks for access at most once a day.
       'POST /me/ai-access-request': {
         ThrottlingRateLimit: 2,
         ThrottlingBurstLimit: 5,
       },
-      'POST /topup': {
-        ThrottlingRateLimit: 2,
-        ThrottlingBurstLimit: 5,
-      },
     };
+
+    // The access log says which route was called, what it answered and how long it took, and nothing that
+    // identifies a person: no source IP, no user agent, no authorizer claim. Every value is quoted because a
+    // variable with no value prints as "-", and the line must stay valid JSON for the metric filter below.
+    const accessLogs = new logs.LogGroup(this, 'PaymentApiAccessLogs', {
+      logGroupName: `/aws/vendedlogs/apigateway/jarvis-${props.envName}-payments`,
+      retention: logRetention,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    defaultStage.accessLogSettings = {
+      destinationArn: accessLogs.logGroupArn,
+      format: JSON.stringify({
+        requestId: '$context.requestId',
+        routeKey: '$context.routeKey',
+        status: '$context.status',
+        responseLatency: '$context.responseLatency',
+        integrationStatus: '$context.integrationStatus',
+      }),
+    };
+
+    // Every alarm below emails the credit-alerts topic above, whose subscription is already confirmed. Each fires
+    // when its metric, summed over five minutes, reaches the threshold.
+    const fiveMinutes = { statistic: 'Sum', period: cdk.Duration.minutes(5) };
+    const alarm = (id: string, name: string, alarmDescription: string, metric: cw.IMetric, threshold = 1) =>
+      new cw.Alarm(this, id, {
+        alarmName: `jarvis-${props.envName}-${name}`,
+        alarmDescription,
+        metric,
+        threshold,
+        evaluationPeriods: 1,
+        comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cw.TreatMissingData.NOT_BREACHING,
+      }).addAlarmAction(new cwActions.SnsAction(creditAlerts));
+
+    for (const [id, name, fn] of [
+      ['Me', 'me', meFn],
+      ['StripeWebhook', 'stripe-webhook', webhookFn],
+      ['StripeCheckout', 'stripe-checkout', checkoutFn],
+      ['StripeTopUp', 'stripe-topup', topUpFn],
+      ['StripePortal', 'stripe-portal', portalFn],
+      ['AiAccessRequest', 'ai-access-request', accessRequestFn],
+      ['AiHistory', 'ai-history', historyFn],
+    ] as const) {
+      alarm(`${id}ErrorsAlarm`, `${name}-errors`, `An invocation of jarvis-${props.envName}-${name} ended in an unhandled error: a crash or a timeout.`, fn.metricErrors(fiveMinutes));
+    }
+    alarm('Api5xxAlarm', 'api-5xx', 'The control-plane HTTP API answered a request with 5xx.', httpApi.metricServerError(fiveMinutes));
+
+    // The billing functions write these two as embedded metrics: BillingFailure for an answer of 500 or above
+    // (also per function, which the dashboard charts), WebhookInvalidSignature for a webhook call that Stripe did
+    // not sign with the secret this env holds.
+    const billing = (metricName: BillingEmbeddedMetric) =>
+      new cw.Metric({ namespace: BILLING_NAMESPACE, metricName, dimensionsMap: { Env: props.envName }, ...fiveMinutes });
+    alarm('BillingFailureAlarm', 'billing-failure', 'Checkout, top-up, the portal or the Stripe webhook answered 5xx: see the billing_failed line in that function\'s log.', billing('BillingFailure'));
+    alarm('WebhookInvalidSignatureAlarm', 'webhook-invalid-signature',
+      'A call to the Stripe webhook had an invalid signature: the signing secret is wrong (after a rotation or a new endpoint), or someone else is calling the URL.',
+      billing('WebhookInvalidSignature'));
+
+    const counted = (id: string, name: LogMetric, namespace: string, logGroup: logs.ILogGroup, field: string, value: string) =>
+      new logs.MetricFilter(this, id, {
+        logGroup,
+        filterPattern: logs.FilterPattern.stringValue(field, '=', value),
+        metricNamespace: namespace,
+        metricName: logMetric(name, props.envName),
+        metricValue: '1',
+        unit: cw.Unit.COUNT,
+      });
+    // A request that a route throttle refused never reaches a function, so it is counted from the access log.
+    alarm('ApiThrottledAlarm', 'api-throttled', '20 or more requests were refused by a route throttle (HTTP 429) in 5 minutes.',
+      counted('ApiThrottledFilter', 'ApiThrottled', BILLING_NAMESPACE, accessLogs, '$.status', '429').metric(fiveMinutes), 20);
+    // GET /me gives automatic trials as the proxy does and writes the same two log lines, so they count into the
+    // proxy's metrics; the AI proxy stack alarms on created trials. meFn.logGroup comes from the retention custom
+    // resource, so each filter is created after the log group exists.
+    counted('MeTrialCreatedFilter', 'TrialCreated', AI_PROXY_NAMESPACE, meFn.logGroup, '$.event', 'auto_trial_created');
+    alarm('MeTrialRefusedAlarm', 'me-trial-refused', 'An automatic trial was refused, by GET /me or by the AI proxy (both count into this metric): the day\'s limit is reached or the account is not eligible.',
+      counted('MeTrialRefusedFilter', 'TrialRefused', AI_PROXY_NAMESPACE, meFn.logGroup, '$.event', 'auto_trial_refused').metric(fiveMinutes));
+    alarm('MeFailedAlarm', 'me-failed', 'GET /me answered 5xx: the app cannot load the account of a signed-in user.',
+      counted('MeFailedFilter', 'MeFailed', AI_PROXY_NAMESPACE, meFn.logGroup, '$.event', 'me_failed').metric(fiveMinutes));
 
     this.webhookUrl = `${httpApi.apiEndpoint}/stripe/webhook`;
     const checkoutUrl = `${httpApi.apiEndpoint}/checkout`;
