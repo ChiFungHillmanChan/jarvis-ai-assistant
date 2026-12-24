@@ -119,7 +119,7 @@ async fn sync_main(db: &Database, auth: &GoogleAuth, has_others: bool, time_min:
             return Err(calendar_not_allowed(crate::ai::bedrock::UiLanguage::read(db)));
         }
         let fetched = with_main_token(auth, token, |token| async move { cal::fetch_events_detailed(&token, time_min, time_max).await }).await?;
-        cal::save_to_db(db, &fetched, time_min, time_max, cal::MAIN_ACCOUNT)?;
+        cal::save_to_db(db, &fetched, time_min, time_max, cal::MAIN_ACCOUNT).map_err(|e| crate::mail::in_ui_language(db, e))?;
         Ok::<usize, String>(fetched.events.len())
     }
     .await)

@@ -72,11 +72,11 @@ const SENTENCES: &[(&str, &str)] = &[
     ("OpenAI 回覆格式無效，請重試。", "OpenAI's reply was not in the expected format. Please try again."),
     ("OpenAI 未能完成分析，請減少資料、換一個模型或者重試。", "OpenAI could not finish the analysis. Reduce the content, choose another model or try again."),
     ("OpenAI 回覆未完成或格式無效，請重試。", "OpenAI's reply was incomplete or not in the expected format. Please try again."),
-    ("OpenAI 未能提供呢次分析，請調整資料或者重試。", "OpenAI declined this analysis. Change the content or try again."),
+    ("OpenAI 未能提供這次分析，請調整資料或者重試。","OpenAI declined this analysis. Change the content or try again."),
     ("OpenAI 回覆包含未支援內容，請重試。", "OpenAI's reply held content JARVIS does not support. Please try again."),
     ("OpenAI 沒有文字回覆，請更換模型或重試。", "OpenAI returned no text. Choose another model or try again."),
     // triage.rs
-    ("OpenAI 回覆格式無效。", "The AI's reply was not in the expected format."),
+    ("AI 回覆的格式無效。", "The AI's reply was not in the expected format."),
     // store.rs
     ("找不到指定資料，請重新整理。", "That item was not found. Refresh and try again."),
     ("未知的郵件分類。", "That mail category is not known."),
@@ -88,6 +88,8 @@ const SENTENCES: &[(&str, &str)] = &[
     ("請選擇本機、AWS Bedrock、OpenAI 或所選 AI。", "Choose the local model, AWS Bedrock, OpenAI or your chosen AI."),
     ("項目狀態不正確。", "The item's status is not valid."),
     ("提醒時間格式不正確。", "The reminder time is not in the expected format."),
+    // db.rs (UNENCRYPTED_SYNC_PAUSED)
+    ("此 Mac 上的 JARVIS 資料庫未能加密，郵件及日曆同步已暫停。請重新啟動 JARVIS，並在 macOS 要求存取鑰匙圈時選擇「允許」。", "The JARVIS database on this Mac could not be encrypted, so mail and calendar sync are paused. Restart JARVIS, and choose Allow when macOS asks for access to the Keychain."),
 ];
 
 #[cfg(test)]
@@ -106,6 +108,9 @@ mod tests {
         assert_eq!(in_ui_language(&db, citation.into()), "The model's reply cited the mail incorrectly or not at all. Choose another model or try again.");
         assert_eq!(in_ui_language(&db, "內容不可留空或超過 80 字。".into()), "This cannot be left empty or be longer than 80 characters.");
         assert_eq!(in_ui_language(&db, "本機電郵資料操作失敗：database is locked".into()), "The mail data on this Mac could not be read or changed: database is locked");
+        // The pause of a database that could not be encrypted, as sync gives it.
+        let paused = crate::db::TEST_STORED_UNENCRYPTED.sync_scope(true, crate::db::require_encrypted_for_google_data).unwrap_err();
+        assert_eq!(in_ui_language(&db, paused), "The JARVIS database on this Mac could not be encrypted, so mail and calendar sync are paused. Restart JARVIS, and choose Allow when macOS asks for access to the Keychain.");
         // What is not one of these sentences is not touched.
         for other in [crate::auth::google::WRONG_ACCOUNT, crate::plan::PRO_REQUIRED, "settings_changed", "{\"jarvis_ai\":{}}"] {
             assert_eq!(in_ui_language(&db, other.into()), other);
@@ -122,13 +127,18 @@ mod tests {
     /// back to reaching the English interface in Chinese, unnoticed.
     #[test]
     fn every_sentence_here_is_one_the_mail_code_still_writes() {
-        let written: String = [include_str!("analysis.rs"), include_str!("openai.rs"), include_str!("triage.rs"), include_str!("store.rs")]
+        let written: String = [include_str!("analysis.rs"), include_str!("openai.rs"), include_str!("triage.rs"), include_str!("store.rs"), include_str!("../db.rs")]
             .iter()
             .map(|source| source.split("\nmod tests {").next().unwrap_or(source))
             .collect();
         for (zh, en) in SENTENCES {
             assert!(written.contains(&format!("\"{zh}\"")), "no longer written by the mail code: {zh}");
             assert!(en.is_ascii() && en.ends_with('.'), "{en}");
+            // Written Chinese, and the same provider named on both sides or on neither.
+            assert!(!zh.contains(['呢', '嘅', '咗', '喺', '唔', '冇', '佢', '啲']), "{zh}");
+            for provider in ["OpenAI", "Ollama", "AWS"] {
+                assert_eq!(zh.contains(provider), en.contains(provider), "{zh} / {en}");
+            }
         }
         assert!(written.contains("\"本機電郵資料操作失敗：{e}\""));
         assert!(written.contains("\"內容不可留空或超過 {max} 字。\""));
