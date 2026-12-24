@@ -27,10 +27,11 @@ If an item fails, stop, fix it, and start again from section 1.
       line of the Chinese notes does not name the version. When the English one does not,
       it prints a NOTE and goes on, and the English download page shows the Chinese notes.
 - [ ] 1.4 **Credentials on this Mac.** `TAURI_SIGNING_PRIVATE_KEY` is set in the shell
-      (the key that signs updates). The notarytool keychain profile exists
-      (`NOTARYTOOL_PROFILE`, default `jarvis-notarytool`). The Developer ID certificate
-      named in `src-tauri/tauri.conf.json` is in the keychain. The AWS profile for the
-      upload works (`AWS_PROFILE`, default `jarvis-release-bot`).
+      (the key that signs updates), with `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` when the
+      key has a password; neither is read from `.env`. The notarytool keychain profile
+      exists (`NOTARYTOOL_PROFILE`, default `jarvis-notarytool`). The Developer ID
+      certificate named in `src-tauri/tauri.conf.json` is in the keychain. The AWS
+      profile for the upload works (`AWS_PROFILE`, default `jarvis-release-bot`).
 - [ ] 1.5 **`.env` holds the production values.** The build compiles in seven settings,
       and only these are read from `.env` at the repo root: `GOOGLE_CLIENT_ID`,
       `GOOGLE_CLIENT_SECRET`, `JARVIS_GITHUB_CLIENT_ID` (optional), `JARVIS_PAYMENT_API`,
