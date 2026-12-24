@@ -11,6 +11,7 @@ export function useVoiceState() {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let unlistenError: (() => void) | undefined;
     let mounted = true;
 
     async function subscribe() {
@@ -25,6 +26,13 @@ export function useVoiceState() {
             setState(previous => sameVoiceState(previous, event.payload) ? previous : event.payload);
           }
         });
+        // A recording that reaches its time limit is ended by the backend. No
+        // press waits for that result, so its failure arrives as this event.
+        unlistenError = await listen<{ error: string }>("voice-error", (event) => {
+          if (mounted) {
+            setError(event.payload.error);
+          }
+        });
       } catch (e) {
         if (mounted) {
           setError(String(e));
@@ -37,6 +45,7 @@ export function useVoiceState() {
     return () => {
       mounted = false;
       unlisten?.();
+      unlistenError?.();
     };
   }, []);
 

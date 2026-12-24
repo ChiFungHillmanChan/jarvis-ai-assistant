@@ -14,7 +14,7 @@ pub mod wake_word;
 use audio_router::AudioRouter;
 use transcribe::{LocalTranscriber, Transcriber};
 use tts::TextToSpeech;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::Emitter;
 
@@ -46,6 +46,9 @@ pub struct VoiceEngine {
     pub app_handle: Option<JarvisAppHandle>,
     pub db: Arc<crate::db::Database>,
     mic_emitter_active: Arc<AtomicBool>,
+    /// Counts push-to-talk recordings, so the limit set for one recording
+    /// never ends a later one.
+    ptt_recordings: AtomicU64,
 }
 
 impl VoiceEngine {
@@ -69,6 +72,7 @@ impl VoiceEngine {
             app_handle,
             db: Arc::clone(db),
             mic_emitter_active: Arc::new(AtomicBool::new(false)),
+            ptt_recordings: AtomicU64::new(0),
         }
     }
 
@@ -82,6 +86,17 @@ impl VoiceEngine {
     }
 
     pub fn get_state(&self) -> VoiceState { self.state.lock().unwrap().clone() }
+
+    /// Numbers the push-to-talk recording that is about to start.
+    pub fn begin_recording(&self) -> u64 {
+        self.ptt_recordings.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// True while recording `number` is the one in progress: no press has
+    /// ended it and no later recording has started.
+    pub fn is_recording(&self, number: u64) -> bool {
+        self.ptt_recordings.load(Ordering::SeqCst) == number && self.get_state() == VoiceState::Listening
+    }
 
     /// Why a spoken request could not be transcribed right now, in the
     /// interface language, or None when it can: the chosen AI's
@@ -502,6 +517,29 @@ mod tests {
         let commands = include_str!("commands.rs");
         assert!(commands.contains("engine.unavailable_reason()"), "start_listening gives that reason");
         assert!(!commands.contains("Add a Gemini API key"), "and has no message of its own");
+    }
+
+    /// The limit that ends a recording nobody finished belongs to that
+    /// recording alone. Once a press has ended it there is nothing left to
+    /// end, and a recording started later has its own limit: the earlier one
+    /// must not cut it short.
+    #[test]
+    fn a_recording_limit_ends_only_the_recording_it_was_set_for() {
+        use super::{VoiceEngine, VoiceState};
+        let engine = VoiceEngine::new(&std::sync::Arc::new(crate::db::test_database()), None);
+        let first = engine.begin_recording();
+        engine.set_state_and_emit(VoiceState::Listening);
+        assert!(engine.is_recording(first), "still running: its limit ends it");
+        engine.set_state_and_emit(VoiceState::Processing);
+        assert!(!engine.is_recording(first), "a press ended it first");
+
+        let second = engine.begin_recording();
+        assert!(!engine.is_recording(first), "not the first one's any more, even before the second is listening");
+        engine.set_state_and_emit(VoiceState::Listening);
+        assert!(!engine.is_recording(first), "the first limit leaves the second recording alone");
+        assert!(engine.is_recording(second));
+        engine.set_state_and_emit(VoiceState::Idle);
+        assert!(!engine.is_recording(second));
     }
 
     /// The recording waits for the consent its terms need: Gemini's card

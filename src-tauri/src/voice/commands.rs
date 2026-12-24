@@ -5,7 +5,7 @@ use crate::voice::tts::StreamingTts;
 use crate::voice::{VoiceEngine, VoiceState};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 
 /// What the voice button tells the user when a press does not become a
 /// request, in the interface language. The first three used to end the
@@ -53,7 +53,10 @@ impl Notice {
 }
 
 #[tauri::command]
-pub async fn start_listening(engine: State<'_, Arc<VoiceEngine>>) -> Result<String, String> {
+pub async fn start_listening(
+    app_handle: tauri::AppHandle,
+    engine: State<'_, Arc<VoiceEngine>>,
+) -> Result<String, String> {
     if let Some(error) = engine.unavailable_reason() {
         engine.set_state_and_emit(VoiceState::Error(error.clone()));
         return Err(error);
@@ -80,17 +83,41 @@ pub async fn start_listening(engine: State<'_, Arc<VoiceEngine>>) -> Result<Stri
         }
     }
 
+    let recording = engine.begin_recording();
     engine.set_state_and_emit(VoiceState::Listening);
-    engine
-        .audio_router
-        .lock()
-        .map_err(|e| e.to_string())?
-        .start_ptt();
+    let limit = {
+        let router = engine.audio_router.lock().map_err(|e| e.to_string())?;
+        router.start_ptt();
+        router.ptt_limit()
+    };
     engine.start_mic_emitter();
+    end_at_limit(app_handle, engine.inner().clone(), recording, limit);
     Ok("Listening...".to_string())
 }
 
-/// How a push-to-talk turn ends, on every way out of `stop_listening`: a
+/// Ends a recording that no second press ended, once it is as long as the
+/// microphone buffer. Until this, the microphone stayed open until the next
+/// press, with the window hidden too, and a longer recording lost its
+/// beginning.
+fn end_at_limit(app_handle: tauri::AppHandle, engine: Arc<VoiceEngine>, recording: u64, limit: std::time::Duration) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(limit).await;
+        if !engine.is_recording(recording) {
+            return;
+        }
+        log::info!("PTT recording reached its limit ({}s), ending it", limit.as_secs());
+        let router = app_handle.state::<Mutex<AiRouter>>();
+        let db = app_handle.state::<Arc<Database>>();
+        let google_auth = app_handle.state::<Arc<crate::auth::google::GoogleAuth>>();
+        // No press waits for this result: a failure is sent to the window,
+        // where the voice button's error shows it.
+        if let Err(error) = finish_listening(&app_handle, &engine, &router, &db, &google_auth).await {
+            let _ = app_handle.emit("voice-error", json!({"error": error}));
+        }
+    });
+}
+
+/// How a push-to-talk turn ends, on every way out of `finish_listening`: a
 /// plain return, a `?` and a panic alike. Capture goes back to rest, the
 /// status the turn put on screen is cleared, and the voice state leaves
 /// Processing or Speaking. Without it one failed step left the state there,
@@ -124,9 +151,22 @@ pub async fn stop_listening(
     db: State<'_, Arc<Database>>,
     google_auth: State<'_, Arc<crate::auth::google::GoogleAuth>>,
 ) -> Result<String, String> {
+    finish_listening(&app_handle, &engine, &router, &db, &google_auth).await
+}
+
+/// Ends the recording in progress and answers it. A press runs it through
+/// `stop_listening`; the recording's limit runs it when no press came
+/// (`end_at_limit`).
+async fn finish_listening(
+    app_handle: &tauri::AppHandle,
+    engine: &VoiceEngine,
+    router: &Mutex<AiRouter>,
+    db: &Arc<Database>,
+    google_auth: &Arc<crate::auth::google::GoogleAuth>,
+) -> Result<String, String> {
     // Guard: only proceed if currently Listening (prevents concurrent calls)
     {
-        let current = engine.state.lock().map_err(|e| e.to_string())?;
+        let mut current = engine.state.lock().map_err(|e| e.to_string())?;
         if *current != VoiceState::Listening {
             log::warn!(
                 "stop_listening called but state is {:?}, ignoring",
@@ -134,6 +174,9 @@ pub async fn stop_listening(
             );
             return Ok(String::new());
         }
+        // Taken under this lock, so a press and the recording's limit cannot
+        // both end the same recording.
+        *current = VoiceState::Processing;
     }
     // Immediately transition to Processing so duplicate calls are rejected
     engine.set_state_and_emit(VoiceState::Processing);
@@ -142,7 +185,7 @@ pub async fn stop_listening(
     // the next task only once this turn has cleared its status.
     let _assistant_guard;
     let mut end = TurnEnd {
-        engine: &engine,
+        engine,
         emit: |event: &str, payload: serde_json::Value| {
             let _ = app_handle.emit(event, payload);
         },
@@ -195,7 +238,6 @@ pub async fn stop_listening(
         if rms == 0.0 && samples.len() > 16000 {
             let error = Notice::MicrophoneDenied.text(language());
             end.state = VoiceState::Error(error.clone());
-            let _ = app_handle.emit("voice-error", json!({"error": error}));
             return Err(error);
         }
         return Err(Notice::NoSound.text(language()));
@@ -468,7 +510,7 @@ mod tests {
     /// does in order is checked in the source, like the wake-word guard.
     fn stop_path() -> &'static str {
         let code = include_str!("commands.rs").split("#[cfg(test)]").next().unwrap();
-        let from = code.find("pub async fn stop_listening(").expect("stop_listening");
+        let from = code.find("async fn finish_listening(").expect("finish_listening");
         let to = code.find("pub fn stop_speaking(").expect("stop_speaking");
         &code[from..to]
     }
@@ -520,5 +562,64 @@ mod tests {
         let code = include_str!("commands.rs").split("#[cfg(test)]").next().unwrap();
         assert!(!code.contains("Microphone unavailable: "), "a microphone that does not start is reported in the interface language too");
         assert!(code.contains("未能啟用麥克風（{e}）。"));
+    }
+
+    /// Nothing ended a recording but a second press: the microphone stayed
+    /// open, with the window hidden too, and past what its buffer holds (30
+    /// seconds at 48 kHz) each new second of sound replaced the start of the
+    /// request. Every recording now has a limit, the length of that buffer.
+    /// When it passes with the recording still running, the recording ends
+    /// the way a press ends it. No press waits for that result, so a failure
+    /// is sent to the window, where the voice button's error shows it. The
+    /// task needs a running app, so its steps are checked in the source; the
+    /// limit and which recording it applies to are tested where they live
+    /// (audio_router.rs, mod.rs).
+    #[test]
+    fn a_recording_nobody_finishes_ends_at_its_limit() {
+        let code = include_str!("commands.rs").split("#[cfg(test)]").next().unwrap();
+        let between = |from: &str, to: &str| {
+            let start = code.find(from).unwrap_or_else(|| panic!("commands.rs has no {from}"));
+            &code[start..start + code[start..].find(to).unwrap_or_else(|| panic!("no {to} after {from}"))]
+        };
+        let start = between("pub async fn start_listening(", "\n}\n");
+        let numbered = start.find("engine.begin_recording()").expect("the recording is numbered");
+        assert!(numbered < start.find("VoiceState::Listening").unwrap(), "numbered before it starts, so an earlier limit cannot take it for its own");
+        assert!(start.contains("end_at_limit(app_handle, engine.inner().clone(), recording, limit);"), "every recording gets its limit");
+
+        let limit = between("fn end_at_limit(", "\n}\n");
+        let at = |needle: &str| limit.find(needle).unwrap_or_else(|| panic!("end_at_limit has no {needle}"));
+        assert!(at("tokio::time::sleep(limit).await;") < at("if !engine.is_recording(recording) {"), "only the recording it was set for, and only while it still runs");
+        assert!(at("if !engine.is_recording(recording) {") < at("finish_listening("), "ended the way a press ends it");
+        assert!(at("finish_listening(") < at("app_handle.emit(\"voice-error\", json!({\"error\": error}))"), "a failure reaches the window");
+
+        let press = between("pub async fn stop_listening(", "\n}\n");
+        assert!(press.contains("finish_listening(&app_handle, &engine, &router, &db, &google_auth)"), "a press ends it the same way");
+        let body = stop_path();
+        assert!(body.contains("*current = VoiceState::Processing;"), "taken under the state lock: a press and the limit cannot both end one recording");
+        assert!(!body.contains("\"voice-error\""), "a press gets the failure as the command's error, not twice");
+    }
+
+    /// The size of a future, read from its type: nothing is called, so this
+    /// needs no running app (as in commands/chat.rs).
+    fn future_size<A, B, C, D, E, F: std::future::Future>(_: impl FnOnce(A, B, C, D, E) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    /// The stop path now runs inside two futures, the command's and the
+    /// limit's task. Both hold it once, and it holds the spoken exchange on
+    /// the heap (`voice_turn`), so neither comes near the size that
+    /// overflowed the stack of a debug build (commands/chat.rs).
+    #[test]
+    fn ending_a_recording_holds_a_small_future() {
+        use super::{finish_listening, stop_listening, AiRouter, Database};
+        use tauri::State;
+        let turn = future_size(|app: &'static tauri::AppHandle, engine: &'static VoiceEngine, router: &'static Mutex<AiRouter>, db: &'static Arc<Database>, auth: &'static Arc<crate::auth::google::GoogleAuth>| {
+            finish_listening(app, engine, router, db, auth)
+        });
+        let command = future_size(|app: tauri::AppHandle, engine: State<'static, Arc<VoiceEngine>>, router: State<'static, Mutex<AiRouter>>, db: State<'static, Arc<Database>>, auth: State<'static, Arc<crate::auth::google::GoogleAuth>>| {
+            stop_listening(app, engine, router, db, auth)
+        });
+        assert!(turn < 16 * 1024, "finish_listening's future is {turn} bytes");
+        assert!(command < 16 * 1024, "stop_listening's future is {command} bytes");
     }
 }
