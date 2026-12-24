@@ -170,11 +170,7 @@ impl LocalChat {
     }
 
     pub(crate) fn client(&self) -> Result<Client, String> {
-        Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .connect_timeout(std::time::Duration::from_millis(self.endpoint.connection_timeout_ms as u64))
-            .build()
-            .map_err(|e| e.to_string())
+        streaming_client(std::time::Duration::from_secs(120), std::time::Duration::from_millis(self.endpoint.connection_timeout_ms as u64))
     }
 
     pub(crate) fn url(&self) -> String {
@@ -235,6 +231,18 @@ impl LocalChat {
     }
 }
 
+/// The client a local model's streamed reply is read with. `stall` is how
+/// long the server may send nothing (before the reply starts, and between its
+/// pieces), not a deadline for the whole reply: a laptop takes minutes over a
+/// long answer, and a deadline cut it off partway.
+fn streaming_client(stall: std::time::Duration, connect: std::time::Duration) -> Result<Client, String> {
+    Client::builder()
+        .read_timeout(stall)
+        .connect_timeout(connect)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 /// The reply when the last round's text asks for tools: none are run, as on
 /// the native path (a tool run there was followed by "ran out of steps", and
 /// the user's retry repeated it). Plain text around the call is kept. None
@@ -258,6 +266,42 @@ mod tests {
         assert_eq!(reply, tools::tool_limit_fallback("en"));
         assert!(!reply.contains("create_task"), "{reply}");
         assert_eq!(last_round_reply("You have two meetings today.", "en"), None, "plain text goes the usual way");
+    }
+
+    /// One reply in `pieces`, each written `gap` after the one before.
+    async fn serve_slowly(pieces: usize, gap: std::time::Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 1024]).await;
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await;
+            for _ in 0..pieces {
+                tokio::time::sleep(gap).await;
+                let _ = socket.write_all(b"piece ").await;
+            }
+        });
+        url
+    }
+
+    /// A long answer at a laptop's pace: every piece arrives in time, and the
+    /// whole takes longer than the limit. The limit was a deadline on the
+    /// whole request, which cut such a reply off partway; now only a server
+    /// that goes quiet ends it.
+    #[tokio::test]
+    async fn a_slow_reply_is_read_to_its_end_and_only_a_stall_ends_it() {
+        let stall = std::time::Duration::from_millis(600);
+        let client = streaming_client(stall, std::time::Duration::from_secs(5)).unwrap();
+
+        // 900 ms in all, 150 ms at a time.
+        let url = serve_slowly(6, std::time::Duration::from_millis(150)).await;
+        let reply = client.get(&url).send().await.unwrap().text().await;
+        assert_eq!(reply.map_err(|e| e.to_string()), Ok("piece ".repeat(6)));
+
+        let url = serve_slowly(2, std::time::Duration::from_secs(3)).await;
+        let stalled = client.get(&url).send().await.unwrap().text().await;
+        assert!(stalled.unwrap_err().is_timeout(), "a server that sends nothing for longer than the limit is given up on");
     }
 
     #[test]
