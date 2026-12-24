@@ -157,7 +157,15 @@ test('denials return their status and never call Bedrock', async () => {
     [{ loadUser: async () => ({ meta: { tier: 'free', subscriptionStatus: 'canceled' }, grants: [{ ...TRIAL, validUntil: '2026-11-10T00:00:00.000Z' }] }) }, 402, { error: 'not_entitled', detail: 'trial_ended' }],
     // A suspended or paused new user is refused without a trial being written.
     [{ loadUser: async () => ({ meta: { aiSuspended: true }, grants: [] }) }, 403, { error: 'suspended' }],
-    [{ loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => ({ ...DEFAULT_CONFIG, globalPause: true }) }, 402, { error: 'not_entitled' }],
+    // Paused, and trials are off: an account with no grant has no access with or without the pause.
+    [{ loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => ({ ...NO_TRIALS, globalPause: true }) }, 402, { error: 'not_entitled' }],
+    [{ loadUser: async () => ({ meta: undefined, grants: [] }), loadConfig: async () => ({ ...TRIALS_ON, autoTrialMaxPerDay: 0, globalPause: true }) }, 402, { error: 'not_entitled' }],
+    // Paused, and trials are on: a new account would have been given one, so it is told the service is paused.
+    [{ ...NEW_USER, loadConfig: async () => ({ ...TRIALS_ON, globalPause: true }) }, 503, { error: 'paused' }],
+    [{ ...NEW_USER, loadUser: async () => ({ meta: { tier: 'free', subscriptionStatus: 'canceled' }, grants: [] }), loadConfig: async () => ({ ...TRIALS_ON, globalPause: true }) }, 503, { error: 'paused' }],
+    // An account that has had a grant gets no trial either way: the pause changes nothing for it, nor for a suspended one.
+    [{ ...NEW_USER, loadUser: async () => ({ meta: undefined, grants: [{ ...TRIAL, validUntil: '2026-11-10T00:00:00.000Z' }] }), loadConfig: async () => ({ ...TRIALS_ON, globalPause: true }) }, 402, { error: 'not_entitled', detail: 'trial_ended' }],
+    [{ ...NEW_USER, loadUser: async () => ({ meta: { aiSuspended: true }, grants: [] }), loadConfig: async () => ({ ...TRIALS_ON, globalPause: true }) }, 403, { error: 'suspended' }],
   ];
   for (const [over, status, expected] of cases) {
     const { deps, calls } = fakeDeps(over); const { out, sink } = fakeSink();
@@ -170,6 +178,7 @@ test('denials return their status and never call Bedrock', async () => {
     assert.equal(calls.hit.length, 0);
     assert.equal(calls.globalReads.length, 0, 'denials come before the global ceiling');
     assert.equal(calls.trials.length, 0, 'no trial is written');
+    assert.equal(calls.reserved.length, 0, 'and none of the day\'s trials is taken');
     assert.equal(calls.logs.length, 1);
     assert.equal(calls.logs[0].status, 'denied');
     assert.equal(calls.logs[0].code, expected.error);

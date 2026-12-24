@@ -3,7 +3,7 @@ import type { AiConfig, CatalogEntry, Workload } from './config';
 import type { Reserved } from './credit-store';
 import { admit } from './credits';
 import type { CreditState, Reservation, ReserveRequest, Split } from './credits';
-import { ensureTrial, noAccess, resolvePlan } from './entitlement';
+import { autoTrialGrant, ensureTrial, noAccess, resolvePlan } from './entitlement';
 import type { Grant, GrantItem } from './entitlement';
 import { userHash } from './log';
 import type { RequestLog } from './log';
@@ -240,6 +240,10 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
       if (code === 'cap_reached') return refuse(code, { capMicros: plan.capMicros, periodEndsAt: plan.periodEndsAt });
       if (code === 'settle_balance') return refuse(code, { debtMicros: credit.debtMicros });
       if (code === 'insufficient_credit') return refuse(code, { balanceMicros: admission.balanceMicros, requiredMicros: admission.requiredMicros });
+      // A new account that would have been given its trial is held back only by the pause (ensureTrial writes none
+      // while paused): it is told the service is paused, not that it has no access. Trials off, or any grant row, and
+      // the answer is as before.
+      if (code === 'not_entitled' && config.globalPause && grants.length === 0 && autoTrialGrant(caller.userId, config, now) !== null) return refuse('paused');
       // Where the server knows why there is no access, the app is told, and the log line says the same.
       const why = code === 'not_entitled' ? noAccess(plan, grants, trialDayFull) : null;
       if (why) {
