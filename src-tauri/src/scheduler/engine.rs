@@ -637,7 +637,7 @@ impl<C: Clock> Engine<C> {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    log::error!("Cron job {} ('{}') could not be settled: {}", job_id, job.name, e);
+                    log::error!("Cron job {} ({}, name of {} bytes) could not be settled: {}", job_id, job.action_type, job.name.len(), e);
                     job.next_check = Some(now + TimeDelta::seconds(60));
                 }
             }
@@ -659,7 +659,7 @@ impl<C: Clock> Engine<C> {
             // task and meeting titles or a mailbox address, so the log gets
             // its length only.
             Ok(message) => log::info!("Job {} completed ({} bytes)", run.job_id, message.len()),
-            Err(error) => log::warn!("Job {} ended {} ({} bytes)", run.job_id, status.as_str(), error.len()),
+            Err(error) => log::warn!("Job {} ({}) ended {} ({}, {} bytes)", run.job_id, run.action_type, status.as_str(), crate::diagnostics::error_kind(error), error.len()),
         }
         let (result, error) = match (&outcome, status) {
             (Ok(message), _) => (Some(message.as_str()), None),
@@ -2256,7 +2256,7 @@ pub(super) mod tests {
 
         assert_eq!(sim.history(job), ["completed scheduled 2026-11-12T10:00:00+08:00", "failed scheduled 2026-11-12T10:05:00+08:00"]);
         assert!(logged.contains(&format!("Job {job} completed ({} bytes)", result.len())), "{logged:?}");
-        assert!(logged.contains(&format!("Job {job} ended failed ({} bytes)", error.len())), "{logged:?}");
+        assert!(logged.contains(&format!("Job {job} (email_sync) ended failed (other, {} bytes)", error.len())), "{logged:?}");
         assert!(logged.iter().all(|line| !line.contains("MARKER-7Q")), "{logged:?}");
     }
 

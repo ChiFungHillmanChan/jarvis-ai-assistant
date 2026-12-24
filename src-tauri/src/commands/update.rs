@@ -50,7 +50,14 @@ pub struct DownloadProgress {
 #[tauri::command]
 pub async fn update_check<R: Runtime>(app: AppHandle<R>) -> Result<Option<String>, String> {
     let updater = app.updater_builder().timeout(CHECK_TIMEOUT).build().map_err(|e| e.to_string())?;
-    let found = updater.check().await.map_err(|e| e.to_string())?;
+    let found = updater.check().await.map_err(|e| e.to_string());
+    match &found {
+        Ok(Some(update)) => log::info!(target: crate::diagnostics::LIFECYCLE, "update check: version {} is on offer", update.version),
+        Ok(None) => log::info!(target: crate::diagnostics::LIFECYCLE, "update check: up to date"),
+        // The updater's own account of its release endpoint or package.
+        Err(e) => log::warn!("update check failed: {e}"),
+    }
+    let found = found?;
     let folder = cache_folder(&app);
     match found {
         None => {

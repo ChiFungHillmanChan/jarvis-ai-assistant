@@ -14,6 +14,7 @@
 //!    went with the database.
 //! 4. Every Keychain item under every JARVIS service.
 //! 5. The web cache and the web view's own storage.
+//! 6. The diagnostic log (diagnostics.rs).
 //!
 //! Nothing outside this Mac is touched: mail stays in Gmail, events in Google
 //! Calendar, pages JARVIS made in Notion, and the JARVIS account stays open.
@@ -90,6 +91,8 @@ pub async fn delete_all_data(
             log::warn!("delete all: web view storage: {e}");
         }
     }
+    // Last, so that no warning above is written into a new log.
+    crate::diagnostics::delete_log();
     if left.is_empty() {
         log::info!("delete all: everything deleted, restarting");
         app.request_restart();

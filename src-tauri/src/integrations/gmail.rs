@@ -167,7 +167,7 @@ pub async fn fetch_inbox_detailed(
         match result {
             Ok(msg) => messages.push(msg),
             Err(e) => {
-                log::warn!("Failed to fetch message {}: {}", refs[i].id, e);
+                log::warn!("Failed to fetch message {}: {}", refs[i].id, crate::diagnostics::error_kind(&e));
                 failures.push(e);
             }
         }
@@ -568,7 +568,7 @@ pub async fn search_messages(access_token: &str, query: &str) -> Result<Vec<Gmai
     for (i, result) in results.into_iter().enumerate() {
         match result {
             Ok(msg) => messages.push(msg),
-            Err(e) => log::warn!("Failed to fetch message {}: {}", refs[i].id, e),
+            Err(e) => log::warn!("Failed to fetch message {}: {}", refs[i].id, crate::diagnostics::error_kind(&e)),
         }
     }
     Ok(messages)
