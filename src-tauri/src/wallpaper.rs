@@ -130,6 +130,7 @@ pub fn enable(app_handle: &tauri::AppHandle) -> Result<(), String> {
 
     WALLPAPER_ACTIVE.store(true, Ordering::SeqCst);
     WALLPAPER_RAISED.store(false, Ordering::SeqCst);
+    crate::sync_wallpaper_shortcut(app_handle);
     emit_wallpaper_state(app_handle);
     log::info!("Wallpaper mode enabled -- main window is now desktop wallpaper");
     Ok(())
@@ -178,6 +179,7 @@ pub fn disable(app_handle: &tauri::AppHandle) -> Result<(), String> {
 
     WALLPAPER_ACTIVE.store(false, Ordering::SeqCst);
     WALLPAPER_RAISED.store(false, Ordering::SeqCst);
+    crate::sync_wallpaper_shortcut(app_handle);
     emit_wallpaper_state(app_handle);
     log::info!("Wallpaper mode disabled -- main window restored");
     Ok(())

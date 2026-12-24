@@ -360,38 +360,6 @@ pub fn run() {
                 });
             }
 
-            // Global shortcut Cmd+Shift+W: raise/lower wallpaper for interaction.
-            // This works at the OS level, bypassing setIgnoresMouseEvents_.
-            {
-                use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, Code, Modifiers};
-                let shortcut = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyW);
-                let app_handle = app.handle().clone();
-                let registered = app.global_shortcut().on_shortcut(shortcut, move |_app, _shortcut, event| {
-                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                        if !wallpaper::is_active() {
-                            return;
-                        }
-                        if wallpaper::is_raised() {
-                            if let Err(e) = wallpaper::lower_to_background(&app_handle) {
-                                log::error!("Failed to lower wallpaper via shortcut: {}", e);
-                            }
-                        } else {
-                            if let Err(e) = wallpaper::raise_for_interaction(&app_handle) {
-                                log::error!("Failed to raise wallpaper via shortcut: {}", e);
-                            }
-                        }
-                    }
-                });
-                // A conflict here used to abort setup() entirely, so JARVIS
-                // silently refused to launch on any Mac where another app
-                // already owned Cmd+Shift+W. The shortcut only toggles an
-                // optional wallpaper mode -- never worth failing startup.
-                match registered {
-                    Ok(()) => log::info!("Global shortcut Cmd+Shift+W registered for wallpaper interaction"),
-                    Err(e) => log::warn!("Cmd+Shift+W unavailable (another app owns it): {}", e),
-                }
-            }
-
             log::info!("JARVIS started successfully");
             Ok(())
         })
@@ -619,6 +587,61 @@ pub fn run() {
         });
 }
 
+/// Whether Cmd+Shift+W has to be taken (`Some(true)`) or given back
+/// (`Some(false)`), from whether wallpaper mode is on and whether JARVIS holds
+/// the shortcut now.
+fn wallpaper_shortcut_change(wallpaper_on: bool, held: bool) -> Option<bool> {
+    (wallpaper_on != held).then_some(wallpaper_on)
+}
+
+/// Global shortcut Cmd+Shift+W: raise/lower wallpaper for interaction.
+/// This works at the OS level, bypassing setIgnoresMouseEvents_.
+///
+/// A global shortcut is taken from every other app on the Mac, so JARVIS
+/// holds it only while wallpaper mode is on: wallpaper.rs calls this where it
+/// turns the mode on and off. Never from the shortcut's own handler, which the
+/// plugin runs with its lock held.
+pub(crate) fn sync_wallpaper_shortcut(app: &tauri::AppHandle) {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, Code, Modifiers};
+    let shortcut = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyW);
+    let shortcuts = app.global_shortcut();
+    match wallpaper_shortcut_change(wallpaper::is_active(), shortcuts.is_registered(shortcut)) {
+        Some(true) => {
+            let app_handle = app.clone();
+            let registered = shortcuts.on_shortcut(shortcut, move |_app, _shortcut, event| {
+                if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                    if !wallpaper::is_active() {
+                        return;
+                    }
+                    if wallpaper::is_raised() {
+                        if let Err(e) = wallpaper::lower_to_background(&app_handle) {
+                            log::error!("Failed to lower wallpaper via shortcut: {}", e);
+                        }
+                    } else {
+                        if let Err(e) = wallpaper::raise_for_interaction(&app_handle) {
+                            log::error!("Failed to raise wallpaper via shortcut: {}", e);
+                        }
+                    }
+                }
+            });
+            // A conflict here used to abort setup() entirely, so JARVIS
+            // silently refused to launch on any Mac where another app
+            // already owned Cmd+Shift+W. The shortcut only toggles an
+            // optional wallpaper mode -- never worth failing over.
+            match registered {
+                Ok(()) => log::info!("Global shortcut Cmd+Shift+W registered for wallpaper interaction"),
+                Err(e) => log::warn!("Cmd+Shift+W unavailable (another app owns it): {}", e),
+            }
+        }
+        Some(false) => {
+            if let Err(e) = shortcuts.unregister(shortcut) {
+                log::warn!("Cmd+Shift+W could not be given back: {}", e);
+            }
+        }
+        None => {}
+    }
+}
+
 /// What a click on the Dock icon, or opening JARVIS again while it runs, does
 /// to the main window.
 #[derive(Debug, PartialEq)]
@@ -829,5 +852,35 @@ mod tests {
         assert_eq!(reopen(true, false), Reopen::Nothing, "already on screen: macOS brings the app forward");
         assert_eq!(reopen(true, true), Reopen::Raise, "wallpaper mode: as the menu bar icon does");
         assert_eq!(reopen(false, true), Reopen::ShowAndRaise);
+    }
+
+    /// A global shortcut is taken from every other app on the Mac. JARVIS took
+    /// Cmd+Shift+W at every launch and kept it until it quit, also for the
+    /// many users who never turn wallpaper mode on, the only thing it is for.
+    #[test]
+    fn cmd_shift_w_is_held_only_while_wallpaper_mode_is_on() {
+        assert!(!run_body().contains("on_shortcut("), "launching JARVIS must not take the shortcut");
+
+        assert_eq!(wallpaper_shortcut_change(true, false), Some(true), "wallpaper mode turned on: take it");
+        assert_eq!(wallpaper_shortcut_change(false, true), Some(false), "turned off: give it back");
+        assert_eq!(wallpaper_shortcut_change(true, true), None);
+        assert_eq!(wallpaper_shortcut_change(false, false), None);
+
+        // Wallpaper mode is turned on in one place and off in one, and the
+        // shortcut follows it in both.
+        let wallpaper_rs = include_str!("wallpaper.rs");
+        let changes: Vec<&str> = wallpaper_rs.split("WALLPAPER_ACTIVE.store(").skip(1).collect();
+        assert_eq!(changes.len(), 2, "wallpaper mode is turned on in one place and off in one");
+        for after in changes {
+            let rest_of_function = after.split_once("\n}\n").expect("the function ends").0;
+            assert!(rest_of_function.contains("crate::sync_wallpaper_shortcut(app_handle);"), "the shortcut must follow wallpaper mode");
+        }
+        // The shortcut's own handler raises and lowers the wallpaper, and the
+        // plugin calls it with its lock held: asking the plugin anything on
+        // that path would wait on that lock for ever, on the main thread.
+        for function in ["fn emit_wallpaper_state(", "pub fn raise_for_interaction(", "pub fn lower_to_background("] {
+            let body = wallpaper_rs.split_once(function).expect(function).1.split_once("\n}\n").expect("it ends").0;
+            assert!(!body.contains("sync_wallpaper_shortcut"), "{function} runs inside the shortcut's handler");
+        }
     }
 }
