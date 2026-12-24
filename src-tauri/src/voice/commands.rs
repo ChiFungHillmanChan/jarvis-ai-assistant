@@ -8,10 +8,7 @@ use tauri::{Emitter, State};
 
 #[tauri::command]
 pub async fn start_listening(engine: State<'_, Arc<VoiceEngine>>) -> Result<String, String> {
-    if !engine.is_available() {
-        let error =
-            "Voice not available. Add a Gemini API key in Settings or download the local Whisper model."
-                .to_string();
+    if let Some(error) = engine.unavailable_reason() {
         engine.set_state_and_emit(VoiceState::Error(error.clone()));
         return Err(error);
     }
