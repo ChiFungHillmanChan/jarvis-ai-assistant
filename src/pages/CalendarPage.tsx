@@ -7,7 +7,7 @@ import { useTauriCommand } from "../hooks/useTauriCommand";
 import type { CalendarEventView, Task } from "../lib/types";
 import { listen } from "@tauri-apps/api/event";
 import { createEvent, getTasks, googleAccounts, googleCancelConnect, googleConnect, syncCalendar, type GoogleAccounts } from "../lib/commands";
-import { GOOGLE_REVOKED, isGoogleRevoked } from "../lib/google-reconnect";
+import { GOOGLE_REVOKED, isGoogleRevoked, reconnectErrorText } from "../lib/google-reconnect";
 import { googleSignInError } from "../lib/setup";
 import ReconnectGoogle from "../components/ReconnectGoogle";
 import GoogleConnectSteps from "../components/GoogleConnectSteps";
@@ -167,7 +167,8 @@ export default function CalendarPage() {
     catch (error) {
       // Cancelling a sign-in the user abandoned is not a failure.
       if (connectCancelled.current) setNotice(text("Google sign-in cancelled.", "已取消 Google 登入。"));
-      else setActionError(googleSignInError(error, text));
+      // A reconnect that ended on another account changed nothing; say which account it is for.
+      else setActionError(reconnectErrorText(error, main?.email ?? "", text) ?? googleSignInError(error, text));
     }
     finally { await readGoogle(); setConnecting(false); }
   }

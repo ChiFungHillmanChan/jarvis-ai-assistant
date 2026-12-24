@@ -382,6 +382,21 @@ test('the not-connected Calendar page is in written Chinese when the interface i
   }
 });
 
+test('choosing another Google account on the Calendar page is explained in the interface language, naming the account', async () => {
+  const page = calendar({ google_accounts: withoutCalendar(), get_settings: { values: { ui_locale: 'zh-HK' } } });
+  try {
+    await until(() => page.canClick('允許日曆'), 'the sign-in, in Chinese');
+    page.click('允許日曆');
+    await until(() => sent('google_connect').length === 1, 'the sign-in starts');
+    sent('google_connect')[0].reject('Another Google account was chosen');
+    await until(() => page.said('alert').includes('所選的並非 me@example.com，因此未有重新連接'), 'which account to choose, in Chinese');
+    assert.doesNotMatch(page.said('alert'), /Another Google account|Google 登入出現問題/);
+  } finally {
+    void setUiLocale('en');
+    page.close();
+  }
+});
+
 test('connecting Google on the Calendar page fetches the days on screen, and only then states what the calendar holds', async () => {
   const page = calendar({ google_accounts: google('not_connected') });
   await until(() => page.canClick('Connect Google'), 'not connected');
