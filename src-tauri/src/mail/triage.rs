@@ -436,7 +436,9 @@ fn json_object(text: &str) -> Option<Value> {
 async fn ask_chosen_ai(router: &crate::ai::AiRouter, db: &Database, instructions: &str, input: &str, schema: Value, answered: &AtomicBool) -> Result<(Value, crate::ai::complete::Completion), String> {
     let system = format!("{instructions}\n\nReply with only one JSON object that matches this JSON Schema, with every field present:\n{schema}");
     let done = crate::ai::complete::complete_noting_answer(router, db, crate::ai::complete::Request { system: &system, user: input, json: true, max_tokens: crate::ai::models::feature_max_output_tokens(Feature::MailSort), feature: Feature::MailSort }, answered).await?;
-    let value = json_object(&done.text).ok_or_else(|| format!("{} 回覆的格式無效，請稍後重試。", done.provider))?;
+    let value = json_object(&done.text).ok_or_else(|| {
+        super::say(db, &format!("{}'s reply was not in the expected format. Please try again later.", done.provider), &format!("{} 回覆的格式無效，請稍後重試。", done.provider))
+    })?;
     Ok((value, done))
 }
 
@@ -521,7 +523,8 @@ async fn triage_one(
     let (signals, extraction, luna_model) = match parsed {
         Ok(parsed) => parsed,
         Err(error) => {
-            outcome.error = Some(error);
+            // `parse_luna` writes its sentence in Chinese (mail::wording).
+            outcome.error = Some(super::in_ui_language(db, error));
             return outcome;
         }
     };

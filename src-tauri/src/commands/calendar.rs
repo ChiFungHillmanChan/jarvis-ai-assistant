@@ -143,10 +143,16 @@ pub async fn sync_calendar(db: State<'_, Arc<Database>>, auth: State<'_, Arc<Goo
         Some(Ok(count)) => count,
         Some(Err(e)) if !has_others => return Err(e),
         Some(Err(e)) => {
-            problems.insert(0, format!("主帳戶：{}", e));
+            problems.insert(0, crate::mail::say(&db, &format!("Main account: {e}"), &format!("主帳戶：{e}")));
             0
         }
-        None if !has_others => return Err("Not authenticated with Google".to_string()),
+        None if !has_others => {
+            return Err(crate::mail::say(
+                &db,
+                "Google is not connected. Open Settings, Connections and connect Google, then sync again.",
+                "尚未連接 Google。請開啟「設定」的「連接」連接 Google，然後再同步。",
+            ))
+        }
         None => 0,
     };
     let mut summary = format!("Synced {} events", main + others);

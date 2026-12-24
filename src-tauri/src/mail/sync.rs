@@ -3,7 +3,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 
 use super::{
     models::{MailAccount, MailSyncResult},
-    store,
+    say, store,
 };
 use crate::{
     auth::google::{same_account, GoogleAuth, WRONG_ACCOUNT},
@@ -29,10 +29,30 @@ pub(crate) fn try_operation() -> Option<tokio::sync::MutexGuard<'static, ()>> {
 /// A mailbox's Google grant: its mail and, read-only, its calendar, so a second
 /// or third Google account brings both (mail::additional). JARVIS writes only
 /// to the main account, so neither scope can change anything.
-const MAILBOX_SCOPES: &[&str] = &[
-    "https://www.googleapis.com/auth/gmail.readonly",
-    super::additional::CALENDAR_SCOPE,
-];
+const MAILBOX_SCOPES: &[&str] = &[GMAIL_READ_SCOPE, super::additional::CALENDAR_SCOPE];
+
+/// Read-only access to a mailbox's mail.
+const GMAIL_READ_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+
+/// Whether Google granted `scope` in the sign-in `auth` just finished.
+fn granted(auth: &GoogleAuth, scope: &str) -> bool {
+    auth.granted_scopes.lock().map(|granted| granted.iter().any(|s| s == scope)).unwrap_or(false)
+}
+
+/// Google's consent screen lists each permission as a box that starts
+/// unticked. A sign-in that came back without Gmail has no mailbox to
+/// connect, and says which box to tick: the profile read below would only
+/// fail, with a sentence that sent the user back to the same sign-in.
+fn require_gmail(db: &Database, auth: &GoogleAuth) -> Result<(), String> {
+    if granted(auth, GMAIL_READ_SCOPE) {
+        return Ok(());
+    }
+    Err(say(
+        db,
+        "Google did not grant Gmail access, so this mailbox was not connected and nothing was changed. Try again and tick the Gmail box on Google's page.",
+        "Google 未授予 Gmail 存取權限，因此未有連接此信箱，亦沒有作出任何變更。請重試，並在 Google 頁面剔選 Gmail 方格。",
+    ))
+}
 
 pub struct MailSyncState {
     operation: &'static tokio::sync::Mutex<()>,
@@ -46,23 +66,28 @@ impl MailSyncState {
     }
 }
 
-fn auth_instance() -> Result<GoogleAuth, String> {
+fn auth_instance(db: &Database) -> Result<GoogleAuth, String> {
     #[cfg(feature = "native-qa")]
-    return Err("原生 QA 停用 Google 登入；請用合成郵件測試。".into());
+    return Err(say(db, "Google sign-in is turned off in native QA; test with synthetic mail.", "原生 QA 停用 Google 登入；請用合成郵件測試。"));
     #[cfg(not(feature = "native-qa"))]
-    GoogleAuth::new().ok_or_else(|| "此版本尚未設定 Google 登入，請聯絡支援。".to_string())
+    GoogleAuth::new().ok_or_else(|| say(db, "Google sign-in is not set up in this build. Please contact support.", "此版本尚未設定 Google 登入，請聯絡支援。"))
 }
 
-fn persist_refresh(auth: &GoogleAuth, account_id: &str) -> Result<(), String> {
+/// What a sign-in state that cannot be read says.
+fn sign_in_state_unreadable(db: &Database) -> String {
+    say(db, "The sign-in state could not be read just now. Please try again.", "暫時未能讀取登入狀態，請重試。")
+}
+
+fn persist_refresh(db: &Database, auth: &GoogleAuth, account_id: &str) -> Result<(), String> {
     let token = auth
         .refresh_token
         .lock()
-        .map_err(|_| "暫時未能讀取登入狀態，請重試。".to_string())?
+        .map_err(|_| sign_in_state_unreadable(db))?
         .clone()
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| "Google 未提供持續登入授權，請重新連接信箱。".to_string())?;
+        .ok_or_else(|| say(db, "Google did not return a lasting sign-in for this mailbox. Please reconnect the mailbox.", "Google 未提供持續登入授權，請重新連接信箱。"))?;
     KeychainStore::put(KEYCHAIN_SERVICE, account_id, &token)
-        .map_err(|_| "未能儲存信箱憑證，請解鎖 macOS 鑰匙圈後重試。".to_string())
+        .map_err(|_| say(db, "The mailbox credential could not be saved. Unlock the macOS Keychain and try again.", "未能儲存信箱憑證，請解鎖 macOS 鑰匙圈後重試。"))
 }
 
 /// Pages listed per click when catching up on new mail, and the most new
@@ -91,9 +116,9 @@ async fn refresh(db: &Database, auth: &GoogleAuth, account_id: &str) -> Result<S
             // Only a new consent fixes this. Say so, and show the mailbox as
             // disconnected instead of "connected" with a dead credential.
             let _ = store::set_connected(db, account_id, false);
-            "Google 授權已過期或已被撤銷。請按此信箱的「重新連接」；本機郵件會保留。".to_string()
+            say(db, "Google access for this mailbox has expired or was revoked. Choose Reconnect on this mailbox; the mail already on this Mac is kept.", "Google 授權已過期或已被撤銷。請按此信箱的「重新連接」；本機郵件會保留。")
         } else {
-            "信箱登入更新失敗，請檢查網絡後重試。".to_string()
+            say(db, "The mailbox sign-in could not be refreshed. Check your network and try again.", "信箱登入更新失敗，請檢查網絡後重試。")
         }
     })?;
     // Google can rotate a refresh token; persist a new one before using its
@@ -101,10 +126,10 @@ async fn refresh(db: &Database, auth: &GoogleAuth, account_id: &str) -> Result<S
     // write on every sync, each one a chance for a password prompt.
     let after = auth.refresh_token.lock().ok().and_then(|t| t.clone());
     if after != before {
-        persist_refresh(auth, account_id)?;
+        persist_refresh(db, auth, account_id)?;
     }
     auth.get_access_token()
-        .ok_or_else(|| "信箱登入未完成，請重新連接。".to_string())
+        .ok_or_else(|| say(db, "The mailbox sign-in did not finish. Please reconnect the mailbox.", "信箱登入未完成，請重新連接。"))
 }
 
 #[derive(Deserialize)]
@@ -129,6 +154,7 @@ struct MessagePage {
 }
 
 async fn gmail_json<T: DeserializeOwned>(
+    db: &Database,
     path: &str,
     token: &str,
     page: Option<&str>,
@@ -146,16 +172,17 @@ async fn gmail_json<T: DeserializeOwned>(
             params.push(("q", query));
         }
     }
-    gmail_get(path, token, &params).await
+    gmail_get(db, path, token, &params).await
 }
 
 /// One Gmail read, retried with backoff when Gmail rate-limits it. Errors are
-/// user-facing, except the UNAUTHORIZED and NOT_FOUND sentinels.
-async fn gmail_get<T: DeserializeOwned>(path: &str, token: &str, params: &[(&str, &str)]) -> Result<T, String> {
+/// user-facing, in the interface language `db` holds, except the UNAUTHORIZED
+/// and NOT_FOUND sentinels.
+async fn gmail_get<T: DeserializeOwned>(db: &Database, path: &str, token: &str, params: &[(&str, &str)]) -> Result<T, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|_| "未能建立網絡連線，請重試。".to_string())?;
+        .map_err(|_| say(db, "A network connection could not be set up. Please try again.", "未能建立網絡連線，請重試。"))?;
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -165,7 +192,7 @@ async fn gmail_get<T: DeserializeOwned>(path: &str, token: &str, params: &[(&str
             .query(params)
             .send()
             .await
-            .map_err(|_| "未能連接 Gmail，請檢查網絡後重試。".to_string())?;
+            .map_err(|_| say(db, "Gmail could not be reached. Check your network and try again.", "未能連接 Gmail，請檢查網絡後重試。"))?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err("UNAUTHORIZED".to_string());
@@ -179,15 +206,17 @@ async fn gmail_get<T: DeserializeOwned>(path: &str, token: &str, params: &[(&str
                 tokio::time::sleep(gmail::retry_delay(attempt)).await;
                 continue;
             }
-            return Err(format!(
-                "暫時未能讀取 Gmail（{}），請稍後重試；若持續失敗，請重新連接信箱。",
-                status.as_u16()
+            let code = status.as_u16();
+            return Err(say(
+                db,
+                &format!("Gmail could not be read just now ({code}). Try again later; if it keeps failing, reconnect the mailbox."),
+                &format!("暫時未能讀取 Gmail（{code}），請稍後重試；若持續失敗，請重新連接信箱。"),
             ));
         }
         return response
             .json()
             .await
-            .map_err(|_| "未能解析 Gmail 回覆格式，請稍後重試。".to_string());
+            .map_err(|_| say(db, "Gmail's reply could not be read. Try again later.", "未能解析 Gmail 回覆格式，請稍後重試。"));
     }
 }
 
@@ -210,27 +239,24 @@ pub async fn connect(
             crate::plan::require_pro().await?;
         }
     }
-    let auth = auth_instance()?;
+    let auth = auth_instance(db)?;
     let scopes = MAILBOX_SCOPES.iter().map(|s| s.to_string()).collect();
     auth.start_mailbox_flow(scopes, expected.as_ref().map(|account| account.email.as_str()))
         .await
-        .map_err(|_| "Google 登入未完成或已取消，請重試。".to_string())?;
+        .map_err(|_| say(db, "The Google sign-in did not finish or was cancelled. Please try again.", "Google 登入未完成或已取消，請重試。"))?;
+    require_gmail(db, &auth)?;
     // Google's consent screen lets the user untick Calendar and keep mail.
-    let calendar = auth
-        .granted_scopes
-        .lock()
-        .map(|granted| granted.iter().any(|scope| scope == super::additional::CALENDAR_SCOPE))
-        .unwrap_or(false);
+    let calendar = granted(&auth, super::additional::CALENDAR_SCOPE);
     let token = auth
         .ensure_access_token()
         .await
-        .map_err(|_| "Google 登入失敗，請重試。".to_string())?;
-    let profile: Profile = gmail_json("profile", &token, None, None)
+        .map_err(|_| say(db, "The Google sign-in failed. Please try again.", "Google 登入失敗，請重試。"))?;
+    let profile: Profile = gmail_json(db, "profile", &token, None, None)
         .await
-        .map_err(|_| "未能讀取 Gmail 帳戶資料，請重新連接信箱。".to_string())?;
+        .map_err(|_| say(db, "The Gmail account details could not be read. Please connect the mailbox again.", "未能讀取 Gmail 帳戶資料，請重新連接信箱。"))?;
     let email = profile.email_address.trim().to_lowercase();
     if email.is_empty() {
-        return Err("Google 未提供信箱地址，請重新連接。".to_string());
+        return Err(say(db, "Google did not give the mailbox address. Please connect the mailbox again.", "Google 未提供信箱地址，請重新連接。"));
     }
     store_connection(db, main, &auth, expected.as_ref(), &email, calendar).await
 }
@@ -267,7 +293,7 @@ async fn store_connection(
         .as_ref()
         .map(|account| account.id.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    persist_refresh(auth, &id)?;
+    persist_refresh(db, auth, &id)?;
     match store::upsert_account(db, &id, email, true)
         .and_then(|_| store::set_calendar(db, &id, calendar))
         .and_then(|_| store::get_account(db, &id))
@@ -323,7 +349,7 @@ async fn revoke_unless_shared(db: &Database, main: &GoogleAuth, account_id: &str
             Some(email) => Some(email),
             // Gmail's profile only answers a main grant that includes Gmail.
             None if main.gmail_granted() => match main.ensure_access_token().await {
-                Ok(token) => gmail_get::<Profile>("profile", &token, &[])
+                Ok(token) => gmail_get::<Profile>(db, "profile", &token, &[])
                     .await
                     .ok()
                     .map(|p| p.email_address),
@@ -353,7 +379,7 @@ fn disconnect_locked(db: &Database, account_id: &str) -> Result<(), String> {
     // Revocation at Google happens first, in `revoke_unless_shared`.
     if let Err(error) = KeychainStore::delete(KEYCHAIN_SERVICE, account_id) {
         if !KeychainStore::is_not_found(&error) {
-            return Err("未能刪除信箱憑證，請解鎖 macOS 鑰匙圈後重試。".to_string());
+            return Err(say(db, "The mailbox credential could not be deleted. Unlock the macOS Keychain and try again.", "未能刪除信箱憑證，請解鎖 macOS 鑰匙圈後重試。"));
         }
     }
     store::set_connected(db, account_id, false)
@@ -435,6 +461,7 @@ pub async fn sync_connected(db: &Database) -> Result<Option<(usize, Vec<String>)
     // mailbox connected nothing is extra, so /me is not asked under the lock.
     let several = super::additional::connected_count(db)? > 1;
     let included = if !several || crate::plan::checked().await.has_pro() { None } else { Some(super::additional::included_mailbox(db)?) };
+    let colon = say(db, ": ", "：");
     for account in store::list_accounts(db)?.into_iter().filter(|a| a.connected) {
         if included.as_ref().is_some_and(|id| id.as_deref() != Some(account.id.as_str())) {
             continue;
@@ -443,10 +470,10 @@ pub async fn sync_connected(db: &Database) -> Result<Option<(usize, Vec<String>)
             Ok(result) => {
                 saved += result.saved;
                 if let Some(warning) = result.warning {
-                    problems.push(format!("{}：{warning}", account.email));
+                    problems.push(format!("{}{colon}{warning}", account.email));
                 }
             }
-            Err(error) => problems.push(format!("{}：{error}", account.email)),
+            Err(error) => problems.push(format!("{}{colon}{error}", account.email)),
         }
     }
     Ok(Some((saved, problems)))
@@ -461,16 +488,16 @@ pub(crate) async fn mailbox_session(db: &Database, account_id: &str) -> Result<(
             // mailbox as disconnected, or the background sync fails on it
             // every tick.
             let _ = store::set_connected(db, account_id, false);
-            "找不到此信箱的憑證，請按此信箱的「重新連接」；本機郵件會保留。".to_string()
+            say(db, "The credential for this mailbox was not found. Choose Reconnect on this mailbox; the mail already on this Mac is kept.", "找不到此信箱的憑證，請按此信箱的「重新連接」；本機郵件會保留。")
         } else {
-            "未能讀取信箱憑證，請解鎖 macOS 鑰匙圈或重新連接。".to_string()
+            say(db, "The mailbox credential could not be read. Unlock the macOS Keychain, or reconnect the mailbox.", "未能讀取信箱憑證，請解鎖 macOS 鑰匙圈或重新連接。")
         }
     })?;
-    let auth = auth_instance()?;
+    let auth = auth_instance(db)?;
     *auth
         .refresh_token
         .lock()
-        .map_err(|_| "暫時未能讀取登入狀態，請重試。".to_string())? = Some(secret);
+        .map_err(|_| sign_in_state_unreadable(db))? = Some(secret);
     let token = refresh(db, &auth, account_id).await?;
     Ok((auth, token))
 }
@@ -484,7 +511,7 @@ async fn sync_locked(
     crate::db::require_encrypted_for_google_data()?;
     let account = store::get_account(db, account_id)?;
     if !account.connected {
-        return Err("此信箱已斷開，請先重新連接。".to_string());
+        return Err(say(db, "This mailbox is disconnected. Reconnect it first.", "此信箱已斷開，請先重新連接。"));
     }
     if older && account.last_synced.is_some() && account.next_page_token.is_none() {
         return Ok(MailSyncResult {
@@ -507,7 +534,7 @@ async fn sync_locked(
     let cursor = if older {
         None
     } else {
-        gmail_get::<Profile>("profile", &token, &[]).await.ok().and_then(|p| p.history_id)
+        gmail_get::<Profile>(db, "profile", &token, &[]).await.ok().and_then(|p| p.history_id)
     };
     if !older && !restart {
         if let Some(after) = account.last_synced.as_deref().and_then(window_start) {
@@ -547,7 +574,11 @@ async fn sync_locked(
     Ok(MailSyncResult {
         saved,
         has_more: current.next_page_token.is_some(),
-        warning: (failures > 0).then(|| format!("有 {failures} 封郵件未能下載，成功下載的 {saved} 封已儲存。請重試相同的同步操作；若持續失敗，請重新連接信箱。")),
+        warning: (failures > 0).then(|| say(
+            db,
+            &format!("{failures} message(s) could not be downloaded; the {saved} that could are saved. Run the same sync again; if it keeps failing, reconnect the mailbox."),
+            &format!("有 {failures} 封郵件未能下載，成功下載的 {saved} 封已儲存。請重試相同的同步操作；若持續失敗，請重新連接信箱。"),
+        )),
     })
 }
 
@@ -568,14 +599,14 @@ async fn list_page(
     page: Option<&str>,
     query: Option<&str>,
 ) -> Result<MessagePage, String> {
-    match gmail_json::<MessagePage>("messages", token, page, query).await {
+    match gmail_json::<MessagePage>(db, "messages", token, page, query).await {
         Err(error) if error == "UNAUTHORIZED" => {
             *token = refresh(db, auth, account_id).await?;
-            gmail_json::<MessagePage>("messages", token, page, query)
+            gmail_json::<MessagePage>(db, "messages", token, page, query)
                 .await
                 .map_err(|error| {
                     if error == "UNAUTHORIZED" {
-                        "信箱授權已失效，請重新連接。".to_string()
+                        access_no_longer_valid(db)
                     } else {
                         error
                     }
@@ -583,6 +614,11 @@ async fn list_page(
         }
         result => result,
     }
+}
+
+/// What a second 401, after a refresh, says.
+fn access_no_longer_valid(db: &Database) -> String {
+    say(db, "Access to this mailbox is no longer valid. Please reconnect it.", "信箱授權已失效，請重新連接。")
 }
 
 /// A message deleted after it was listed (a draft, an emptied trash). Not a
@@ -657,7 +693,7 @@ struct MinimalMessage {
 /// ignored and retried on the next sync.
 async fn refresh_labels(db: &Database, account_id: &str, token: &str, ids: Vec<String>) {
     let results = stream::iter(ids.into_iter().map(|id| async move {
-        let found = gmail_json::<MinimalMessage>(&format!("messages/{id}?format=minimal"), token, None, None).await;
+        let found = gmail_json::<MinimalMessage>(db, &format!("messages/{id}?format=minimal"), token, None, None).await;
         (id, found)
     }))
     .buffer_unordered(8)
@@ -726,7 +762,7 @@ async fn catch_up(
     Ok(MailSyncResult {
         saved,
         has_more: current.next_page_token.is_some(),
-        warning: window_warning(finished, failures, saved),
+        warning: window_warning(db, finished, failures, saved),
     })
 }
 
@@ -744,13 +780,21 @@ fn window_finished(db: &Database, account_id: &str, complete: bool, failures: us
     Ok(false)
 }
 
-fn window_warning(finished: bool, failures: usize, saved: usize) -> Option<String> {
+fn window_warning(db: &Database, finished: bool, failures: usize, saved: usize) -> Option<String> {
     if failures > 0 && finished {
-        Some(format!("有 {failures} 封郵件多日未能下載，已略過；如需補回，請在信箱「管理」選擇「由最新郵件重新掃描」。"))
+        Some(say(
+            db,
+            &format!("{failures} message(s) could not be downloaded for several days and were skipped. To get them back, choose Manage on the mailbox, then Rescan from newest."),
+            &format!("有 {failures} 封郵件多日未能下載，已略過；如需補回，請在信箱「管理」選擇「由最新郵件重新掃描」。"),
+        ))
     } else if failures > 0 {
-        Some(format!("有 {failures} 封郵件未能下載，成功下載的 {saved} 封已儲存。請再按「同步」重試。"))
+        Some(say(
+            db,
+            &format!("{failures} message(s) could not be downloaded; the {saved} that could are saved. Choose Sync to try again."),
+            &format!("有 {failures} 封郵件未能下載，成功下載的 {saved} 封已儲存。請再按「同步」重試。"),
+        ))
     } else if !finished {
-        Some("仍有較新的郵件未下載，請再按「同步」繼續。".to_string())
+        Some(say(db, "Newer mail is still waiting to be downloaded. Choose Sync again to continue.", "仍有較新的郵件未下載，請再按「同步」繼續。"))
     } else {
         None
     }
@@ -873,12 +917,12 @@ async fn history_page(
     if let Some(page) = page {
         params.push(("pageToken", page));
     }
-    match gmail_get::<HistoryPage>("history", token, &params).await {
+    match gmail_get::<HistoryPage>(db, "history", token, &params).await {
         Err(error) if error == "UNAUTHORIZED" => {
             *token = refresh(db, auth, account_id).await?;
-            gmail_get::<HistoryPage>("history", token, &params).await.map_err(|error| {
+            gmail_get::<HistoryPage>(db, "history", token, &params).await.map_err(|error| {
                 if error == "UNAUTHORIZED" {
-                    "信箱授權已失效，請重新連接。".to_string()
+                    access_no_longer_valid(db)
                 } else {
                     error
                 }
@@ -947,7 +991,7 @@ async fn history_sync(
     Ok(Some(MailSyncResult {
         saved,
         has_more: current.next_page_token.is_some(),
-        warning: window_warning(finished, failures, saved),
+        warning: window_warning(db, finished, failures, saved),
     }))
 }
 
@@ -1396,10 +1440,49 @@ mod tests {
         let Err(error) = sync_account(&db, &MailSyncState::new(), &a, false).await else {
             panic!("a mailbox with no credential cannot sync");
         };
-        assert!(error.contains("重新連接"));
+        assert!(error.contains("Choose Reconnect on this mailbox"), "{error}");
         assert!(!store::get_account(&db, &a).unwrap().connected);
         assert!(store::get_account(&db, &b).unwrap().connected);
+        // The Chinese interface reads what it always read.
+        chinese_interface(&db);
         KeychainStore::delete(KEYCHAIN_SERVICE, &b).unwrap();
+        let Err(error) = sync_account(&db, &MailSyncState::new(), &b, false).await else {
+            panic!("a mailbox with no credential cannot sync");
+        };
+        assert_eq!(error, "找不到此信箱的憑證，請按此信箱的「重新連接」；本機郵件會保留。");
+    }
+
+    fn chinese_interface(db: &Database) {
+        db.conn.lock().unwrap().execute("INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ui_locale', 'zh-HK')", []).unwrap();
+    }
+
+    /// Google's page lists Gmail and Calendar as boxes that start unticked.
+    /// A sign-in that came back with Calendar only connects nothing, and says
+    /// which box to tick instead of "could not read the Gmail account".
+    #[test]
+    fn a_mailbox_sign_in_without_the_gmail_box_says_which_box_to_tick() {
+        let db = crate::db::test_database();
+        let calendar_only = GoogleAuth::signed_in_for_tests(&[super::super::additional::CALENDAR_SCOPE]);
+        let said = require_gmail(&db, &calendar_only).unwrap_err();
+        assert!(said.contains("tick the Gmail box on Google's page"), "{said}");
+        chinese_interface(&db);
+        let said = require_gmail(&db, &calendar_only).unwrap_err();
+        assert!(said.contains("在 Google 頁面剔選 Gmail 方格"), "{said}");
+        assert_eq!(require_gmail(&db, &GoogleAuth::signed_in_for_tests(MAILBOX_SCOPES)), Ok(()));
+    }
+
+    /// Sync warnings were Chinese whatever the interface language.
+    #[test]
+    fn sync_warnings_follow_the_interface_language() {
+        let db = crate::db::test_database();
+        for warning in [window_warning(&db, true, 2, 0), window_warning(&db, false, 2, 5), window_warning(&db, false, 0, 0)] {
+            let warning = warning.expect("each of these states has something to say");
+            assert!(warning.is_ascii(), "{warning}");
+        }
+        assert_eq!(window_warning(&db, true, 0, 3), None);
+        chinese_interface(&db);
+        assert_eq!(window_warning(&db, false, 2, 5).as_deref(), Some("有 2 封郵件未能下載，成功下載的 5 封已儲存。請再按「同步」重試。"));
+        assert_eq!(window_warning(&db, false, 0, 0).as_deref(), Some("仍有較新的郵件未下載，請再按「同步」繼續。"));
     }
 
     #[test]

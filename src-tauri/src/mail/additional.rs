@@ -175,7 +175,7 @@ fn others(accounts: Vec<MailAccount>, main: Option<&str>) -> Vec<MailAccount> {
 /// sync, so a mailbox removed meanwhile cannot get its events back.
 pub async fn sync_calendars(db: &Database, time_min: &str, time_max: &str) -> Result<(usize, Vec<String>), String> {
     let Some(_operation) = sync::try_operation() else {
-        return Ok((0, vec!["其他帳戶的日曆會在郵件操作完成後同步。".to_string()]));
+        return Ok((0, vec![super::say(db, "Calendars of your other accounts will sync once the mail operation in progress has finished.", "其他帳戶的日曆會在郵件操作完成後同步。")]));
     };
     drop_events_the_main_calendar_holds(db)?;
     let mut count = 0;
@@ -193,7 +193,7 @@ pub async fn sync_calendars(db: &Database, time_min: &str, time_max: &str) -> Re
                 count += fetched.events.len();
                 calendar::save_to_db(db, &fetched, time_min, time_max, &account.id)?;
             }
-            Err(e) => problems.push(format!("{}：{}", account.email, e)),
+            Err(e) => problems.push(format!("{}{}{}", account.email, super::say(db, ": ", "："), e)),
         }
     }
     Ok((count, problems))

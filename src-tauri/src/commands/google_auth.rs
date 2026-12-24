@@ -98,6 +98,23 @@ fn reconnect_target(plan: &ConnectPlan, dead: bool, record: Option<String>) -> O
     record.filter(|_| *plan == ConnectPlan::Reuse && dead)
 }
 
+/// What a sign-in that worked says when the Keychain refused its credential,
+/// in the interface language. `gmail` is the Gmail step; otherwise the first
+/// connect.
+fn credential_not_saved(language: crate::ai::bedrock::UiLanguage, gmail: bool, error: &str) -> String {
+    if gmail {
+        language.pick(
+            format!("Gmail is connected, but the credential could not be saved to your Keychain ({error}). You will have to connect again next launch."),
+            format!("已連接 Gmail，但未能將憑證儲存至鑰匙圈（{error}）。下次啟動時需要重新連接。"),
+        )
+    } else {
+        language.pick(
+            format!("Signed in to Google, but the credential could not be saved to your Keychain ({error}). You will have to sign in again next launch."),
+            format!("已登入 Google，但未能將憑證儲存至鑰匙圈（{error}）。下次啟動時需要重新登入。"),
+        )
+    }
+}
+
 /// Connect a Google account. Pass `force: true` to switch accounts: the current
 /// grant is revoked and the local mirror dropped before the OAuth flow re-runs.
 #[tauri::command]
@@ -137,13 +154,7 @@ pub async fn google_connect(
     }
     // A Keychain write that fails silently leaves the user looking connected
     // now and signed out on the next launch. Say so instead.
-    auth.save_to_db(&db).map_err(|e| {
-        format!(
-            "Signed in to Google, but the credential could not be saved to your Keychain ({}). \
-             You will have to sign in again next launch.",
-            e
-        )
-    })?;
+    auth.save_to_db(&db).map_err(|e| credential_not_saved(crate::ai::bedrock::UiLanguage::read(&db), false, &e))?;
     // Learn who the user is, so greetings and the system prompt address them
     // rather than whoever built the app. Best-effort: a failure here must not
     // fail an otherwise successful connection.
@@ -309,13 +320,7 @@ pub async fn google_connect_gmail(
         return Err(GMAIL_NOT_GRANTED.to_string());
     }
     auth.adopt(&upgrade);
-    auth.save_to_db(&db).map_err(|e| {
-        format!(
-            "Gmail is connected, but the credential could not be saved to your Keychain ({}). \
-             You will have to connect again next launch.",
-            e
-        )
-    })?;
+    auth.save_to_db(&db).map_err(|e| credential_not_saved(crate::ai::bedrock::UiLanguage::read(&db), true, &e))?;
     additional::remember_main_email(&db, &token).await;
     let sync_auth = auth.inner().clone();
     let sync_db = db.inner().clone();
@@ -546,6 +551,17 @@ pub async fn google_accounts(
 mod tests {
     use super::{connect_plan, connect_scopes, gmail_scopes, mailbox_shares_grant, reconnect_target, save_profile, shares_grant, take_reconnect, ConnectPlan, REQUESTED_SCOPES};
     use crate::auth::google::{GoogleAuth, CALENDAR_EVENTS_SCOPE, GMAIL_SCOPE, REVOKED_IN_TESTS, WRONG_ACCOUNT};
+
+    /// The Keychain message was English whatever the interface language. Its
+    /// English is unchanged.
+    #[test]
+    fn a_credential_the_keychain_refused_is_said_in_the_interface_language() {
+        use crate::ai::bedrock::UiLanguage::{En, ZhHk};
+        assert_eq!(super::credential_not_saved(En, false, "locked"), "Signed in to Google, but the credential could not be saved to your Keychain (locked). You will have to sign in again next launch.");
+        assert_eq!(super::credential_not_saved(En, true, "locked"), "Gmail is connected, but the credential could not be saved to your Keychain (locked). You will have to connect again next launch.");
+        assert_eq!(super::credential_not_saved(ZhHk, false, "locked"), "已登入 Google，但未能將憑證儲存至鑰匙圈（locked）。下次啟動時需要重新登入。");
+        assert_eq!(super::credential_not_saved(ZhHk, true, "locked"), "已連接 Gmail，但未能將憑證儲存至鑰匙圈（locked）。下次啟動時需要重新連接。");
+    }
 
     /// Google OAuth verification, stage 1: the first connect is reviewed for
     /// the sensitive Calendar scope only. Any Gmail scope here is restricted
