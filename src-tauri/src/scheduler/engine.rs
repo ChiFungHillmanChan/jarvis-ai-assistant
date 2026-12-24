@@ -224,6 +224,18 @@ const MANUAL_RUN_OFFLINE: &str = "skipped_offline_final";
 const SLEPT_DURING_RUN: &str = "Interrupted: the Mac went to sleep during this run";
 const INTERRUPTED_TWICE: &str = "Interrupted again on the retry; this occurrence is not retried a second time";
 
+/// How long a run may take, in awake time. Nothing a job calls is known to
+/// hang (its requests have their own time limits); this is the backstop for
+/// one that does, so that the job runs again at its next time instead of
+/// never again until JARVIS is reopened. It is far longer than the longest
+/// real run, which is sorting a large backlog of mail on a slow local model.
+const RUN_LIMIT: Duration = Duration::from_secs(2 * 3600);
+
+/// The errors stored for a run stopped at `RUN_LIMIT` and for one whose code
+/// panicked. src/lib/cron-runs.ts holds their Chinese.
+const RUN_TOO_LONG: &str = "Stopped: this run took too long and was ended. It runs again at its next scheduled time.";
+const RUN_BROKE_OFF: &str = "Stopped: this run ended on an internal error. It runs again at its next scheduled time.";
+
 /// How many times a slot is run again after JARVIS exited under its run: a
 /// crash, a force-quit, a quit. A run cut short by sleep is not counted
 /// against this: nothing went wrong, so its slot is simply run again after
@@ -484,6 +496,8 @@ pub struct Engine<C: Clock> {
     reachability: Arc<dyn Reachability>,
     runner: Arc<dyn JobRunner>,
     state: Mutex<State>,
+    /// `RUN_LIMIT`; a field so that a test can shorten it.
+    run_limit: Duration,
 }
 
 impl<C: Clock> Engine<C> {
@@ -510,7 +524,7 @@ impl<C: Clock> Engine<C> {
             network: if reachability.online() { Network::Settling(clock.awake()) } else { Network::Offline },
             last_offline: None,
         };
-        Engine { db, clock, reachability, runner, state: Mutex::new(state) }
+        Engine { db, clock, reachability, runner, state: Mutex::new(state), run_limit: RUN_LIMIT }
     }
 
     /// Put a `cron_jobs` row under the engine, replacing any earlier
@@ -645,10 +659,36 @@ impl<C: Clock> Engine<C> {
         runs
     }
 
+    /// The job's work, held to `run_limit` and kept apart from a panic in it.
+    /// Either way the run ends as a failure like any other: its row is
+    /// written, the job leaves `running`, and it is started again at its next
+    /// time. Without this the run took its task down with it, or never came
+    /// back, and the job was not started again until JARVIS was reopened.
+    async fn work(&self, run: &Run) -> Result<String, String> {
+        use futures_util::FutureExt;
+        let work = std::panic::AssertUnwindSafe(self.runner.run(run)).catch_unwind();
+        match tokio::time::timeout(self.run_limit, work).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => {
+                // A panic under the database lock poisons it, and every later
+                // `lock()` in the app is then refused until JARVIS is
+                // reopened. The connection itself is sound: a transaction
+                // left open was rolled back as the panic unwound.
+                self.db.conn.clear_poison();
+                log::error!("Cron job {} ({}) panicked; recorded as a failed run", run.job_id, run.action_type);
+                Err(RUN_BROKE_OFF.to_string())
+            }
+            Err(_) => {
+                log::error!("Cron job {} ({}) was stopped after {} s without finishing", run.job_id, run.action_type, self.run_limit.as_secs());
+                Err(RUN_TOO_LONG.to_string())
+            }
+        }
+    }
+
     /// Run a started run to its end and record the outcome.
     pub async fn execute(&self, run: Run) {
         log::info!("Running cron job {}: {} ({})", run.job_id, run.action_type, run.trigger.as_str());
-        let outcome = self.runner.run(&run).await;
+        let outcome = self.work(&run).await;
 
         let now = self.clock.now();
         let awake = self.clock.awake();
@@ -979,6 +1019,8 @@ pub(super) mod tests {
     pub(crate) struct TestJobs {
         ran: Mutex<Vec<String>>,
         script: Mutex<VecDeque<Step>>,
+        /// The next run never returns: an await that hangs.
+        hangs: AtomicBool,
     }
 
     impl TestJobs {
@@ -992,6 +1034,9 @@ pub(super) mod tests {
         async fn run(&self, run: &Run) -> Result<String, String> {
             let slot = run.slot.as_ref().map_or("-".to_string(), slots::format_slot);
             self.ran.lock().unwrap().push(format!("{} {}", run.trigger.as_str(), slot));
+            if self.hangs.swap(false, Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             let step = self.script.lock().unwrap().pop_front();
             match step {
                 Some(step) => step(),
@@ -1281,6 +1326,49 @@ pub(super) mod tests {
 
         sim.awake_until("2026-11-12T10:05:30+08:00").await;
         assert_eq!(sim.ran().last().unwrap(), "scheduled 2026-11-12T10:05:00+08:00", "the next slot runs as usual");
+    }
+
+    // Case: the job's own code panics. The run used to take its task down
+    // with it: the row stayed `running`, the job was never started again
+    // until JARVIS was reopened, and a panic under the database lock left
+    // every later lock refused.
+    #[tokio::test]
+    async fn a_run_that_panics_is_a_failed_run_and_the_job_runs_again() {
+        let sim = Sim::start("2026-11-12T09:59:00+08:00");
+        let job = sim.add_job("email_sync", EVERY_5_MIN);
+        let db = Arc::clone(&sim.db);
+        sim.jobs.next_run_will(move || {
+            let _held = db.conn.lock().unwrap();
+            panic!("a bug in the job");
+        });
+        sim.awake_until("2026-11-12T10:04:59+08:00").await;
+
+        assert_eq!(sim.history(job), ["failed scheduled 2026-11-12T10:00:00+08:00"]);
+        assert_eq!(sim.errors(job), [RUN_BROKE_OFF]);
+        assert_eq!(sim.failed_runs(), 1, "the existing failure alert applies");
+
+        sim.awake_until("2026-11-12T10:05:30+08:00").await;
+        assert_eq!(sim.ran().last().unwrap(), "scheduled 2026-11-12T10:05:00+08:00", "the next slot runs as usual");
+        assert_eq!(sim.history(job).last().unwrap(), "completed scheduled 2026-11-12T10:05:00+08:00");
+    }
+
+    // Case: an await inside the job never returns. The job used to stay
+    // `running` for good, so it was skipped by every tick and refused by
+    // "Run now" until JARVIS was reopened.
+    #[tokio::test]
+    async fn a_run_that_never_returns_is_stopped_and_the_job_runs_again() {
+        let mut sim = Sim::start("2026-11-12T09:59:00+08:00");
+        sim.engine.run_limit = Duration::from_millis(20);
+        let job = sim.add_job("email_sync", EVERY_5_MIN);
+        sim.jobs.hangs.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), sim.awake_until("2026-11-12T10:04:59+08:00")).await.expect("the run is stopped at its limit");
+
+        assert_eq!(sim.history(job), ["failed scheduled 2026-11-12T10:00:00+08:00"]);
+        assert_eq!(sim.errors(job), [RUN_TOO_LONG]);
+
+        sim.awake_until("2026-11-12T10:05:30+08:00").await;
+        assert_eq!(sim.ran().last().unwrap(), "scheduled 2026-11-12T10:05:00+08:00", "the next slot runs as usual");
+        assert!(sim.engine.run_now(job).is_ok(), "and \"Run now\" is not refused as already running");
     }
 
     // Case: network-required job, no network at wake; the network returns

@@ -71,6 +71,8 @@ export function cronRunNote(run: Pick<CronRunView, "status" | "result"> & { trig
 const SCHEDULER_TEXT: Record<string, string> = {
   "Interrupted: the Mac went to sleep during this run": "已中斷：執行期間 Mac 進入了睡眠。",
   "Interrupted again on the retry; this occurrence is not retried a second time": "重新執行時再次中斷；這一次不會再重試。",
+  "Stopped: this run took too long and was ended. It runs again at its next scheduled time.": "已停止：這次執行需時過長而被終止，下次排程時間會再執行。",
+  "Stopped: this run ended on an internal error. It runs again at its next scheduled time.": "已停止：這次執行因內部錯誤而中止，下次排程時間會再執行。",
   "This automation is already running": "此自動排程正在執行中。",
   "Automation not found": "找不到此自動排程。",
   "Skipped: needs JARVIS Pro": "已略過：需要 JARVIS Pro。此排程已保留，升級後會恢復執行。",
