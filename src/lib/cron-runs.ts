@@ -78,6 +78,7 @@ const SCHEDULER_TEXT: Record<string, string> = {
   "Skipped: needs JARVIS Pro": "已略過：需要 JARVIS Pro。此排程已保留，升級後會恢復執行。",
   "Skipped: Notion not connected": "已略過：尚未連接 Notion。",
   "Skipped: GitHub not connected": "已略過：尚未連接 GitHub。",
+  "Skipped: Calendar not allowed": "已略過：尚未允許存取日曆。",
   "Skipped: the JARVIS plan could not be confirmed; this runs again at its next time": "已略過：未能確認 JARVIS 方案，下次排程時間會再執行。",
   "Could not confirm the JARVIS plan: the JARVIS server could not be reached": "未能確認 JARVIS 方案：無法連接 JARVIS 伺服器。",
   "The scheduler is still starting. Try again in a moment.": "排程功能仍在啟動，請稍後再試。",
