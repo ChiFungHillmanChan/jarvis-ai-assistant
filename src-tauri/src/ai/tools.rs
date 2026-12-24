@@ -1194,6 +1194,13 @@ async fn execute_calendar_tool(
     }
 }
 
+/// What the calendar tools return while Google is linked without the Calendar
+/// permission: it is a box on Google's consent page that starts unticked.
+/// The tools called Google regardless, and the model was told only "403
+/// Forbidden". As with GMAIL_TOOLS_OFF, the model is told how the user allows
+/// it, not to keep trying.
+pub(crate) const CALENDAR_TOOLS_OFF: &str = "Google is connected without the Calendar permission, so events in the main Google account cannot be listed, created, changed or deleted. Tell the user they can allow it with Allow Calendar in Settings > Assistant Google, then ticking \"View and edit events on all your calendars\" on Google's page. Do not retry for the main account unless the user says they allowed it.";
+
 /// list_events' days (YYYY-MM-DD) and the local-time window they span: from
 /// today when no start is given, and for a week from the start when no end
 /// is. The end used to default to a week from today, so a start later than
@@ -1446,26 +1453,39 @@ async fn google_token_or_err(
     google_auth: &std::sync::Arc<crate::auth::google::GoogleAuth>,
     service: &str,
 ) -> Result<String, String> {
-    google_auth.ensure_access_token().await.map_err(|_| {
-        format!(
-            "Google account not connected. Please connect in Settings to use {} tools.",
-            service
-        )
-    })
+    google_auth.ensure_access_token().await.map_err(|e| google_token_failure(google_auth, &e, service))
 }
 
 async fn refresh_google_token(
     google_auth: &std::sync::Arc<crate::auth::google::GoogleAuth>,
+    service: &str,
 ) -> Result<String, String> {
-    google_auth.refresh_access_token().await.map_err(|e| {
-        format!(
-            "Google token refresh failed: {}. Please re-connect in Settings.",
-            e
-        )
-    })?;
+    google_auth.refresh_access_token().await.map_err(|e| google_token_failure(google_auth, &e, service))?;
     google_auth
         .get_access_token()
         .ok_or_else(|| "Token refresh succeeded but no token available.".to_string())
+}
+
+/// What the model is told when no Google token could be had, by cause, as
+/// each has its own remedy: connect, reconnect, or only try again. Every one
+/// used to read "not connected" (after a 401, "re-connect"), which sent a
+/// user who was offline to connect an account that was connected.
+fn google_token_failure(google_auth: &crate::auth::google::GoogleAuth, error: &str, service: &str) -> String {
+    if !google_auth.has_refresh_token() {
+        format!(
+            "Google account not connected. Please connect in Settings to use {} tools.",
+            service
+        )
+    } else if error == crate::auth::google::REVOKED || error.ends_with("invalid_grant") {
+        // Google refused the saved sign-in; `refresh_access_token` reports it
+        // with Google's own code, `ensure_access_token` as REVOKED.
+        crate::auth::google::REVOKED.to_string()
+    } else {
+        format!(
+            "The Google sign-in could not be renewed just now, so the {} tools did not run. The account is still connected: this is usually the internet connection. Tell the user to try again in a moment; reconnecting is not needed.",
+            service
+        )
+    }
 }
 
 /// macOS `open` dispatches its argument by URL scheme, so an unconstrained
@@ -1776,7 +1796,7 @@ async fn execute_tool_inner(
                 }
                 match execute_gmail_tool(name, &args, &token).await {
                     Ok(r) => r,
-                    Err(e) if e.contains("UNAUTHORIZED") => match refresh_google_token(google_auth).await {
+                    Err(e) if e.contains("UNAUTHORIZED") => match refresh_google_token(google_auth, "Gmail").await {
                         Ok(t) => execute_gmail_tool(name, &args, &t).await.unwrap_or_else(|e| format!("Gmail error: {}", e)),
                         Err(e) => e,
                     },
@@ -1797,9 +1817,14 @@ async fn execute_tool_inner(
                     Ok(t) => t,
                     Err(msg) => return msg,
                 };
+                // Additional accounts read their own calendars and are still
+                // listed below.
+                if !google_auth.calendar_granted() {
+                    return CALENDAR_TOOLS_OFF.to_string();
+                }
                 match execute_calendar_tool(name, &args, &token, db).await {
                     Ok(r) => r,
-                    Err(e) if e.contains("UNAUTHORIZED") => match refresh_google_token(google_auth).await {
+                    Err(e) if e.contains("UNAUTHORIZED") => match refresh_google_token(google_auth, "Calendar").await {
                         Ok(t) => execute_calendar_tool(name, &args, &t, db).await.unwrap_or_else(|e| format!("Calendar error: {}", e)),
                         Err(e) => e,
                     },
@@ -3437,6 +3462,59 @@ mod local_data_tests {
         let read = code.split_once("crate::mail::additional::read_message(db, account, id).await {").unwrap().1;
         let returned = read.split_once(';').unwrap().0;
         assert!(returned.trim_start().starts_with("return truncate_result("), "{returned}");
+    }
+
+    /// Each cause has its own remedy. Every failure to get a token read "not
+    /// connected", so a user who was offline, or whose sign-in Google had
+    /// dropped, was sent to connect an account that was connected.
+    #[tokio::test]
+    async fn google_tools_say_why_no_token_could_be_had() {
+        use crate::auth::google::{GoogleAuth, GMAIL_SCOPE, REVOKED};
+        let db = mail_db();
+        let never_connected = Arc::new(GoogleAuth::new_empty());
+        let revoked = Arc::new(GoogleAuth::signed_in_for_tests(&["https://www.googleapis.com/auth/calendar.events", GMAIL_SCOPE]));
+        revoked.refuse_for_tests();
+        // Linked, with a token to renew. An empty session has no OAuth client,
+        // so the renewal fails before anything is sent to Google.
+        let not_renewed = Arc::new(GoogleAuth::new_empty());
+        *not_renewed.refresh_token.lock().unwrap() = Some("1//test".to_string());
+
+        for (tool, args, service) in [
+            ("list_events", serde_json::json!({}), "Calendar"),
+            ("search_emails", serde_json::json!({"query": "invoice"}), "Gmail"),
+        ] {
+            let run = |auth: &Arc<GoogleAuth>| {
+                let (auth, args) = (auth.clone(), args.to_string());
+                let db = &db;
+                async move { execute_tool(tool, &args, db, &auth, &crate::ai::SideEffectLedger::new()).await }
+            };
+            let out = run(&never_connected).await;
+            assert!(out.starts_with(&format!("Google account not connected. Please connect in Settings to use {service} tools.")), "{tool}: {out}");
+            let out = run(&revoked).await;
+            assert!(out.starts_with(REVOKED), "{tool}: {out}");
+            let out = run(&not_renewed).await;
+            assert!(out.starts_with("The Google sign-in could not be renewed just now") && out.contains("still connected"), "{tool}: {out}");
+        }
+    }
+
+    /// Calendar is a box on Google's consent page that starts unticked. Linked
+    /// without it, the calendar tools called Google all the same and the model
+    /// was told "Calendar API error: 403 Forbidden". They now say how the
+    /// user allows it, before any call to Google.
+    #[tokio::test]
+    async fn calendar_tools_point_to_allow_calendar_without_the_calendar_permission() {
+        let db = mail_db();
+        let gmail_only = Arc::new(crate::auth::google::GoogleAuth::signed_in_for_tests(&[crate::auth::google::GMAIL_SCOPE]));
+        for (tool, args) in [
+            ("list_events", serde_json::json!({})),
+            ("create_event", serde_json::json!({"title": "Lunch", "start": "2026-11-03T12:00:00", "end": "2026-11-03T13:00:00"})),
+            ("update_event", serde_json::json!({"event_id": "evt16", "start": "2026-11-03T12:00:00"})),
+            ("delete_event", serde_json::json!({"event_id": "evt16"})),
+        ] {
+            let (args, ledger) = (args.to_string(), crate::ai::SideEffectLedger::new());
+            let out = crate::tool_approval::TEST_ANSWER.scope(true, execute_tool(tool, &args, &db, &gmail_only, &ledger)).await;
+            assert!(out.starts_with(CALENDAR_TOOLS_OFF), "{tool}: {out}");
+        }
     }
 
     async fn run(name: &str, args: serde_json::Value, db: &crate::db::Database) -> String {
