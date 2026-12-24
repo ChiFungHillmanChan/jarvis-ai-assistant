@@ -217,7 +217,7 @@ const BACKGROUND_TRIAGE_RUNS: usize = 3;
 /// the user turned AI sorting on. Separate from `email_sync`, which fills the
 /// assistant's inbox cache through the main Google connection.
 pub(crate) async fn run_mail_workspace_sync(db: &Arc<Database>) -> Result<String, String> {
-    let Some((saved, problems)) = crate::mail::sync::sync_connected(db).await? else {
+    let Some(crate::mail::sync::BackgroundSync { saved, problems, notes }) = crate::mail::sync::sync_connected(db).await? else {
         return Ok("Skipped: a mail operation is in progress".to_string());
     };
     let mut summary = format!("Saved {} new emails", saved);
@@ -242,9 +242,19 @@ pub(crate) async fn run_mail_workspace_sync(db: &Arc<Database>) -> Result<String
         }
         summary.push_str(&format!("; sorted {}", sorted));
     }
+    mail_sync_outcome(summary, saved, problems, notes)
+}
+
+/// What a mail workspace run is recorded as. It fails only when a mailbox
+/// could not be synced and nothing was saved. A note (a download Gmail keeps
+/// failing, which mail::sync retries for days) does not fail it: the mail
+/// that could be read is stored, and there is nothing for the user to fix.
+fn mail_sync_outcome(summary: String, saved: usize, mut problems: Vec<String>, notes: Vec<String>) -> Result<String, String> {
+    let failed = !problems.is_empty() && saved == 0;
+    problems.extend(notes);
     if problems.is_empty() {
         Ok(summary)
-    } else if saved == 0 {
+    } else if failed {
         Err(problems.join(" "))
     } else {
         Ok(format!("{}; {}", summary, problems.join(" ")))
@@ -938,6 +948,22 @@ mod tests {
         ]));
         let skipped = sync_main_calendar(&db, &no_calendar, "2026-12-24T00:00:00Z", "2026-12-31T00:00:00Z").await;
         assert_eq!(skipped, Ok(CALENDAR_NOT_ALLOWED_SKIP.to_string()));
+    }
+
+    /// The bug: one message that Gmail keeps failing to return made every
+    /// run a failed run, with its banner, for the eight days the download is
+    /// retried, although the mailbox was otherwise in sync and there was
+    /// nothing for the user to fix. Such a run completes and says so; a
+    /// mailbox that could not be synced at all still fails the run.
+    #[test]
+    fn a_download_still_being_retried_does_not_fail_the_mail_run() {
+        let summary = || "Saved 0 new emails".to_string();
+        let retrying = || vec!["a@example.com: 1 message(s) could not be downloaded".to_string()];
+        let unreachable = || vec!["b@example.com: Gmail could not be reached".to_string()];
+        assert_eq!(mail_sync_outcome(summary(), 0, Vec::new(), Vec::new()), Ok(summary()));
+        assert_eq!(mail_sync_outcome(summary(), 0, Vec::new(), retrying()), Ok(format!("{}; {}", summary(), retrying()[0])));
+        assert_eq!(mail_sync_outcome(summary(), 0, unreachable(), retrying()), Err(format!("{} {}", unreachable()[0], retrying()[0])));
+        assert_eq!(mail_sync_outcome("Saved 3 new emails".into(), 3, unreachable(), Vec::new()), Ok(format!("Saved 3 new emails; {}", unreachable()[0])));
     }
 
     /// While the database is not encrypted the jobs that save Gmail or

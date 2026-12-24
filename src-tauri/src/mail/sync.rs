@@ -446,16 +446,27 @@ async fn sync_account_inner(
     sync_locked(db, account_id, older, restart).await
 }
 
+/// What a background sync of every connected mailbox did. A problem is a
+/// mailbox that could not be synced. A note comes from a sync that worked:
+/// a download Gmail keeps failing, which is retried for days, or a backlog
+/// that continues on the next tick.
+pub struct BackgroundSync {
+    pub saved: usize,
+    pub problems: Vec<String>,
+    pub notes: Vec<String>,
+}
+
 /// Background sync of every connected mailbox, one after another. None when a
 /// manual sync, sign-in or removal holds the lock: the tick is skipped rather
 /// than queued behind a Google sign-in window the user left open. Each
 /// mailbox's error is reported without stopping the others.
-pub async fn sync_connected(db: &Database) -> Result<Option<(usize, Vec<String>)>, String> {
+pub async fn sync_connected(db: &Database) -> Result<Option<BackgroundSync>, String> {
     let Ok(_operation) = OPERATION.try_lock() else {
         return Ok(None);
     };
     let mut saved = 0;
     let mut problems = Vec::new();
+    let mut notes = Vec::new();
     // Without Pro only the mailbox Free includes syncs; the others are
     // skipped quietly (not a problem to report) and keep their mail. With one
     // mailbox connected nothing is extra, so /me is not asked under the lock.
@@ -470,13 +481,13 @@ pub async fn sync_connected(db: &Database) -> Result<Option<(usize, Vec<String>)
             Ok(result) => {
                 saved += result.saved;
                 if let Some(warning) = result.warning {
-                    problems.push(format!("{}{colon}{warning}", account.email));
+                    notes.push(format!("{}{colon}{warning}", account.email));
                 }
             }
             Err(error) => problems.push(format!("{}{colon}{error}", account.email)),
         }
     }
-    Ok(Some((saved, problems)))
+    Ok(Some(BackgroundSync { saved, problems, notes }))
 }
 
 /// A mailbox's Google session from its Keychain credential: the auth, kept
@@ -548,17 +559,22 @@ async fn sync_locked(
     };
     let page = list_page(db, &auth, account_id, &mut token, page_token, None).await?;
     let mut ids: Vec<String> = page.messages.into_iter().map(|m| m.id).collect();
-    if older {
+    // The first sync of a mailbox, until its page has been accepted.
+    let first = !older && !restart && account.last_synced.is_none();
+    if older || first {
         // Older pages are rarely stored already; skipping any that are saves
-        // a full download each. A rescan still re-reads everything.
+        // a full download each. A rescan still re-reads everything. A first
+        // sync that lost a download is repeated by every background tick, and
+        // downloads only what it has not stored yet.
         let known = store::known_provider_ids(db, account_id, &ids)?;
         ids.retain(|id| !known.contains(id));
     }
     let (rows, failures) = download(db, &auth, account_id, &token, ids).await;
     let saved = store::save_messages(db, account_id, &rows)?;
-    let advance = advance_cursor(older, account.next_page_token.is_some(), restart, failures);
+    let finished = page_finished(db, account_id, first, failures)?;
+    let advance = advance_cursor(older, account.next_page_token.is_some(), restart, if finished { 0 } else { failures });
     // Partial pages must not initialize pagination or move past missing rows.
-    if failures == 0 {
+    if finished {
         // Only the very first sync sets last_synced here; "load older" and
         // "rescan" must not move it, or the next normal sync skips new mail.
         store::finish_sync(db, account_id, page.next_page_token.as_deref(), advance, account.last_synced.is_none())?;
@@ -574,11 +590,16 @@ async fn sync_locked(
     Ok(MailSyncResult {
         saved,
         has_more: current.next_page_token.is_some(),
-        warning: (failures > 0).then(|| say(
-            db,
-            &format!("{failures} message(s) could not be downloaded; the {saved} that could are saved. Run the same sync again; if it keeps failing, reconnect the mailbox."),
-            &format!("有 {failures} 封郵件未能下載，成功下載的 {saved} 封已儲存。請重試相同的同步操作；若持續失敗，請重新連接信箱。"),
-        )),
+        warning: if finished {
+            // None, or what a first sync that gave up on a download says.
+            window_warning(db, true, failures, saved)
+        } else {
+            Some(say(
+                db,
+                &format!("{failures} message(s) could not be downloaded; {saved} downloaded and saved. Run the same sync again; if it keeps failing, reconnect the mailbox."),
+                &format!("有 {failures} 封郵件未能下載，成功下載的 {saved} 封已儲存。請重試相同的同步操作；若持續失敗，請重新連接信箱。"),
+            ))
+        },
     })
 }
 
@@ -766,6 +787,19 @@ async fn catch_up(
     })
 }
 
+/// Whether the page a sync just downloaded is accepted, so that the sync
+/// moves on. The very first sync of a mailbox is repeated by every
+/// background tick until it is, so its lost downloads get the give-up window
+/// of a catch-up (`window_finished`). "Load older" and "rescan" run only on a
+/// click and stay on a page that lost a download.
+fn page_finished(db: &Database, account_id: &str, first: bool, failures: usize) -> Result<bool, String> {
+    if first {
+        window_finished(db, account_id, true, failures)
+    } else {
+        Ok(failures == 0)
+    }
+}
+
 /// Whether a sync covered its whole window. A window whose listing completed
 /// but lost downloads stays open until it has been retried for
 /// GIVE_UP_WINDOW_SECS, then is accepted with a warning.
@@ -790,7 +824,7 @@ fn window_warning(db: &Database, finished: bool, failures: usize, saved: usize) 
     } else if failures > 0 {
         Some(say(
             db,
-            &format!("{failures} message(s) could not be downloaded; the {saved} that could are saved. Choose Sync to try again."),
+            &format!("{failures} message(s) could not be downloaded; {saved} downloaded and saved. Choose Sync to try again."),
             &format!("有 {failures} 封郵件未能下載，成功下載的 {saved} 封已儲存。請再按「同步」重試。"),
         ))
     } else if !finished {
@@ -1406,6 +1440,25 @@ mod tests {
         assert!(window_finished(&db, &a, true, 0).unwrap());
         let since: Option<String> = db.conn.lock().unwrap().query_row("SELECT retry_since FROM mail_accounts WHERE id=?1", [&a], |r| r.get(0)).unwrap();
         assert_eq!(since, None);
+        KeychainStore::delete(KEYCHAIN_SERVICE, &a).unwrap();
+        KeychainStore::delete(KEYCHAIN_SERVICE, &b).unwrap();
+    }
+
+    /// The bug: the very first sync had no give-up window. One message that
+    /// never downloads kept `last_synced` unset, so every background tick
+    /// listed and downloaded the first page again, for good.
+    #[test]
+    fn a_first_sync_gives_up_on_a_lost_download_like_any_window() {
+        let (db, a, b) = two_accounts();
+        let nine_days_in = |id: &str| db.conn.lock().unwrap().execute("UPDATE mail_accounts SET retry_since=datetime('now','-9 days') WHERE id=?1", [id]).unwrap();
+        assert!(!page_finished(&db, &a, true, 1).unwrap(), "retried at first");
+        nine_days_in(&a);
+        assert!(page_finished(&db, &a, true, 1).unwrap(), "accepted once the window has passed");
+        assert!(page_finished(&db, &a, true, 0).unwrap());
+        // "Load older" and "rescan" run on a click and stay on a partial page.
+        nine_days_in(&b);
+        assert!(!page_finished(&db, &b, false, 1).unwrap());
+        assert!(page_finished(&db, &b, false, 0).unwrap());
         KeychainStore::delete(KEYCHAIN_SERVICE, &a).unwrap();
         KeychainStore::delete(KEYCHAIN_SERVICE, &b).unwrap();
     }
