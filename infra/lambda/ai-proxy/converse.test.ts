@@ -340,6 +340,55 @@ test('an override that fails to open falls back to the workload\'s Bedrock prima
   assert.deepEqual(all.out.body, { error: 'rate_limited' });
 });
 
+test('a request served by a later model records the first model that failed to open and why: its HTTP status or its name, never its message', async () => {
+  /** An error as the Anthropic and OpenAI SDKs throw it: a class name, the HTTP status, and a message that can echo the prompt. */
+  const sdk = (name: string, status: number) => Object.assign(new Error('SECRET-ECHO of the prompt'), { name, status });
+  const runs: [string, string | null, unknown[], string | null, string, string][] = [
+    // [label, override, the errors of the models that fail in turn, the model that serves, fallbackFrom, fallbackReason]
+    ['Bedrock primary throttled', null, [named('ThrottlingException', 'SECRET-ECHO')], 'deepseek.v3.2', 'qwen.qwen3-32b-v1:0', 'ThrottlingException'],
+    ['a revoked provider key', 'gpt-6-luna', [sdk('AuthenticationError', 401)], 'qwen.qwen3-32b-v1:0', 'gpt-6-luna', '401'],
+    ['provider credit used up', 'claude-haiku-5-5', [sdk('BadRequestError', 402)], 'qwen.qwen3-32b-v1:0', 'claude-haiku-5-5', '402'],
+    ['no provider key stored', 'claude-haiku-5-5', [named('ResourceNotFoundException')], 'qwen.qwen3-32b-v1:0', 'claude-haiku-5-5', 'ResourceNotFoundException'],
+    // Two models fail: the record is of the first, which is the one the request was meant for.
+    ['two failures', 'gpt-6-luna', [sdk('RateLimitError', 429), named('ThrottlingException')], 'deepseek.v3.2', 'gpt-6-luna', '429'],
+    // A name that is not a plain identifier, or no name at all, is not written.
+    ['a name that could carry text', null, [named('SECRET name with spaces')], 'deepseek.v3.2', 'qwen.qwen3-32b-v1:0', 'unknown'],
+    ['a thrown string', null, ['SECRET-STRING'], 'deepseek.v3.2', 'qwen.qwen3-32b-v1:0', 'unknown'],
+  ];
+  for (const [label, override, failures, served, failedFirst, reason] of runs) {
+    let n = 0;
+    const { deps, calls } = fakeDeps({
+      loadOverride: async () => override,
+      openStream: async () => { if (n < failures.length) throw failures[n++]; return from([text('ok'), stop('end_turn'), usage(1000, 500)]); },
+    });
+    const { out, sink } = fakeSink();
+    await converse(deps, caller, body(), sink);
+    assert.equal(out.events.at(-1).type, 'done', label);
+    const [line] = calls.logs;
+    assert.deepEqual([line.status, line.modelId, line.fallbackFrom, line.fallbackReason], ['ok', served, failedFirst, reason], label);
+    assert.ok(!JSON.stringify(calls.logs).includes('SECRET'), label);
+  }
+});
+
+test('no fallback is recorded when the first model serves the request, or when no model opens at all', async () => {
+  const served = fakeDeps();
+  await converse(served.deps, caller, body(), fakeSink().sink);
+  const none = fakeDeps({ openStream: async () => { throw named('ThrottlingException'); } });
+  await converse(none.deps, caller, body(), fakeSink().sink);
+  for (const { calls } of [served, none]) {
+    assert.ok(!('fallbackFrom' in calls.logs[0]) && !('fallbackReason' in calls.logs[0]), JSON.stringify(calls.logs[0]));
+  }
+  assert.deepEqual([none.calls.logs[0].status, none.calls.logs[0].code], ['error', 'rate_limited']);
+});
+
+test('a fallback is still recorded when the model that took over then fails mid-stream', async () => {
+  let n = 0;
+  const { deps, calls } = fakeDeps({ openStream: async () => { if (++n === 1) throw named('ModelNotReadyException'); return thenFail([text('partial')]); } });
+  await converse(deps, caller, body(), fakeSink().sink);
+  const [line] = calls.logs;
+  assert.deepEqual([line.status, line.code, line.modelId, line.fallbackFrom, line.fallbackReason], ['error', 'upstream_error', 'deepseek.v3.2', 'qwen.qwen3-32b-v1:0', 'ModelNotReadyException']);
+});
+
 test('an override that is not a priced direct model is ignored', async () => {
   for (const model of ['qwen.qwen3-32b-v1:0', 'deepseek.v3.2', 'claude-opus-5-5', '__proto__', '']) {
     const { deps, calls } = fakeDeps({ loadOverride: async () => model });

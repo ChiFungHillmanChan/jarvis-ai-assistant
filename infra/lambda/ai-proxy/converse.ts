@@ -136,6 +136,16 @@ function codeForOpenError(error: unknown): ErrorCode {
 }
 
 /**
+ * What the log keeps of a model that failed to open: the error's HTTP status when it carries one (the Anthropic and
+ * OpenAI SDKs set `status`), else its name when that is a plain identifier. Never its message.
+ */
+function openFailure(error: unknown): string {
+  const { status, name } = (typeof error === 'object' && error !== null ? error : {}) as { status?: unknown; name?: unknown };
+  if (Number.isInteger(status)) return String(status);
+  return typeof name === 'string' && /^\w{1,64}$/.test(name) ? name : 'unknown';
+}
+
+/**
  * `finishBy` is the time (epoch milliseconds, on the clock of deps.now()) at which the request must be finished. The
  * Lambda kills a request at its own limit without running any `finally`: no log line, no usage row, and the in-flight
  * slot is never given back. So at `finishBy` the request ends by itself: a model that has not opened is given up, and
@@ -272,6 +282,8 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
       let modelId = servable[0];
       let events: AsyncIterable<Record<string, any>> | null = null;
       let lastError: unknown;
+      /** The first model that failed to open, kept for the log when a later one serves the request. */
+      let firstFailure: { modelId: string; error: unknown } | null = null;
       for (const candidate of servable) {
         if (pastDeadline) { timedOut = true; break; }
         modelId = candidate;
@@ -282,6 +294,7 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
           break;
         } catch (error) {
           lastError = error;
+          firstFailure ??= { modelId, error };
         }
       }
       if (events === null) {
@@ -289,6 +302,11 @@ export async function converse(deps: Deps, caller: { userId: string; username: s
         return refuse(timedOut ? 'upstream_error' : codeForOpenError(lastError), {}, 'error');
       }
       entry.modelId = modelId;
+      // Without this the line of a request that fell back is an ordinary success: a dead provider key would show nowhere.
+      if (firstFailure) {
+        entry.fallbackFrom = firstFailure.modelId;
+        entry.fallbackReason = openFailure(firstFailure.error);
+      }
       const catalog = CATALOG[modelId];
 
       /**
