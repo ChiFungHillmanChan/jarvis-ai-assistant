@@ -144,14 +144,23 @@ async function reconcile(stripe: Stripe, event: Stripe.Event) {
 
 export async function handler(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> {
   const signature = event.headers['stripe-signature'] || event.headers['Stripe-Signature'];
-  if (!signature || !event.body) return json(400, { error: 'missing_signature_or_body' });
+  if (!signature || !event.body) return failure(new BillingError('missing_signature_or_body', 400), { fn: 'webhook' });
   let billing;
   try { billing = await loadBilling(); }
-  catch (error) { return failure(error); }
+  catch (error) { return failure(error, { fn: 'webhook' }); }
   const rawBody = event.isBase64Encoded ? Buffer.from(event.body, 'base64').toString('utf8') : event.body;
   let stripeEvent: Stripe.Event;
   try { stripeEvent = billing.stripe.webhooks.constructEvent(rawBody, signature, billing.webhookSecret); }
-  catch { return json(400, { error: 'invalid_signature' }); }
+  catch {
+    // The only sign of a wrong signing secret: every delivery is refused here, before its event is read.
+    // An EMF line, so CloudWatch counts it as Jarvis/Billing WebhookInvalidSignature.
+    console.log(JSON.stringify({
+      event: 'webhook_invalid_signature',
+      _aws: { Timestamp: Date.now(), CloudWatchMetrics: [{ Namespace: 'Jarvis/Billing', Dimensions: [['Env']], Metrics: [{ Name: 'WebhookInvalidSignature', Unit: 'Count' }] }] },
+      Env: process.env.ENV, WebhookInvalidSignature: 1,
+    }));
+    return failure(new BillingError('invalid_signature', 400), { fn: 'webhook' });
+  }
   try {
     // Top-up purchases, refunds and disputes go to the credit ledger; everything else is a subscription event.
     if (!(await creditEvent(billing.stripe, stripeEvent))) await reconcile(billing.stripe, stripeEvent);
@@ -159,6 +168,6 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
   } catch (error) {
     // Any fetch, ownership, configuration, lease or write failure stays non-2xx
     // so Stripe retries instead of acknowledging an unapplied entitlement.
-    return failure(error);
+    return failure(error, { fn: 'webhook', stripeEventId: stripeEvent.id, stripeEventType: stripeEvent.type });
   }
 }
