@@ -151,7 +151,16 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
   const rawBody = event.isBase64Encoded ? Buffer.from(event.body, 'base64').toString('utf8') : event.body;
   let stripeEvent: Stripe.Event;
   try { stripeEvent = billing.stripe.webhooks.constructEvent(rawBody, signature, billing.webhookSecret); }
-  catch { return failure(new BillingError('invalid_signature', 400), { fn: 'webhook' }); }
+  catch {
+    // The only sign of a wrong signing secret: every delivery is refused here, before its event is read.
+    // An EMF line, so CloudWatch counts it as Jarvis/Billing WebhookInvalidSignature.
+    console.log(JSON.stringify({
+      event: 'webhook_invalid_signature',
+      _aws: { Timestamp: Date.now(), CloudWatchMetrics: [{ Namespace: 'Jarvis/Billing', Dimensions: [['Env']], Metrics: [{ Name: 'WebhookInvalidSignature', Unit: 'Count' }] }] },
+      Env: process.env.ENV, WebhookInvalidSignature: 1,
+    }));
+    return failure(new BillingError('invalid_signature', 400), { fn: 'webhook' });
+  }
   try {
     // Top-up purchases, refunds and disputes go to the credit ledger; everything else is a subscription event.
     if (!(await creditEvent(billing.stripe, stripeEvent))) await reconcile(billing.stripe, stripeEvent);
