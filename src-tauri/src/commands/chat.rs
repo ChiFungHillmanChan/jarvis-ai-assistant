@@ -230,11 +230,12 @@ async fn caught<T>(db: &Database, turn: impl std::future::Future<Output = Result
     }
 }
 
-/// What the user is told when a turn panicked.
+/// What the user is told when a turn panicked. A tool may have run before
+/// the panic, so sending again comes with a check first.
 fn turn_panicked(language: crate::ai::bedrock::UiLanguage) -> String {
     language.pick(
-        "JARVIS ran into an unexpected problem with this request and stopped it. Please send it again.",
-        "JARVIS 處理這個請求時發生未預期的問題，已停止處理。請再次傳送。",
+        "JARVIS ran into an unexpected problem with this request and stopped it. Before you send it again, check whether a calendar event or a draft was already created.",
+        "JARVIS 處理這個請求時發生未預期的問題，已停止處理。再次傳送前，請先檢查是否已建立日曆活動或草稿。",
     )
 }
 
@@ -1534,8 +1535,10 @@ mod tests {
         assert_eq!(another_turn_is_running(UiLanguage::ZhHk), "另一個助理任務進行中，請等完成後再試。");
         assert_eq!(cannot_clear_while_a_turn_runs(UiLanguage::En), "An assistant task is running. The conversation can be cleared when it finishes.");
         assert_eq!(cannot_clear_while_a_turn_runs(UiLanguage::ZhHk), "助理任務進行中，暫時無法清除記錄。");
-        assert_eq!(turn_panicked(UiLanguage::En), "JARVIS ran into an unexpected problem with this request and stopped it. Please send it again.");
-        assert_eq!(turn_panicked(UiLanguage::ZhHk), "JARVIS 處理這個請求時發生未預期的問題，已停止處理。請再次傳送。");
+        // A tool may have run before the panic: sending again without a look
+        // could create the event twice.
+        assert_eq!(turn_panicked(UiLanguage::En), "JARVIS ran into an unexpected problem with this request and stopped it. Before you send it again, check whether a calendar event or a draft was already created.");
+        assert_eq!(turn_panicked(UiLanguage::ZhHk), "JARVIS 處理這個請求時發生未預期的問題，已停止處理。再次傳送前，請先檢查是否已建立日曆活動或草稿。");
     }
 
     /// `send_message` needs the running app, so this reads the source: the
