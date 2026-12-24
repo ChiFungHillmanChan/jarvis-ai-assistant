@@ -1380,6 +1380,24 @@ mod tests {
         assert!(count == 1 || today != before, "{count} on {today}");
     }
 
+    /// The mark set around a typed turn is still there where the request is
+    /// sent from: `answered` and `until_stopped` run the turn on the task
+    /// that called them. A task of its own would lose it, and the dates of
+    /// the user's words would silently not be counted.
+    #[tokio::test]
+    async fn the_mark_around_a_typed_turn_is_seen_where_the_request_is_sent() {
+        let db = crate::db::test_database();
+        save_turn(&db, "s1", "book lunch tomorrow").unwrap();
+        let stop = CancellationToken::new();
+        let began = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let seen = |mark: Option<(usize, chrono::NaiveDate)>| format!("{mark:?}");
+        let turn = answered(&db, "s1", async { until_stopped(&stop, async { Ok(seen(crate::ai::dates::TYPED_TODAY.try_with(|mark| *mark).ok())) }).await });
+        let marked = crate::ai::dates::TYPED_TODAY.scope((1, began), turn).await.unwrap();
+        assert_eq!(marked.content, seen(Some((1, began))));
+        let unmarked = answered(&db, "s1", async { until_stopped(&stop, async { Ok(seen(crate::ai::dates::TYPED_TODAY.try_with(|mark| *mark).ok())) }).await }).await.unwrap();
+        assert_eq!(unmarked.content, seen(None));
+    }
+
     /// The turn the user typed is marked as theirs, with the count read once
     /// their message is saved, so the dates they name are counted by the app
     /// (`ai::dates`). The history search is not: its prompt is written by
