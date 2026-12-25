@@ -283,6 +283,48 @@ test('the Chinese release notes must be written for the version being released',
   }
 });
 
+/** The notary profile check, with a stand-in xcrun that records how it was called and ends with `status`. */
+function notaryProfileCheck(t: TestContext, status: number, profile = 'jarvis-notarytool') {
+  const root = scratch(t);
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  const calls = join(root, 'calls');
+  writeFileSync(join(bin, 'xcrun'), `#!/bin/bash\necho "xcrun $*" >> "$CALLS"\necho "Error: No Keychain password item found for profile: secret-looking-detail" >&2\nexit ${status}\n`);
+  chmodSync(join(bin, 'xcrun'), 0o755);
+  const block = part('require_notary_profile() {', '\nrequire_notary_profile\n', true);
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\n${block}\necho PROFILE-READABLE`], {
+    cwd: root, encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, CALLS: calls, NOTARYTOOL_PROFILE: profile },
+  });
+  return { passed: run.status === 0 && run.stdout.includes('PROFILE-READABLE'), status: run.status, out: run.stdout + run.stderr,
+    called: existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [] };
+}
+
+test('a release whose notary profile cannot be read stops before anything is built', t => {
+  // The profile is readable only while the Mac is unlocked. Behind a locked
+  // screen the v1.0.3 release would have run its checks and its build, and
+  // failed at notarization.
+  const readable = notaryProfileCheck(t, 0);
+  assert.ok(readable.passed, readable.out);
+  // It asks for the history of the profile the release will use, and submits nothing.
+  assert.deepEqual(readable.called, ['xcrun notarytool history --keychain-profile jarvis-notarytool']);
+  assert.deepEqual(notaryProfileCheck(t, 0, 'another-profile').called, ['xcrun notarytool history --keychain-profile another-profile']);
+
+  const locked = notaryProfileCheck(t, 1);
+  assert.deepEqual([locked.passed, locked.status], [false, 1]);
+  assert.match(locked.out, /the notary keychain profile 'jarvis-notarytool' could not be read/);
+  assert.match(locked.out, /unlock it and keep it awake until step 4 has started/);
+  assert.match(locked.out, /Nothing was built\./);
+  // What notarytool itself printed is not repeated.
+  assert.doesNotMatch(locked.out, /secret-looking-detail/);
+});
+
+test('the notary profile is checked before the checks and the build, not only at notarization', () => {
+  const at = (text: string) => { const found = script.indexOf(text); assert.ok(found >= 0, text); return found; };
+  assert.ok(at('\nrequire_notary_profile\n') < at('release_check "frontend build"'));
+  assert.ok(at('\nrequire_notary_profile\n') < at('echo "==> 1/10'));
+  assert.ok(at('echo "==> 1/10') < at('xcrun notarytool submit'));
+});
+
 /**
  * The checks release.sh runs before it builds, with stand-ins for npm and
  * cargo that record how they were called; `failing` is the one that fails.
