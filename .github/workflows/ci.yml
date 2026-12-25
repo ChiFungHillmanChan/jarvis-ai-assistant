@@ -1,10 +1,17 @@
 name: CI
 
-# Only a push or merge to main runs CI. Branch pushes and pull requests do
-# not: run `npm test`, `npm run build`, `npm run test:frontend` and the
-# "Large futures guard" command below locally before merging. Private-repo macOS minutes count ten-fold against the plan.
+# A push or merge to main runs CI, and so does a pull request into main, so
+# that a change is checked on GitHub's machine before it is merged and not
+# only after. Other branch pushes do not. While the repository was private CI
+# ran on main only, because private-repo macOS minutes count ten-fold against
+# the plan; a public repository's minutes on GitHub's own runners are free. On
+# 24 December 2026 a pull request that passed every check on the founder's Mac
+# turned main red: four tests met something only GitHub's runner has (see
+# tests/release-script.test.ts, "a ~/.bashrc is not read").
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
 
 concurrency:
@@ -14,6 +21,9 @@ concurrency:
 jobs:
   verify:
     name: Verify (type-check, build, cargo test)
+    # A pull request from a fork is not run. CI_RUNS_ON can point this job at
+    # the founder's Mac (below), where it would execute a stranger's code.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     # macOS only, and not a preference: this crate depends on cocoa,
     # security-framework and whisper-rs, none of which build on ubuntu.
     # The repository variable CI_RUNS_ON picks the runner. Until the included

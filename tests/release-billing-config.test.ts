@@ -146,7 +146,7 @@ function releaseMode(flags: Record<string, string>, held: Record<string, string>
   const script = readFileSync(new URL('../scripts/release.sh', import.meta.url), 'utf8');
   const block = script.slice(script.indexOf('RELEASE_MODES=0'), script.indexOf('echo "==> 0/10'));
   assert.ok(block.includes('JARVIS_RELEASE_ACCOUNTS'), 'the mode block was found');
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\nVERSION="$RELEASE_VERSION"\n${block}\nenv | { grep '^JARVIS_' || true; } | sort`], {
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\nVERSION="$RELEASE_VERSION"\n${block}\nenv | { grep '^JARVIS_' || true; } | sort`], {
     cwd: new URL('..', import.meta.url), encoding: 'utf8',
     env: { PATH: process.env.PATH ?? '', ...held, ...flags, RELEASE_VERSION: version },
   });
@@ -214,7 +214,7 @@ test('a billing release is what it was: accounts, paywall and checkout, and no J
 function releaseModeAtTerminal(flags: Record<string, string>, held: Record<string, string>, typed: string) {
   const script = readFileSync(new URL('../scripts/release.sh', import.meta.url), 'utf8');
   const block = script.slice(script.indexOf('RELEASE_MODES=0'), script.indexOf('echo "==> 0/10'));
-  const run = spawnSync('bash', ['-c', `(sleep 0.5; printf '%s\\n' "$TYPED"; sleep 0.5) | script -q /dev/null bash -c "$BLOCK"`], {
+  const run = spawnSync('bash', ['--norc', '-c', `(sleep 0.5; printf '%s\\n' "$TYPED"; sleep 0.5) | script -q /dev/null bash -c "$BLOCK"`], {
     cwd: new URL('..', import.meta.url), encoding: 'utf8',
     env: { PATH: process.env.PATH ?? '', ...held, ...flags, TYPED: typed, BLOCK: `set -euo pipefail\nVERSION=1.0.1\n${block}\nenv | { grep '^JARVIS_' || true; } | sort\necho BLOCK-DONE` },
   });

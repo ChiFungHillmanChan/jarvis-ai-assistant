@@ -65,7 +65,7 @@ function checkout(t: TestContext) {
 /** The git gate at the top of release.sh, run in `work`. */
 function gate(work: string) {
   const block = part('require_origin_main() {', '\nrequire_origin_main\n', true);
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho GATE-PASSED`], { cwd: work, encoding: 'utf8', env: gitEnv });
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\n${block}\necho GATE-PASSED`], { cwd: work, encoding: 'utf8', env: gitEnv });
   return { passed: run.status === 0 && run.stdout.includes('GATE-PASSED'), status: run.status, out: run.stdout + run.stderr };
 }
 
@@ -132,7 +132,7 @@ function buildEnvironment(t: TestContext, dotenv: string | null, inherited: Reco
   const root = scratch(t);
   if (dotenv !== null) writeFileSync(join(root, '.env'), dotenv);
   const block = part('BUILD_SETTINGS=(', '\nexport_build_settings "${REPO_ROOT}/.env"\n', true);
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\nenv\necho ENV-READ`], {
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\n${block}\nenv\necho ENV-READ`], {
     cwd: root, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', REPO_ROOT: root, ...inherited },
   });
   const exported = Object.fromEntries(run.stdout.split('\n').filter(line => /^[A-Z_][A-Z0-9_]*=/.test(line)).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
@@ -156,6 +156,27 @@ const dotenv = [
   'VITE_ADDED_LATER=not-for-builds',
   '',
 ].join('\n');
+
+// macOS's bash takes a `bash -c` whose stdin is a socket, as Node's is by
+// default, for a remote shell, and reads ~/.bashrc before anything else. The
+// CI runner has one: it puts its own tools in front of PATH and exports
+// dozens of variables, so the stand-ins for npm and cargo below were not the
+// ones called, and the first run of these tests on CI failed. --norc keeps
+// every shell these tests start to the environment they give it.
+test('a ~/.bashrc is not read by the shells these tests start', t => {
+  const home = scratch(t);
+  writeFileSync(join(home, '.bashrc'), 'export FROM_BASHRC=1\nexport PATH="/nowhere:$PATH"\n');
+  const { read, exported, out } = buildEnvironment(t, null, { HOME: home });
+  assert.ok(read, out);
+  assert.deepEqual(exported, { HOME: home });
+  // Every shell, in both files that cut release.sh into parts.
+  const started = ['spawnSync(', "'bash', ["].join('');
+  for (const file of ['release-script.test.ts', 'release-billing-config.test.ts']) {
+    const shells = readFileSync(new URL(file, import.meta.url), 'utf8').split(started).slice(1);
+    assert.ok(shells.length > 0, file);
+    for (const shell of shells) assert.ok(shell.startsWith("'--norc', '-c', "), `${file} starts bash with --norc: ${shell.slice(0, 40)}`);
+  }
+});
 
 test('only the settings the build compiles in are exported from .env, never the whole file', t => {
   const { read, exported, out } = buildEnvironment(t, dotenv);
@@ -210,7 +231,7 @@ test('the list of build settings is the list of settings the build reads at comp
 /** The question release.sh has when no Google client id is set, with `typed` waiting on its input. */
 function googleSignInQuestion(env: Record<string, string>, typed = '') {
   const block = part('if [ -z "${GOOGLE_CLIENT_ID:-}" ]; then', '# Billing is opt-in.');
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho WENT-ON`], { encoding: 'utf8', input: typed, env: { PATH: '/usr/bin:/bin', ...env } });
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\n${block}\necho WENT-ON`], { encoding: 'utf8', input: typed, env: { PATH: '/usr/bin:/bin', ...env } });
   return { wentOn: run.status === 0 && run.stdout.includes('WENT-ON'), status: run.status, out: run.stdout + run.stderr };
 }
 
@@ -238,7 +259,7 @@ function notesCheck(t: TestContext, version: string, notes: string | null) {
   const root = scratch(t);
   if (notes !== null) writeFileSync(join(root, 'RELEASE_NOTES.md'), notes);
   const block = part('require_release_notes() {', '\nrequire_release_notes\n', true);
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho NOTES-PASSED`], {
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\n${block}\necho NOTES-PASSED`], {
     cwd: root, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', REPO_ROOT: root, VERSION: version },
   });
   return { passed: run.status === 0 && run.stdout.includes('NOTES-PASSED'), status: run.status, out: run.stdout + run.stderr };
@@ -276,7 +297,7 @@ function checks(t: TestContext, failing = '') {
   }
   const block = part('release_check() {', 'echo "==> 1/10');
   const calls = join(root, 'calls');
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho CHECKS-PASSED`], {
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\n${block}\necho CHECKS-PASSED`], {
     cwd: root, encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, CALLS: calls, FAILING: failing },
   });
   return { status: run.status, out: run.stdout + run.stderr, called: existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [] };
@@ -329,7 +350,7 @@ function versionedCheckout(t: TestContext): string {
 function bumpThen(t: TestContext, ending: string, env: Record<string, string> = {}) {
   const work = versionedCheckout(t);
   const block = part('echo "==> 1/10', 'echo "==> 2/10');
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\nVERSION=9.9.9\n${block}\n${ending}`], { cwd: work, encoding: 'utf8', env: { ...gitEnv, ...env } });
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\nVERSION=9.9.9\n${block}\n${ending}`], { cwd: work, encoding: 'utf8', env: { ...gitEnv, ...env } });
   return { work, status: run.status, out: run.stdout + run.stderr, dirty: git(work, 'status', '--porcelain'), version: JSON.parse(readFileSync(join(work, 'package.json'), 'utf8')).version };
 }
 
@@ -370,7 +391,7 @@ test('a release that completes keeps its version: it is committed and tagged, an
 /** The tag check of release.sh for `version`, run in `work`. */
 function tagCheck(work: string, version: string) {
   const block = part('require_untagged_version() {', '\nrequire_untagged_version\n', true);
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\nVERSION=${version}\n${block}\necho TAG-CHECK-PASSED`], { cwd: work, encoding: 'utf8', env: gitEnv });
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\nVERSION=${version}\n${block}\necho TAG-CHECK-PASSED`], { cwd: work, encoding: 'utf8', env: gitEnv });
   return { passed: run.status === 0 && run.stdout.includes('TAG-CHECK-PASSED'), status: run.status, out: run.stdout + run.stderr };
 }
 
@@ -426,7 +447,7 @@ function manifestHandover(t: TestContext, prepare: ((website: string) => void) |
   }
   const block = part('WEBSITE_REPO="${REPO_ROOT}/../jarvis-official-website"', '# Optional S3 mirror');
   const calls = join(root, 'calls');
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho "MANIFEST_IN_WEBSITE=\${MANIFEST_IN_WEBSITE}"`], {
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\n${block}\necho "MANIFEST_IN_WEBSITE=\${MANIFEST_IN_WEBSITE}"`], {
     cwd: root, encoding: 'utf8', env: { ...gitEnv, PATH: `${bin}:${gitEnv.PATH}`, CALLS: calls, REPO_ROOT: join(root, 'jarvis-ai-assistant') },
   });
   const copied = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [];
@@ -487,7 +508,7 @@ function downloadCheck(t: TestContext, reachable: boolean, manifestInWebsite: bo
   writeFileSync(join(bin, 'jq'), '#!/bin/bash\necho ok\n');
   for (const name of ['curl', 'jq']) chmodSync(join(bin, name), 0o755);
   const block = part('echo "==> Verifying the published artifacts', 'echo "==> Committing release artifacts');
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho DOWNLOADS-REACHABLE`], {
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\n${block}\necho DOWNLOADS-REACHABLE`], {
     cwd: root, encoding: 'utf8',
     env: {
       PATH: `${bin}:/usr/bin:/bin`, BUCKET: 'releases', PROFILE: 'release-bot',
@@ -610,7 +631,7 @@ function step7(t: TestContext, flags: Record<string, string>, { failing = '', as
   }
   const block = part('echo "==> 7/10', 'echo "==> 8/10');
   const calls = join(root, 'calls');
-  const run = spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho STEP-7-PASSED`], {
+  const run = spawnSync('bash', ['--norc', '-c', `set -euo pipefail\n${block}\necho STEP-7-PASSED`], {
     cwd: root, encoding: 'utf8', input: typed,
     env: { PATH: `${bin}:/usr/bin:/bin`, CALLS: calls, FAILING: failing, ASSESSMENT: assessment, APP_PATH: builtApp, DMG_PATH: builtDmg, ...flags },
   });
