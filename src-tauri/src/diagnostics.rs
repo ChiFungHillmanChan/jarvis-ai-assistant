@@ -649,15 +649,23 @@ mod tests {
             lines(&directory).pop().expect("a line")
         };
 
+        // Rust's wording when a string is cut past its end, as the toolchain
+        // the app is released with (1.95) writes it: with the string itself.
         let mail = String::from("Dear Kenny, use the ` key. MARKER invoice 4411 is overdue");
+        let in_words = mail.clone();
+        let quoted = written(Box::new(move || panic!("byte index 500 is out of bounds of `{in_words}`")));
+        assert!(quoted.ends_with("byte index 500 is out of bounds of `…`"), "{quoted}");
+        // And as whichever toolchain runs this test writes it. Newer ones give
+        // the string's length and none of its text, so only what must not be
+        // there is checked below.
         let sliced = written(Box::new(move || drop(mail[std::hint::black_box(500)..].to_string())));
-        assert!(sliced.contains("out of bounds of `…`"), "{sliced}");
+        assert!(sliced.contains("out of bounds"), "{sliced}");
 
         let held: Result<(), Vec<String>> = Err(vec!["[Action required] MARKER invoice".to_string(), "MARKER second".to_string()]);
         let unwrapped = written(Box::new(move || held.unwrap()));
         assert!(unwrapped.ends_with("called `Result::unwrap()` on an `Err` value: […]"), "{unwrapped}");
 
-        for line in [sliced, unwrapped] {
+        for line in [quoted, sliced, unwrapped] {
             for private in ["MARKER", "invoice", "Kenny", "key", "second"] {
                 assert!(!line.contains(private), "{line}");
             }
