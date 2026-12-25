@@ -651,6 +651,8 @@ test('what is due today stays on the Calendar page without Google Calendar, and 
   page.close();
 
   const syncing = calendar({ ...due, google_accounts: google('connected') });
+  // The notice can be on screen a moment before the fetch is sent: on a busy machine React draws first and runs the effect after.
+  await until(() => sent('sync_calendar').length === 1, 'the first fetch starts when the page opens');
   await until(() => syncing.text().includes('Syncing your calendar with Google…'), 'the first sync runs');
   assert.ok(syncing.text().includes('Renew the domain') && syncing.text().includes('Reply to Dana about the venue'), 'what is due does not wait for it');
   sent('sync_calendar')[0].resolve('Synced 0 events');
