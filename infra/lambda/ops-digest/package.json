@@ -1,0 +1,9 @@
+{
+  "name": "jarvis-ops-digest",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "@aws-sdk/client-cloudwatch-logs": "^3.1135.0",
+    "@aws-sdk/client-sns": "^3.1135.0"
+  }
+}

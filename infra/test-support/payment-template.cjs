@@ -6,6 +6,7 @@ const Module = require('node:module');
 const ts = require('typescript');
 const cdk = require('aws-cdk-lib');
 const { Template } = require('aws-cdk-lib/assertions');
+const { loadTs } = require('./load-ts.cjs');
 
 exports.paymentTemplate = function paymentTemplate(extraContext = {}, extraProps = {}) {
   const file = path.resolve(__dirname, '../lib/payment-stack.ts');
@@ -15,6 +16,11 @@ exports.paymentTemplate = function paymentTemplate(extraContext = {}, extraProps
   const loaded = new Module(file, module);
   loaded.filename = file;
   loaded.paths = Module._nodeModulePaths(path.dirname(file));
+  // The stack imports a sibling source file (lib/metric-names.ts); Node's own require does not look for .ts.
+  loaded.require = (spec) => {
+    const sibling = spec.startsWith('.') ? path.resolve(path.dirname(file), `${spec}.ts`) : null;
+    return sibling && fs.existsSync(sibling) ? loadTs(sibling) : Module.prototype.require.call(loaded, spec);
+  };
   loaded._compile(source, file);
   const app = new cdk.App({
     outdir: fs.mkdtempSync('/tmp/jarvis-payment-template-test-'),

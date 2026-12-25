@@ -10,6 +10,28 @@ test('signature verification rejects a changed payload without changing billing 
   assert.equal(h.rows.get('user_fixture').tier,undefined);
 });
 
+// A wrong signing secret shows only here: every delivery is refused before its event is read.
+test('a signature that does not verify leaves the webhook_invalid_signature line and its metric; a verified or unsigned request does not', async () => {
+  const invalid=(h: any)=>h.logs.map((entry: any[])=>JSON.parse(entry[1])).filter((line: any)=>line.event==='webhook_invalid_signature');
+  const h=createHarness();const sub=h.seedSubscription();const handler=h.handler('stripe-webhook');
+  const event=h.webhookEvent('customer.subscription.updated',sub);
+  event.headers['stripe-signature']=event.headers['stripe-signature'].replace(/v1=[0-9a-f]{8}/,'v1=00000000');
+  const response=await handler(event);
+  assert.equal(response.statusCode,400);
+  assert.deepEqual(JSON.parse(response.body),{error:'invalid_signature'});
+  const lines=invalid(h);
+  assert.equal(lines.length,1);
+  assert.equal(typeof lines[0]._aws.Timestamp,'number');
+  assert.deepEqual({...lines[0],_aws:{...lines[0]._aws,Timestamp:0}},{
+    event:'webhook_invalid_signature',
+    _aws:{Timestamp:0,CloudWatchMetrics:[{Namespace:'Jarvis/Billing',Dimensions:[['Env']],Metrics:[{Name:'WebhookInvalidSignature',Unit:'Count'}]}]},
+    Env:'sandbox',WebhookInvalidSignature:1,
+  });
+  assert.equal((await handler(h.webhookEvent('customer.subscription.updated',sub))).statusCode,200);
+  assert.equal((await handler({...h.webhookEvent('customer.subscription.updated',sub),headers:{}})).statusCode,400);
+  assert.equal(invalid(h).length,1);
+});
+
 test('an old active snapshot cannot restore a currently canceled subscription', async () => {
   const h=createHarness();const sub=h.seedSubscription('canceled');
   const event=h.webhookEvent('customer.subscription.updated',{...sub,status:'active'});

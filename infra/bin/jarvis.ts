@@ -43,7 +43,7 @@ const data = new DataStack(app, `Jarvis-${env}-Data`, {
   kmsKey: auth.dataKey,
 });
 
-new ObservabilityStack(app, `Jarvis-${env}-Observability`, {
+const observability = new ObservabilityStack(app, `Jarvis-${env}-Observability`, {
   ...stackProps,
   envName: env,
   billingAlertEmail: ctx.billingAlertEmail,
@@ -63,6 +63,8 @@ const payment = new PaymentStack(app, `Jarvis-${env}-Payment`, {
   aiTables: data.aiTables,
   billingAlertEmail: ctx.billingAlertEmail,
 });
+// The dashboard charts the control-plane HTTP API, found through the Payment stack's ApiBaseUrl export.
+observability.addDependency(payment);
 
 new AuditStack(app, `Jarvis-${env}-Audit`, {
   ...stackProps,

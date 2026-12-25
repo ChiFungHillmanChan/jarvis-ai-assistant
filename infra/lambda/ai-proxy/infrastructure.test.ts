@@ -58,6 +58,7 @@ test('the proxy role may invoke only the catalog models', () => {
   const expected = [
     'arn:aws:bedrock:ap-northeast-1::foundation-model/qwen.qwen3-32b-v1:0',
     'arn:aws:bedrock:ap-northeast-1::foundation-model/deepseek.v3.2',
+    'arn:aws:bedrock:ap-northeast-1::foundation-model/mistral.mistral-large-3-675b-instruct',
   ];
   const bedrock = allowStatements(template).filter((s: any) => asList(s.Action).some((a: string) => a.startsWith('bedrock:')));
   assert.ok(bedrock.length > 0, 'a bedrock statement exists');

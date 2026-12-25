@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
-const { acquireLease, cachedConfig, usageItem, readGlobalDaily, addGlobalDailyTotal, queryGrants, putTrial, reserveTrialSlot, createDeps } = loadTs('lambda/ai-proxy/store.ts');
+const { acquireLease, cachedConfig, usageItem, readGlobalDaily, addGlobalDailyTotal, queryGrants, putTrial, reserveTrialSlot, createDeps, METER_ATTEMPTS } = loadTs('lambda/ai-proxy/store.ts');
 const require = createRequire(import.meta.url);
 
 const ccf = () => Object.assign(new Error('c'), { name: 'ConditionalCheckFailedException' });
@@ -203,13 +203,13 @@ const ROUTES: Record<string, string> = { GetCommand: 'get', QueryCommand: 'query
 const ENV = { AI_LIMITS_TABLE: 'lim', AI_USAGE_TABLE: 'usage', AI_PERIOD_TABLE: 'period', AI_GRANTS_TABLE: 'grants', AI_CONFIG_TABLE: 'config', USER_META_TABLE: 'meta', AI_CREDITS_TABLE: 'credits', ENV: 'test' };
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
 
-/** createDeps as the Lambda builds it, with the DynamoDB client replaced by in-memory tables. */
+/** createDeps as the Lambda builds it, with the DynamoDB client replaced by in-memory tables. `sleep` replaces the meter's wait between attempts. */
 function wired(t: any, db = createFakeDynamo({
   credits: { key: ['pk', 'sk'], indexes: { 'due-index': ['due', 'dueAt'] } }, usage: { key: ['userId', 'sk'] }, period: { key: ['userId', 'periodKey'] }, config: { key: ['config'] },
-})) {
+}), sleep?: (ms: number) => Promise<void>) {
   const { DynamoDBDocumentClient } = require('@aws-sdk/lib-dynamodb');
   t.mock.method(DynamoDBDocumentClient, 'from', () => ({ send: (command: any) => db[ROUTES[command.constructor.name]](command.input) }));
-  const deps = createDeps(ENV);
+  const deps = createDeps(ENV, sleep);
   t.mock.restoreAll();
   return { db, deps };
 }
@@ -306,9 +306,88 @@ test('the allowance meter as wired fixes a period\'s HK$ rate at its first reque
   const period = db.item('period', { userId: 'u1', periodKey: 'm2026-11' });
   assert.deepEqual([period.requests, period.billedMicros, period.hkdRateE4], [2, 2_180, 78_000]);
   assert.equal(db.item('period', { userId: 'u1', periodKey: 'm2026-12' }).hkdRateE4, 77_500, 'a period first used after the change takes the new rate');
-  // The same record again is refused whole: the period is not counted twice.
-  await assert.rejects(later.meter(record('r2', 1_090)), { name: 'TransactionCanceledException' });
+  // The same record again writes nothing: the period is not counted twice.
+  await later.meter(record('r2', 1_090));
   assert.equal(db.item('period', { userId: 'u1', periodKey: 'm2026-11' }).requests, 2);
+});
+
+test('the allowance used so far is read with strong consistency, so a request cannot be admitted on a figure from before the last meter write', async (t) => {
+  const { db, deps } = wired(t);
+  assert.equal(await deps.periodUsed('u1', 'm2026-11'), 0);
+  await deps.meter(record('r1', 1_090));
+  assert.equal(await deps.periodUsed('u1', 'm2026-11'), 1_090);
+  const reads = db.log.filter((entry: any) => entry.kind === 'Get' && entry.input.TableName === 'period').map((entry: any) => entry.input);
+  assert.deepEqual(reads, Array(2).fill({ TableName: 'period', Key: { userId: 'u1', periodKey: 'm2026-11' }, ConsistentRead: true }));
+});
+
+// ---- The allowance meter when two of a user's requests finish together (audit meter-conflict-drops-charge) ----
+
+/** What DynamoDB answers while another transaction is still writing the user's period row. */
+const conflict = () => Object.assign(new Error('Transaction cancelled'), { name: 'TransactionCanceledException', CancellationReasons: [{ Code: 'None' }, { Code: 'TransactionConflict' }] });
+
+/** The proxy as wired, where the first `conflicts` meter transactions are cancelled for a conflict. The waits are recorded, not slept. */
+function contended(t: any, conflicts: number) {
+  const waits: number[] = [];
+  const { db, deps } = wired(t, undefined, async (ms: number) => { waits.push(ms); });
+  const state = { sent: 0 };
+  db.hooks.beforeWrite = async (kind: string) => { if (kind === 'Transact' && state.sent++ < conflicts) throw conflict(); };
+  return { db, deps, waits, state };
+}
+
+test('a meter write cancelled for a conflict with another of the user\'s requests is sent again after a short random wait, and the charge is recorded', async (t) => {
+  assert.equal(METER_ATTEMPTS, 7);
+  for (const conflicts of [1, 2, METER_ATTEMPTS - 1]) {
+    const { db, deps, waits, state } = contended(t, conflicts);
+    await deps.meter(record('r1', 1_090));
+    assert.equal(state.sent, conflicts + 1, `${conflicts} conflicts`);
+    assert.equal(db.all('usage').length, 1, `${conflicts} conflicts: the usage row is written`);
+    const period = db.item('period', { userId: 'u1', periodKey: 'm2026-11' });
+    assert.deepEqual([period.requests, period.billedMicros, period.billed_chat], [1, 1_090, 1_090], `${conflicts} conflicts: the period is counted once`);
+    // One wait before each further attempt, as mutate() waits in the credit code: at most 400 ms in all.
+    assert.equal(waits.length, conflicts);
+    waits.forEach((ms, i) => assert.ok(Number.isInteger(ms) && ms >= 0 && ms < 20 * Math.min(i + 1, 5), `wait ${i + 1} was ${ms} ms`));
+  }
+});
+
+test('the meter gives up only after every attempt met a conflict: nothing is written and the caller is told', async (t) => {
+  const { db, deps, waits, state } = contended(t, Infinity);
+  await assert.rejects(deps.meter(record('r1', 1_090)), { name: 'TransactionCanceledException' });
+  assert.equal(state.sent, METER_ATTEMPTS);
+  assert.equal(waits.length, METER_ATTEMPTS - 1);
+  assert.deepEqual([db.all('usage'), db.all('period')], [[], []]);
+});
+
+test('a usage row that is already there means the request is recorded: the meter succeeds without waiting, after a conflict too', async (t) => {
+  // The first write was applied and its answer lost: the request is sent again with the same record.
+  const again = contended(t, 0);
+  await again.deps.meter(record('r1', 1_090));
+  await again.deps.meter(record('r1', 1_090));
+  assert.equal(again.db.all('usage').length, 1);
+  assert.equal(again.db.item('period', { userId: 'u1', periodKey: 'm2026-11' }).requests, 1);
+  assert.deepEqual(again.waits, []);
+
+  // A conflict, and by the next attempt the row is there.
+  const raced = contended(t, 1);
+  raced.db.seed('usage', { userId: 'u1', sk: `${AT.toISOString()}#r1` });
+  await raced.deps.meter(record('r1', 1_090));
+  assert.equal(raced.state.sent, 2);
+  assert.equal(raced.db.item('period', { userId: 'u1', periodKey: 'm2026-11' }), undefined, 'the period was counted by the write that made the row');
+});
+
+test('any other failure of the meter write is thrown at once: only a conflict is a lost race', async (t) => {
+  const failures = [
+    new Error('socket hang up'),
+    Object.assign(new Error('x'), { name: 'ProvisionedThroughputExceededException' }),
+    // Cancelled, but for a reason that sending again would not cure.
+    Object.assign(new Error('x'), { name: 'TransactionCanceledException', CancellationReasons: [{ Code: 'None' }, { Code: 'ValidationError' }] }),
+    Object.assign(new Error('x'), { name: 'TransactionCanceledException' }),
+  ];
+  for (const failure of failures) {
+    const { db, deps, waits, state } = contended(t, 0);
+    db.hooks.beforeWrite = async (kind: string) => { if (kind === 'Transact') { state.sent++; throw failure; } };
+    await assert.rejects(deps.meter(record('r1', 1_090)), (error: unknown) => error === failure);
+    assert.deepEqual([state.sent, waits], [1, []]);
+  }
 });
 
 test('a ledger write the database refuses is logged by the proxy as wired with kinds and reason codes only: no user, request, lot or amount', async (t) => {
@@ -327,6 +406,83 @@ test('a ledger write the database refuses is logged by the proxy as wired with k
   // Nothing was debited and the hold is still there for the sweep.
   const state = await deps.credits.load('u1');
   assert.deepEqual([state.lots[0].remainingMicros, state.reservations.length], [6_410_256, 1]);
+});
+
+// ---- Direct providers must fail in time for the Bedrock models (audit direct-open-timeout-exceeds-lambda) ----
+
+test('a direct provider that sends no answer is given up after 25 seconds and is not asked again', async (t) => {
+  const { CATALOG } = loadTs('lambda/ai-proxy/config.ts');
+  const { SecretsManagerClient } = require('@aws-sdk/client-secrets-manager');
+  t.mock.method(SecretsManagerClient.prototype, 'send', async () => ({ SecretString: 'test-key' }));
+  // The provider accepts the request and never answers; it honours the abort the client sends at its timeout. No network is used.
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', (url: any, init: any) => {
+    requests.push(String(url));
+    return new Promise((_resolve, reject) => { init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))); });
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const turn = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const deps = createDeps({ ...ENV, ANTHROPIC_SECRET_NAME: 'anthropic', OPENAI_SECRET_NAME: 'openai' });
+  for (const model of ['claude-haiku-5-5', 'gpt-6-luna']) {
+    requests.length = 0;
+    let outcome = 'waiting';
+    deps.openStream(CATALOG[model], { modelId: model, messages: [{ role: 'user', content: [{ text: 'hi' }] }], inferenceConfig: { maxTokens: 16 } })
+      .then(() => { outcome = 'opened'; }, () => { outcome = 'failed'; });
+    await turn();
+    assert.deepEqual([requests.length, outcome], [1, 'waiting'], model);
+    t.mock.timers.tick(24_999);
+    await turn();
+    assert.equal(outcome, 'waiting', `${model}: still inside the 25 seconds`);
+    t.mock.timers.tick(1);
+    await turn();
+    assert.equal(outcome, 'failed', `${model}: the open throws, so converse moves on to the next model`);
+    // The candidate loop in converse is the retry: the client itself sends nothing more.
+    for (let i = 0; i < 10; i++) { t.mock.timers.tick(30_000); await turn(); }
+    assert.equal(requests.length, 1, `${model}: one request only`);
+  }
+});
+
+test('a stored config row that fails validation pauses the service and is logged as config_invalid at every read of it, not once per container', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: AT.getTime() });
+  const db = createFakeDynamo({ config: { key: ['config'] } });
+  // A multiplier below 100% would sell below cost: parseConfig refuses the row.
+  db.seed('config', { config: 'current', body: JSON.stringify({ ...DEFAULT_CONFIG, multiplierBps: 5_000 }) });
+  const { deps } = wired(t, db);
+  const log = t.mock.method(console, 'log', () => {});
+  const lines = () => log.mock.calls.map(call => call.arguments[0]);
+
+  assert.equal((await deps.loadConfig()).globalPause, true);
+  assert.deepEqual(lines(), ['{"event":"config_invalid"}']);
+  // Inside the 30 seconds the row is not read again, so nothing more is logged.
+  await deps.loadConfig();
+  assert.equal(lines().length, 1);
+  // Each later read that still finds the row invalid says so: the metric keeps counting while the fault lasts.
+  for (const count of [2, 3]) {
+    t.mock.timers.tick(30_001);
+    assert.equal((await deps.loadConfig()).globalPause, true);
+    assert.deepEqual(lines(), Array(count).fill('{"event":"config_invalid"}'));
+  }
+  // The row is repaired: the pause ends and no further line is written.
+  db.seed('config', { config: 'current', body: JSON.stringify(DEFAULT_CONFIG) });
+  t.mock.timers.tick(30_001);
+  assert.equal((await deps.loadConfig()).globalPause, false);
+  assert.equal(lines().length, 3);
+});
+
+test('the spend alarms as wired write the four metrics of namespace Jarvis/AiProxy for this env, one line each', (t) => {
+  const { deps } = wired(t);
+  const log = t.mock.method(console, 'log', () => {});
+  deps.dailyAlarm('abc123');
+  deps.globalLevelAlarm('GlobalDailyHalfReached');
+  deps.globalLevelAlarm('GlobalDaily80Reached');
+  deps.globalCeilingAlarm();
+  const lines = log.mock.calls.map(call => JSON.parse(call.arguments[0]));
+  assert.deepEqual(lines.map(line => line._aws.CloudWatchMetrics), ['UserDailyHighSpend', 'GlobalDailyHalfReached', 'GlobalDaily80Reached', 'GlobalDailyCeilingReached'].map(
+    Name => [{ Namespace: 'Jarvis/AiProxy', Dimensions: [['Env']], Metrics: [{ Name, Unit: 'Count' }] }]));
+  assert.deepEqual(lines.map(line => line.Env), ['test', 'test', 'test', 'test']);
+  assert.deepEqual(lines.map(line => [line.UserDailyHighSpend, line.GlobalDailyHalfReached, line.GlobalDaily80Reached, line.GlobalDailyCeilingReached]), [
+    [1, undefined, undefined, undefined], [undefined, 1, undefined, undefined], [undefined, undefined, 1, undefined], [undefined, undefined, undefined, 1],
+  ]);
 });
 
 test('the proxy reads its own env ceiling when no config row is stored', async (t) => {

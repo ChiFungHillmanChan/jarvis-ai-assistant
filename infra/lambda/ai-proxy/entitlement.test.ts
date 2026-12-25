@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { loadTs } from '../../test-support/load-ts.cjs';
 
 const { DEFAULT_CONFIG } = loadTs('lambda/ai-proxy/config.ts');
-const { resolvePlan, activeGrant, hkMonth, denial, jarvisAiStatus, autoTrialGrant, autoTrialPut, autoTrialSlotUpdate, ensureTrial, AUTO_TRIAL_GRANT_ID, AUTO_TRIAL_COUNTER_USER } = loadTs('lambda/ai-proxy/entitlement.ts');
+const { resolvePlan, activeGrant, hkMonth, denial, jarvisAiStatus, autoTrialGrant, autoTrialPut, autoTrialSlotUpdate, ensureTrial, noAccess, AUTO_TRIAL_GRANT_ID, AUTO_TRIAL_COUNTER_USER } = loadTs('lambda/ai-proxy/entitlement.ts');
 const { userHash } = loadTs('lambda/ai-proxy/log.ts');
 
 const now = new Date('2026-11-15T04:00:00Z');
@@ -379,11 +379,12 @@ test('the day\'s counter is one conditional update on a reserved row of the gran
   assert.equal(AUTO_TRIAL_COUNTER_USER, '#auto-trial-day');
 });
 
-test('the shipped limit is 5 automatic trials per Hong Kong day', async () => {
+test('the shipped limit is 100 automatic trials per Hong Kong day', async () => {
+  assert.equal(DEFAULT_CONFIG.autoTrialMaxPerDay, 100);
   const t = fakeGrants();
-  for (const user of ['u1', 'u2', 'u3', 'u4', 'u5']) assert.equal((await ensureTrial(user, undefined, [], TRIALS_ON, now, t.ioFor(user))).length, 1, user);
-  assert.deepEqual(await ensureTrial('u6', undefined, [], TRIALS_ON, now, t.ioFor('u6')), []);
-  assert.equal(t.rows.length, 5);
+  for (let n = 1; n <= 100; n++) assert.equal((await ensureTrial(`u${n}`, undefined, [], TRIALS_ON, now, t.ioFor(`u${n}`))).length, 1, `u${n}`);
+  assert.deepEqual(await ensureTrial('u101', undefined, [], TRIALS_ON, now, t.ioFor('u101')), []);
+  assert.equal(t.rows.length, 100);
 });
 
 test('once the day\'s limit is reached a new user gets no trial: no row is written and they are not entitled', async () => {
@@ -456,6 +457,75 @@ test('creating a trial and refusing one for the daily limit each log one usage-o
   await ensureTrial('user-id-1', undefined, [], one, now, t.ioFor('user-id-1'));
   await ensureTrial('user-id-1', undefined, [stored({ userId: 'user-id-1' })], one, now, t.ioFor('user-id-1'));
   assert.deepEqual(logged, []);
+});
+
+// ---- why an account has no access (the `detail` of a not_entitled refusal and of GET /me) ----
+
+test('ensureTrial tells its caller when it refused the trial for the day\'s limit, and only then', async () => {
+  const told = (io: any) => { const state = { limit: 0 }; return { state, io: { ...io, dailyLimit: () => { state.limit++; } } }; };
+  const t = fakeGrants();
+  const first = told(t.ioFor('u1'));
+  assert.equal((await ensureTrial('u1', undefined, [], { ...TRIALS_ON, autoTrialMaxPerDay: 1 }, now, first.io)).length, 1);
+  assert.equal(first.state.limit, 0, 'a trial that was created');
+  const second = told(t.ioFor('u2'));
+  assert.deepEqual(await ensureTrial('u2', undefined, [], { ...TRIALS_ON, autoTrialMaxPerDay: 1 }, now, second.io), []);
+  assert.equal(second.state.limit, 1, 'the day is full');
+
+  // Every other way of getting no trial is not the day's limit.
+  const others: [string, any, any[], any, any][] = [
+    ['not eligible', undefined, [], TRIALS_ON, fakeGrants([], {}, () => false).io],
+    ['trials off', undefined, [], DEFAULT_CONFIG, fakeGrants().io],
+    ['paused', undefined, [], { ...TRIALS_ON, globalPause: true }, fakeGrants().io],
+    ['suspended', { aiSuspended: true }, [], TRIALS_ON, fakeGrants().io],
+    ['an expired grant', undefined, [stored({ validUntil: '2026-11-02T00:00:00Z' })], TRIALS_ON, fakeGrants().io],
+    ['a grant the first read missed', undefined, [], TRIALS_ON, fakeGrants([stored()]).io],
+  ];
+  for (const [label, meta, grants, config, io] of others) {
+    const other = told(io);
+    await ensureTrial('u1', meta, grants, config, now, other.io);
+    assert.equal(other.state.limit, 0, label);
+  }
+});
+
+test('an account whose trial was refused for the day\'s limit is told trial_daily_limit', () => {
+  assert.deepEqual(noAccess(NONE, [], true), { detail: 'trial_daily_limit' });
+});
+
+test('an account that has had a grant of any kind and has none valid now is told trial_ended, with the end of the newest grant', () => {
+  const expired = stored({ validUntil: '2026-11-10T00:00:00Z' });
+  const revoked = stored({ grantId: 'g2', revokedAt: '2026-11-05T00:00:00Z', createdAt: '2026-11-03T00:00:00Z' });
+  const monthly = stored({ grantId: 'g0', type: 'complimentary_pro', validUntil: '2026-10-01T00:00:00Z', validFrom: '2026-09-01T00:00:00Z', createdAt: '2026-09-01T00:00:00Z' });
+  const cases: [string, any[], string][] = [
+    ['an expired trial', [expired], '2026-11-10T00:00:00.000Z'],
+    // A revoked grant ended when it was revoked, not at the validUntil it was written with (still in the future here).
+    ['a revoked trial', [revoked], '2026-11-05T00:00:00.000Z'],
+    ['an expired monthly grant', [monthly], '2026-10-01T00:00:00.000Z'],
+    // The newest grant is the one created last, whatever order the rows come in.
+    ['several, newest last', [monthly, expired, revoked], '2026-11-05T00:00:00.000Z'],
+    ['several, newest first', [revoked, monthly, expired], '2026-11-05T00:00:00.000Z'],
+  ];
+  for (const [label, grants, endedAt] of cases) {
+    const plan = resolvePlan(undefined, grants, TRIALS_ON, now);
+    assert.equal(plan.state, 'none', label);
+    assert.deepEqual(noAccess(plan, grants, false), { detail: 'trial_ended', trialEndedAt: endedAt }, label);
+  }
+  // A row whose end cannot be read as a time still says the trial ended: the time is left out, never null.
+  const bad = stored({ validUntil: 'soon' });
+  assert.deepEqual(noAccess(resolvePlan(undefined, [bad], TRIALS_ON, now), [bad], false), { detail: 'trial_ended' });
+});
+
+test('there is nothing to add for an account that never had a grant, or for any plan other than none', () => {
+  assert.equal(noAccess(NONE, [], false), null);
+  const plans: [string, any, any[]][] = [
+    ['a valid trial', undefined, [stored()]],
+    ['a subscription beside an expired trial', pro, [stored({ validUntil: '2026-11-10T00:00:00Z' })]],
+    ['suspended, with an expired trial', { aiSuspended: true }, [stored({ validUntil: '2026-11-10T00:00:00Z' })]],
+  ];
+  for (const [label, meta, grants] of plans) {
+    const plan = resolvePlan(meta, grants, TRIALS_ON, now);
+    assert.notEqual(plan.state, 'none', label);
+    for (const limit of [false, true]) assert.equal(noAccess(plan, grants, limit), null, label);
+  }
 });
 
 // ---- eligibility (prod: on the website's waitlist) ----
