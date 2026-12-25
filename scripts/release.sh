@@ -25,6 +25,9 @@ PROFILE="${AWS_PROFILE:-jarvis-release-bot}"
 #   profile name in NOTARYTOOL_PROFILE (default: jarvis-notarytool). Create with:
 #     xcrun notarytool store-credentials jarvis-notarytool \
 #       --apple-id <id> --team-id <team> --password <app-specific-password>
+#   The keychain gives them out only while this Mac is unlocked: run a release
+#   with the screen unlocked, and keep it so until notarization (step 4) has
+#   started. Step 0 checks that they can be read.
 NOTARYTOOL_PROFILE="${NOTARYTOOL_PROFILE:-jarvis-notarytool}"
 : "${TAURI_SIGNING_PRIVATE_KEY:?TAURI_SIGNING_PRIVATE_KEY env var required}"
 
@@ -220,6 +223,25 @@ require_release_notes() {
   fi
 }
 require_release_notes
+# The notary credentials are not read until step 4, after the checks and the
+# build. They are a keychain profile, and this Mac's keychain keeps them
+# readable only while the screen is unlocked: behind a locked screen
+# notarytool answers "No Keychain password item found", exactly as it would
+# had the profile been deleted. That stopped the v1.0.3 release on 25 December
+# 2026 with the profile in place. So they are asked for here, before anything
+# is built. This reads the submission history; it submits nothing. It cannot
+# promise step 4: the screen can lock in between (the build takes minutes).
+require_notary_profile() {
+  if ! xcrun notarytool history --keychain-profile "${NOTARYTOOL_PROFILE}" >/dev/null 2>&1; then
+    echo "Refused: the notary keychain profile '${NOTARYTOOL_PROFILE}' could not be read, so notarization (step 4) would fail after the build."
+    echo "         If this Mac's screen is locked: unlock it and keep it awake until step 4 has started. The profile is readable only while it is unlocked."
+    echo "         If it is unlocked: check the network, then the profile itself with"
+    echo "           xcrun notarytool history --keychain-profile ${NOTARYTOOL_PROFILE}"
+    echo "         Nothing was built."
+    exit 1
+  fi
+}
+require_notary_profile
 # release.sh builds from the local working tree, so CI green on the last push
 # says nothing about what is about to be signed and notarized. Run the checks
 # .github/workflows/ci.yml blocks on, in its order, before anything is built,
