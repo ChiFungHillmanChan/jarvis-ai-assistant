@@ -114,6 +114,36 @@ test('status: top-up credit entitles a user with no plan; a debt or a dispute ta
   assert.equal(view(MONTHLY, 0, state([], { debtMicros: 3_000_000 })).debt_usd_micros, 3_000_000);
 });
 
+test('why there is no access is reported only while the state shown is none: `detail`, and `trialEndedAt` with trial_ended, left out otherwise', () => {
+  const ended = { detail: 'trial_ended', trialEndedAt: '2026-11-30T00:00:00.000Z' };
+  const limit = { detail: 'trial_daily_limit' };
+  const funded = state([lot('cs_a', 50, 78_000, '2026-11-01T00:00:00.000Z')]);
+  const told = (credit: any, why: any) => jarvisAiWithCredit(jarvisAiStatus(NONE, 0, false, undefined), NONE, credit, undefined, [], DEFAULT_CONFIG, now, why);
+
+  const afterTrial = told(EMPTY_STATE, ended);
+  assert.deepEqual([afterTrial.entitled, afterTrial.state, afterTrial.detail, afterTrial.trialEndedAt], [false, 'none', 'trial_ended', '2026-11-30T00:00:00.000Z']);
+  assert.deepEqual(Object.keys(afterTrial), [...LEGACY, ...ADDED, 'detail', 'trialEndedAt'], 'every field /me had stays, and the two are added');
+  const dayFull = told(EMPTY_STATE, limit);
+  assert.deepEqual([dayFull.state, dayFull.detail], ['none', 'trial_daily_limit']);
+  assert.deepEqual(Object.keys(dayFull), [...LEGACY, ...ADDED, 'detail'], 'no trialEndedAt key with trial_daily_limit');
+  // Nothing known: neither key, as before.
+  assert.deepEqual(Object.keys(told(EMPTY_STATE, null)), [...LEGACY, ...ADDED]);
+
+  // Top-up credit, a debt or a dispute changes the state shown: the keys are left out, not null.
+  const others: [string, any, string][] = [
+    ['credit', funded, 'topup'],
+    ['a debt', state([], { debtMicros: 1 }), 'debt'],
+    ['a dispute', { ...funded, disputes: ['dp_1'] }, 'suspended'],
+  ];
+  for (const [label, credit, shown] of others) {
+    for (const why of [ended, limit]) {
+      const out = told(credit, why);
+      assert.equal(out.state, shown, label);
+      assert.deepEqual(Object.keys(out), [...LEGACY, ...ADDED], label);
+    }
+  }
+});
+
 test('lots are listed spendable first in spend order, then the newest of the rest, and never more than the limit', () => {
   const lots = [
     lot('cs_expired', 50, 78_000, '2024-01-01T00:00:00.000Z'),

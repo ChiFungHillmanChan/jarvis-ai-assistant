@@ -23,7 +23,8 @@ function load(file) {
     }
     return fallback(name);
   };
-  new Function('module', 'exports', 'require', js)(module, module.exports, localRequire);
+  // __filename and __dirname as any CommonJS module has them: lib/ops-digest.ts finds its handler through __dirname.
+  new Function('module', 'exports', 'require', '__filename', '__dirname', js)(module, module.exports, localRequire, file, path.dirname(file));
   return module.exports;
 }
 

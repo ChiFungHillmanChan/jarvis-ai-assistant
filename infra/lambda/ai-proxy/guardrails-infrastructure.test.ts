@@ -190,11 +190,11 @@ test('every env alarms on the per-user daily metric and notifies the AI alerts t
     assert.equal(subs[0].Properties.Protocol, 'email');
     assert.equal(subs[0].Properties.Endpoint, 'alerts@example.test');
     assert.deepEqual(subs[0].Properties.TopicArn, { Ref: topicId });
-    const daily = ofType(template, 'AWS::CloudWatch::Alarm').filter((x: any) => x.Properties.AlarmName === `jarvis-${env}-ai-user-daily-over-20usd`);
+    const daily = ofType(template, 'AWS::CloudWatch::Alarm').filter((x: any) => x.Properties.AlarmName === `jarvis-${env}-ai-user-daily-high-spend`);
     assert.equal(daily.length, 1);
     const a = daily[0].Properties;
     assert.equal(a.Namespace, 'Jarvis/AiProxy');
-    assert.equal(a.MetricName, 'UserDailyBilledOver20');
+    assert.equal(a.MetricName, 'UserDailyHighSpend');
     assert.deepEqual(a.Dimensions, [{ Name: 'Env', Value: env }]);
     assert.equal(a.Statistic, 'Sum');
     assert.equal(a.Period, 300);
@@ -261,7 +261,8 @@ test('every env alarms on handled errors, which the Lambda Errors alarm cannot s
     assert.equal(a.Statistic, 'Sum');
     assert.equal(a.Period, 300);
     assert.equal(a.EvaluationPeriods, 1);
-    assert.equal(a.Threshold, 5);
+    // Two in five minutes: one handled error can be a single user's bad moment, a second is a pattern.
+    assert.equal(a.Threshold, 2);
     assert.equal(a.ComparisonOperator, 'GreaterThanOrEqualToThreshold');
     assert.equal(a.TreatMissingData, 'notBreaching');
     assert.deepEqual(a.AlarmActions, [{ Ref: idOf(topic) }]);
@@ -305,7 +306,8 @@ test('the proxy role still has no wildcard Bedrock Allow', () => {
 
 test('every env alarms on proxy errors, throttles and invocation floods', () => {
   const expected = [
-    { suffix: 'errors', metric: 'Errors', threshold: 5 },
+    // The handler catches everything, so one unhandled error is already a crash, a timeout or a broken deploy.
+    { suffix: 'errors', metric: 'Errors', threshold: 1 },
     { suffix: 'throttles', metric: 'Throttles', threshold: 1 },
     { suffix: 'invocations-flood', metric: 'Invocations', threshold: 3000 },
   ];

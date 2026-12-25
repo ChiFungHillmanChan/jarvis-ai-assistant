@@ -190,7 +190,7 @@ test('a signed-in user with no grant gets the automatic trial when they read the
     UpdateExpression: 'ADD #u :user',
     ConditionExpression: 'attribute_not_exists(#u) OR contains(#u, :id) OR size(#u) < :max',
     ExpressionAttributeNames: { '#u': 'userIds' },
-    ExpressionAttributeValues: { ':user': new Set(['u1']), ':id': 'u1', ':max': 5 },
+    ExpressionAttributeValues: { ':user': new Set(['u1']), ':id': 'u1', ':max': 100 },
   }]);
 
   // Reading the status again reports the same trial and writes nothing.
@@ -225,13 +225,17 @@ test('when the day\'s automatic trials are all given, /me reports no access and 
   reset([], true);
   const today = new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
   const tomorrow = new Date(Date.now() + 32 * 3_600_000).toISOString().slice(0, 10);
-  for (const day of [today, tomorrow]) dayUsers[day] = new Set(['a', 'b', 'c', 'd', 'e']);
+  // The shipped limit: 100 other accounts already hold the day's trials.
+  for (const day of [today, tomorrow]) dayUsers[day] = new Set(Array.from({ length: 100 }, (_, n) => `other-${n}`));
   const log = t.mock.method(console, 'log', () => {});
   const body = await me();
   assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state], [false, 'none']);
+  // The app is told why, so it can say "come back tomorrow" and not "no access".
+  assert.deepEqual([body.jarvisAi.detail, 'trialEndedAt' in body.jarvisAi], ['trial_daily_limit', false]);
   assert.equal(dayUpdates.length, 1);
   assert.deepEqual([grantPuts.length, grantRows.length], [0, 0]);
-  const lines = log.mock.calls.map(c => JSON.parse(c.arguments[0]));
+  // Besides the line every successful call writes.
+  const lines = log.mock.calls.map(c => JSON.parse(c.arguments[0])).filter(l => l.event !== 'me');
   assert.deepEqual(lines.map(l => Object.keys(l).sort()), [['event', 'hkDay', 'reason', 'userHash']]);
   assert.deepEqual([lines[0].event, lines[0].reason], ['auto_trial_refused', 'daily_limit']);
 });
@@ -258,8 +262,40 @@ test('an expired or revoked trial is reported as no access and is never replaced
     reset([row], true);
     const body = await me();
     assert.deepEqual([body.jarvisAi.entitled, body.jarvisAi.state], [false, 'none']);
+    // Told as a trial that ended: at the end the grant row was written with, or when it was revoked (never the year 2999).
+    assert.deepEqual([body.jarvisAi.detail, body.jarvisAi.trialEndedAt], ['trial_ended', 'revokedAt' in row ? row.revokedAt : row.validUntil]);
     assert.equal(grantPuts.length, 0);
   }
+});
+
+test('`detail` and `trialEndedAt` are in jarvisAi only while its state is none and not entitled: the keys are left out otherwise, never null', async () => {
+  const old = { userId: 'u1', grantId: 'auto-trial', type: 'trial', creditMicros: 1_000_000, validFrom: '2026-01-01T00:00:00.000Z', validUntil: '2026-01-31T00:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z', createdBy: 'auto-trial' };
+  const without = (jarvisAi: any) => assert.ok(!('detail' in jarvisAi) && !('trialEndedAt' in jarvisAi), JSON.stringify([jarvisAi.state, jarvisAi.detail, jarvisAi.trialEndedAt]));
+  // Never had a grant, and no trial was refused for the day's limit: nothing to add.
+  reset([], false);
+  let { jarvisAi } = await me();
+  assert.deepEqual([jarvisAi.entitled, jarvisAi.state], [false, 'none']);
+  without(jarvisAi);
+  // A valid grant.
+  reset([G1], true);
+  without((await me()).jarvisAi);
+  // The trial ended, but top-up credit, a debt or a dispute decides the state shown.
+  const cases: [any[], string, boolean][] = [
+    [[account(), lotRow('cs_a', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z')], 'topup', true],
+    [[account({ debtMicros: 5 })], 'debt', false],
+    [[account({ disputes: ['dp_1'] })], 'suspended', false],
+  ];
+  for (const [rows, state, entitled] of cases) {
+    reset([old], true);
+    creditRows = rows;
+    ({ jarvisAi } = await me());
+    assert.deepEqual([jarvisAi.state, jarvisAi.entitled], [state, entitled]);
+    without(jarvisAi);
+  }
+  // With none of those, the same account is told its trial ended.
+  reset([old], true);
+  ({ jarvisAi } = await me());
+  assert.deepEqual([jarvisAi.state, jarvisAi.entitled, jarvisAi.detail, jarvisAi.trialEndedAt], ['none', false, 'trial_ended', '2026-01-31T00:00:00.000Z']);
 });
 
 test('where the stack has not switched automatic trials on, /me never writes a grant', async () => {
@@ -288,7 +324,8 @@ test('creating a trial logs one line holding a user hash and a day, and nothing 
   const spies = (['log', 'warn', 'error', 'info', 'debug'] as const).map(m => t.mock.method(console, m, () => {}));
   await me();
   assert.equal(grantRows.length, 1);
-  const lines = spies.flatMap(s => s.mock.calls.map(c => c.arguments[0]));
+  // Besides the line every successful call writes.
+  const lines = spies.flatMap(s => s.mock.calls.map(c => c.arguments[0])).filter(l => JSON.parse(l).event !== 'me');
   assert.equal(lines.length, 1);
   const line = JSON.parse(lines[0]);
   assert.deepEqual(Object.keys(line).sort(), ['event', 'hkDay', 'userHash']);
@@ -312,11 +349,50 @@ test('if the config, grants or period read fails, /me is still 200 with jarvisAi
   failing.clear();
 });
 
-test('a failing user-meta read still fails /me', async () => {
+test('a failing user-meta read answers 503 and leaves one me_failed line, not an unhandled error', async (t) => {
   reset();
   failing.add('user-meta');
-  await assert.rejects(handler(event));
+  const log = t.mock.method(console, 'log', () => {});
+  const res = await handler(event);
   failing.clear();
+  assert.equal(res.statusCode, 503);
+  assert.deepEqual(JSON.parse(res.body), { error: 'unavailable' });
+  const lines = log.mock.calls.map(c => JSON.parse(c.arguments[0]));
+  assert.deepEqual(lines.filter(l => l.event === 'me_failed'), [{ event: 'me_failed', code: 'user_row' }]);
+  assert.equal(lines.some(l => l.event === 'me'), false, 'a failed call is not counted as a successful one');
+});
+
+test('any other failure answers 500 and logs me_failed with the error name, never its message', async (t) => {
+  reset();
+  const realSend = CognitoIdentityProviderClient.prototype.send;
+  CognitoIdentityProviderClient.prototype.send = async () => { throw Object.assign(new Error('lookup failed for a@example.com'), { name: 'TooManyRequestsException' }); };
+  const spies = (['log', 'warn', 'error', 'info', 'debug'] as const).map(m => t.mock.method(console, m, () => {}));
+  try {
+    const res = await handler(event);
+    assert.equal(res.statusCode, 500);
+    assert.deepEqual(JSON.parse(res.body), { error: 'internal_error' });
+  } finally {
+    CognitoIdentityProviderClient.prototype.send = realSend;
+  }
+  const lines = spies.flatMap(s => s.mock.calls.map(c => c.arguments[0]));
+  assert.deepEqual(lines.map(l => JSON.parse(l)).filter(l => l.event === 'me_failed'), [{ event: 'me_failed', code: 'internal', errorName: 'TooManyRequestsException' }]);
+  assert.ok(!lines.join('\n').includes('a@example.com') && !lines.join('\n').includes('lookup failed'), lines.join('\n'));
+});
+
+test('each successful call writes one me line: the coded account and the app version the client sent, nothing else', async (t) => {
+  reset();
+  const log = t.mock.method(console, 'log', () => {});
+  await me();
+  const res = await handler({ ...event, headers: { 'x-jarvis-app-version': '1.0.3' } });
+  assert.equal(res.statusCode, 200);
+  const lines = log.mock.calls.map(c => c.arguments[0]).filter(l => JSON.parse(l).event === 'me');
+  assert.equal(lines.length, 2);
+  const [without, withVersion] = lines.map(l => JSON.parse(l));
+  assert.deepEqual(Object.keys(without).sort(), ['appVersion', 'event', 'userHash']);
+  assert.match(without.userHash, /^[0-9a-f]{16}$/);
+  assert.equal(without.appVersion, null, 'a client that sends no version header is logged without one');
+  assert.equal(withVersion.appVersion, '1.0.3');
+  assert.ok(!lines.join('\n').includes('a@example.com') && !lines.join('\n').includes('"u1"'), lines.join('\n'));
 });
 
 // ---- top-up credit ----
@@ -372,12 +448,15 @@ test('the README lists every field of jarvisAi that GET /me returns, and no othe
   const { NOTICE_KINDS } = loadTs('lambda/ai-proxy/credits.ts');
   const notice = (kind: string, i: number) => ({ pk: 'user#u1', sk: `n#2026-11-0${i + 1}T00:00:00.000Z#${kind}#x${i}`, kind, at: `2026-11-0${i + 1}T00:00:00.000Z`, ref: `x${i}`, lotId: 'cs_a', hkdCents: 100, takenHkdCents: 0, debtMicros: 0, debtHkdCents: 0 });
   const fields = (jarvisAi: any) => paths(jarvisAi, { usage_by_feature: '<feature>' });
+  // `detail` and `trialEndedAt` are returned only while the state is `none` (tested above), which none of the
+  // responses below is: the README may list the two, and every other field it lists must be in every response.
+  const always = documented('me').filter((name: string) => name !== 'detail' && name !== 'trialEndedAt');
   // A user with only top-up credit, with a lot and one notice of every kind.
   reset([]);
   creditRows = [account(), lotRow('cs_a', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z'), ...NOTICE_KINDS.map(notice)];
   periodRow = { billedMicros: 0, billed_chat: 5, requests_chat: 1 };
   const topupOnly = (await me()).jarvisAi;
-  assert.deepEqual(fields(topupOnly), documented('me'));
+  assert.deepEqual(fields(topupOnly), always);
   assert.deepEqual(topupOnly.notices.map((n: any) => n.kind).sort(), [...NOTICE_KINDS].sort());
   assert.deepEqual(topupOnly.notices.map((n: any) => n.kind).sort(), documented('notice-kinds'));
   assert.deepEqual(Object.keys(topupOnly.usage_by_feature).sort(), ['chat', 'mail_analysis', 'mail_sort', 'voice']);
@@ -385,7 +464,7 @@ test('the README lists every field of jarvisAi that GET /me returns, and no othe
   for (const over of [{}, { debtMicros: 5 }, { disputes: ['dp_1'] }]) {
     reset();
     creditRows = [account(over), lotRow('cs_a', 6_410_256, '2026-11-01T00:00:00.000Z', '2999-11-01T00:00:00.000Z'), notice('refund', 0)];
-    assert.deepEqual(fields((await me()).jarvisAi), documented('me'), JSON.stringify(over));
+    assert.deepEqual(fields((await me()).jarvisAi), always, JSON.stringify(over));
   }
 });
 

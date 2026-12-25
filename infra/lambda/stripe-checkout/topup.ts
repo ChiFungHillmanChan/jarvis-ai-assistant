@@ -2,6 +2,7 @@ import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyResultV2 }
 import { loadState } from '../ai-proxy/credit-store';
 import { formatRate } from '../ai-proxy/credits';
 import { appDomain, BillingError, failure, json, loadBilling, userRow, withBillingLock } from './billing';
+import type { FailureContext } from './billing';
 import { readLocale, readPack } from './body';
 import { customerFor } from './index';
 import { credits, topUpConfig, topUpPrices } from './topup-config';
@@ -16,9 +17,10 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
   const claims = event.requestContext.authorizer?.jwt?.claims || {};
   const userId = typeof claims.sub === 'string' ? claims.sub : '';
   const username = typeof claims.username === 'string' ? claims.username : '';
-  if (!userId || !username) return json(401, { error: 'missing_identity' });
+  const context: FailureContext = { fn: 'topup', sub: userId };
+  if (!userId || !username) return failure(new BillingError('missing_identity', 401), context);
   const pack = readPack(event.body, event.isBase64Encoded);
-  if (pack === null) return json(400, { error: 'invalid_pack' });
+  if (pack === null) return failure(new BillingError('invalid_pack', 400), context);
   try {
     const config = await topUpConfig();
     if (!config.topUpPacksHkd.includes(pack)) throw new BillingError('invalid_pack', 400);
@@ -50,5 +52,5 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
       if (!session.url) throw new BillingError('billing_checkout_processing', 409);
       return json(200, { checkoutUrl: session.url });
     });
-  } catch (error) { return failure(error); }
+  } catch (error) { return failure(error, context); }
 }

@@ -65,6 +65,8 @@ export class DataStack extends cdk.Stack {
       encryptionKey: props.kmsKey,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: isProd },
       removalPolicy: removal,
+      // In prod DynamoDB itself refuses to delete the table, from the console or the API. Every table below has it.
+      deletionProtection: isProd,
     });
     this.userMetaTable.addGlobalSecondaryIndex({
       indexName: 'byStripeCustomer',
@@ -80,6 +82,7 @@ export class DataStack extends cdk.Stack {
       encryption: ddb.TableEncryption.CUSTOMER_MANAGED,
       encryptionKey: props.kmsKey,
       removalPolicy: removal,
+      deletionProtection: isProd,
     });
 
     // JARVIS AI credits (spec 5.1). All keys are strings; `ts` is an ISO timestamp.
@@ -96,6 +99,7 @@ export class DataStack extends cdk.Stack {
         encryptionKey: props.kmsKey,
         pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: isProd },
         removalPolicy: removal,
+        deletionProtection: isProd,
         ...(ttl[suffix] ? { timeToLiveAttribute: ttl[suffix] } : {}),
       });
     const aiUsage = aiTable('AiUsageTable', 'usage', 'userId', 'sk');
