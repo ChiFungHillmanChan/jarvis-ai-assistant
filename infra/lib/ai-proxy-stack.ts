@@ -15,7 +15,6 @@ import { Construct } from 'constructs';
 import * as path from 'path';
 import type { AiTables } from './data-stack';
 import { AI_PROXY_NAMESPACE, logMetric } from './metric-names';
-import type { AiProxyEmbeddedMetric, LogMetric } from './metric-names';
 import aiConfig from '../config/jarvis-ai.json';
 
 export interface AiProxyStackProps extends cdk.StackProps {
@@ -195,8 +194,10 @@ export class AiProxyStack extends cdk.Stack {
     });
     alertTopic.addSubscription(new snsSubs.EmailSubscription(props.billingAlertEmail));
 
-    // An alarm that emails the topic when its metric, summed over one period, reaches the threshold.
-    const alarm = (id: string, suffix: string, alarmDescription: string, metric: cw.IMetric, threshold: number) =>
+    // An alarm that emails the topic when its metric, summed over five minutes, reaches the threshold. Prod only:
+    // the account has 10 free alarms and prod uses all of them (README, 警報).
+    const alarm = (id: string, suffix: string, alarmDescription: string, metric: cw.IMetric, threshold: number): void => {
+      if (props.envName !== 'prod') return;
       new cw.Alarm(this, id, {
         alarmName: `jarvis-${props.envName}-ai-${suffix}`,
         alarmDescription,
@@ -206,58 +207,17 @@ export class AiProxyStack extends cdk.Stack {
         comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cw.TreatMissingData.NOT_BREACHING,
       }).addAlarmAction(new cwActions.SnsAction(alertTopic));
-
-    // The proxy writes these EMF metrics as a Hong Kong day's spend passes each level: the billed total across all
-    // users at 50% and 80% of globalDailyCapMicros, and one user's own total at a quarter of it.
-    const spendLevels: [string, string, AiProxyEmbeddedMetric, string][] = [
-      ['GlobalDailyHalfAlarm', 'global-daily-half', 'GlobalDailyHalfReached', 'AI spend across all users passed 50% of the global daily cap in this Hong Kong day.'],
-      ['GlobalDaily80Alarm', 'global-daily-80', 'GlobalDaily80Reached', 'AI spend across all users passed 80% of the global daily cap in this Hong Kong day; at 100% every request is paused until the next day.'],
-      ['UserDailyHighSpendAlarm', 'user-daily-high-spend', 'UserDailyHighSpend', 'One user was billed a quarter of the global daily cap in one Hong Kong day.'],
-    ];
-    for (const [id, suffix, metricName, description] of spendLevels) {
-      alarm(id, suffix, description, new cw.Metric({
-        namespace: AI_PROXY_NAMESPACE,
-        metricName,
-        dimensionsMap: { Env: props.envName },
-        statistic: 'Sum',
-        period: cdk.Duration.minutes(5),
-      }), 1);
-    }
+    };
+    const fiveMinutes = { statistic: 'Sum', period: cdk.Duration.minutes(5) };
 
     // The proxy writes this EMF metric once the billed total across all users reaches globalDailyCapMicros in a Hong Kong day.
     // From then on it pauses every request until the next Hong Kong day.
-    new cw.Alarm(this, 'GlobalDailyCeilingAlarm', {
-      alarmName: `jarvis-${props.envName}-ai-global-daily-ceiling`,
-      metric: new cw.Metric({
-        namespace: AI_PROXY_NAMESPACE,
-        metricName: 'GlobalDailyCeilingReached',
-        dimensionsMap: { Env: props.envName },
-        statistic: 'Sum',
-        period: cdk.Duration.minutes(5),
-      }),
-      threshold: 1,
-      evaluationPeriods: 1,
-      comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-      treatMissingData: cw.TreatMissingData.NOT_BREACHING,
-    }).addAlarmAction(new cwActions.SnsAction(alertTopic));
+    alarm('GlobalDailyCeilingAlarm', 'global-daily-ceiling', 'AI spend across all users reached the global daily cap: every request is paused until the next Hong Kong day.',
+      new cw.Metric({ namespace: AI_PROXY_NAMESPACE, metricName: 'GlobalDailyCeilingReached', dimensionsMap: { Env: props.envName }, ...fiveMinutes }), 1);
 
-    // Detect floods and failures on the proxy itself: its Function URL is public and reserved concurrency is only 50.
     // The handler catches every error, so a single unhandled one is a crash, a timeout or a broken deploy.
-    const proxyAlarms = [
-      { id: 'ProxyErrorsAlarm', suffix: 'errors', metric: proxyFn.metricErrors, threshold: 1 },
-      { id: 'ProxyThrottlesAlarm', suffix: 'throttles', metric: proxyFn.metricThrottles, threshold: 1 },
-      { id: 'ProxyInvocationsFloodAlarm', suffix: 'invocations-flood', metric: proxyFn.metricInvocations, threshold: 3000 },
-    ];
-    for (const a of proxyAlarms) {
-      new cw.Alarm(this, a.id, {
-        alarmName: `jarvis-${props.envName}-ai-proxy-${a.suffix}`,
-        metric: a.metric.call(proxyFn, { statistic: 'Sum', period: cdk.Duration.minutes(5) }),
-        threshold: a.threshold,
-        evaluationPeriods: 1,
-        comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-        treatMissingData: cw.TreatMissingData.NOT_BREACHING,
-      }).addAlarmAction(new cwActions.SnsAction(alertTopic));
-    }
+    alarm('ProxyErrorsAlarm', 'proxy-errors', 'An invocation of the AI proxy ended in an unhandled error: a crash, a timeout or a broken deploy.',
+      proxyFn.metricErrors(fiveMinutes), 1);
 
     // A served request whose meter write failed twice is uncounted, so it no longer counts towards the cap.
     // Metric filter dimensions can only come from log fields and the converse log has no env, so the env is in the metric name.
@@ -272,14 +232,7 @@ export class AiProxyStack extends cdk.Stack {
       metricValue: '1',
       unit: cw.Unit.COUNT,
     });
-    new cw.Alarm(this, 'MeterFailedAlarm', {
-      alarmName: `jarvis-${props.envName}-ai-meter-failed`,
-      metric: meterFailed.metric({ statistic: 'Sum', period: cdk.Duration.minutes(5) }),
-      threshold: 1,
-      evaluationPeriods: 1,
-      comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-      treatMissingData: cw.TreatMissingData.NOT_BREACHING,
-    }).addAlarmAction(new cwActions.SnsAction(alertTopic));
+    alarm('MeterFailedAlarm', 'meter-failed', 'A served request could not be metered, so it does not count towards any cap.', meterFailed.metric(fiveMinutes), 1);
 
     // The Errors alarm sees only unhandled errors, but the handler catches everything, so IAM/KMS gaps, Bedrock failures
     // and JWKS outages all become handled 5xx responses. Count them from the log; a bad_request is the client's fault.
@@ -298,63 +251,7 @@ export class AiProxyStack extends cdk.Stack {
       metricValue: '1',
       unit: cw.Unit.COUNT,
     });
-    new cw.Alarm(this, 'HandledErrorsAlarm', {
-      alarmName: `jarvis-${props.envName}-ai-handled-errors`,
-      metric: handledErrors.metric({ statistic: 'Sum', period: cdk.Duration.minutes(5) }),
-      threshold: 2,
-      evaluationPeriods: 1,
-      comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-      treatMissingData: cw.TreatMissingData.NOT_BREACHING,
-    }).addAlarmAction(new cwActions.SnsAction(alertTopic));
-
-    // What the proxy did with each request, counted from its log lines (lambda/ai-proxy/log.ts); the env is in each
-    // metric name, as above. The dashboard of the Observability stack charts all of them by name.
-    const event = (name: string) => logs.FilterPattern.stringValue('$.event', '=', name);
-    const converse = (...also: logs.JsonPattern[]) => (also.length > 0 ? logs.FilterPattern.all(event('converse'), ...also) : event('converse'));
-    const counted = (name: LogMetric, filterPattern: logs.IFilterPattern, dimensions?: Record<string, string>) =>
-      new logs.MetricFilter(this, `${name}Filter`, {
-        logGroup,
-        filterPattern,
-        metricNamespace: AI_PROXY_NAMESPACE,
-        metricName: logMetric(name, props.envName),
-        metricValue: '1',
-        unit: cw.Unit.COUNT,
-        dimensions,
-      });
-    const sum = (filter: logs.MetricFilter, minutes: number, dimensionsMap?: Record<string, string>) =>
-      filter.metric({ statistic: 'Sum', period: cdk.Duration.minutes(minutes), dimensionsMap });
-    const isDenied = logs.FilterPattern.stringValue('$.status', '=', 'denied');
-
-    counted('Served', converse(logs.FilterPattern.stringValue('$.status', '=', 'ok')));
-    alarm('DeniedAlarm', 'denied', 'The AI proxy refused 5 or more requests in 15 minutes: many users are being turned away (see DeniedByCode on the dashboard).',
-      sum(counted('Denied', converse(isDenied)), 15), 5);
-    // The same lines again, split by the refusal code. A metric with a dimension is a different metric, so the
-    // alarm above keeps its own undivided count.
-    counted('DeniedByCode', converse(isDenied), { Code: '$.code' });
-    // fallbackFrom is in the line only when an earlier candidate model failed to open and a later one served the request.
-    alarm('FallbackAlarm', 'fallback', 'A model failed to open and a later candidate served the request, 3 or more times in 15 minutes.',
-      sum(counted('Fallback', converse(logs.FilterPattern.exists('$.fallbackFrom'))), 15), 3);
-    // The amount itself, not a count: a Sum over an hour is the micro-dollars billed in that hour.
-    new logs.MetricFilter(this, 'BilledMicrosFilter', {
-      logGroup,
-      filterPattern: converse(),
-      metricNamespace: AI_PROXY_NAMESPACE,
-      metricName: logMetric('BilledMicros', props.envName),
-      metricValue: '$.billedMicros',
-    });
-    // A request that ended before converse ran. Unauthenticated and not_found are other people's noise; an
-    // internal_error is ours.
-    alarm('EdgeInternalErrorAlarm', 'edge-internal-error', 'The AI proxy failed with internal_error before it could handle a request.',
-      sum(counted('EdgeRejected', event('edge'), { Code: '$.code' }), 5, { Code: 'internal_error' }), 1);
-    // A row that fails validation makes the proxy pause every request (effectiveConfig in lambda/ai-proxy/config.ts).
-    alarm('ConfigInvalidAlarm', 'config-invalid', 'The stored AI config row failed validation: the proxy pauses every request until the row is fixed.',
-      sum(counted('ConfigInvalid', event('config_invalid')), 5), 1);
-    // GET /me writes the same two trial lines, and the Payment stack counts them into these same metrics, so these
-    // two alarms cover both functions.
-    alarm('TrialRefusedAlarm', 'trial-refused', 'An automatic trial was refused, by the AI proxy or by GET /me: the day\'s limit is reached or the account is not eligible.',
-      sum(counted('TrialRefused', event('auto_trial_refused')), 5), 1);
-    alarm('TrialCreatedAlarm', 'trial-created-surge', '25 or more automatic trials were created in one hour: an early sign of trial farming.',
-      sum(counted('TrialCreated', event('auto_trial_created')), 60), 25);
+    alarm('HandledErrorsAlarm', 'handled-errors', 'The AI proxy answered 2 or more requests with an error of its own in 5 minutes.', handledErrors.metric(fiveMinutes), 2);
 
     // Every env owns its own budget, kill switch and action, and the action attaches the kill switch to this env's
     // proxy role only, so one env's kill switch never stops another. Bedrock spend carries no env, so every budget

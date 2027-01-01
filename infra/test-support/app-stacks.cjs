@@ -59,10 +59,12 @@ exports.appStackIds = function appStackIds(envName, extraContext) {
   return withApp(envName, (app) => app.node.children.filter((child) => cdk.Stack.isStack(child)).map((stack) => stack.node.id), extraContext);
 };
 
-/** The stacks each stack of one env is deployed after, as bin/jarvis.ts declares them (not those CDK infers from references). */
-exports.declaredStackDependencies = function declaredStackDependencies(envName) {
-  return withApp(envName, (app) => Object.fromEntries(app.node.children.filter((child) => cdk.Stack.isStack(child))
-    .map((stack) => [stack.node.id, stack.dependencies.map((dependency) => dependency.node.id)])));
+/** Every resource of one CloudFormation type the app of one env creates, across all its stacks: its properties, resolved. */
+exports.resourcesOfType = function resourcesOfType(envName, type) {
+  return withApp(envName, (app) => app.node.findAll()
+    .filter((child) => child.cfnResourceType === type)
+    .map((resource) => cdk.Stack.of(resource).resolve(resource._toCloudFormation()).Resources)
+    .flatMap((resources) => Object.values(resources).map((resource) => resource.Properties)));
 };
 
 /** The name of every Lambda function the app of one env gives a name to, across all its stacks. */
