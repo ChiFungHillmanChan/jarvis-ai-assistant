@@ -26,7 +26,7 @@ const fn = (t: any, name: string) => {
   assert.ok(found, `function ${name}`);
   return found;
 };
-const fnId = (t: any, name: string) => entries(t, 'AWS::Lambda::Function').find(([, f]) => f.Properties.FunctionName === `jarvis-sandbox-${name}`)![0];
+const fnId = (t: any, name: string, env = 'sandbox') => entries(t, 'AWS::Lambda::Function').find(([, f]) => f.Properties.FunctionName === `jarvis-${env}-${name}`)![0];
 const statements = (t: any, name: string): any[] => {
   const role = fn(t, name).Properties.Role['Fn::GetAtt'][0];
   return ofType(t, 'AWS::IAM::Policy').filter((p: any) => p.Properties.Roles.some((r: any) => r.Ref === role)).flatMap((p: any) => p.Properties.PolicyDocument.Statement);
@@ -219,29 +219,29 @@ test('the stale-hold sweep runs every 15 minutes and the expiry job once a day, 
   assert.deepEqual(invokers.map((p: any) => p.Properties.Principal), ['events.amazonaws.com', 'events.amazonaws.com']);
 });
 
-test('a ledger flag or a failed maintenance run raises an alarm that is emailed', (t) => {
-  const tpl = template({ stripeTopUpPriceIds: PRICES }, { billingAlertEmail: 'alerts@example.test' });
-  const [topicId] = entries(tpl, 'AWS::SNS::Topic').find(([, r]) => r.Properties.TopicName === 'jarvis-sandbox-credit-alerts')!;
+test('in prod a ledger flag or a failed maintenance run raises an alarm that is emailed', (t) => {
+  const tpl = template({ stripeTopUpPriceIds: PRICES }, { envName: 'prod', billingAlertEmail: 'alerts@example.test' });
+  const [topicId] = entries(tpl, 'AWS::SNS::Topic').find(([, r]) => r.Properties.TopicName === 'jarvis-prod-credit-alerts')!;
   assert.deepEqual(ofType(tpl, 'AWS::SNS::Subscription').map((s: any) => [s.Properties.Protocol, s.Properties.Endpoint, s.Properties.TopicArn]), [['email', 'alerts@example.test', { Ref: topicId }]]);
   const alarms = Object.fromEntries(ofType(tpl, 'AWS::CloudWatch::Alarm').map((a: any) => [a.Properties.AlarmName, a.Properties]));
-  const flagAlarm = alarms['jarvis-sandbox-credit-flag'];
+  const flagAlarm = alarms['jarvis-prod-credit-flag'];
   assert.deepEqual(
     [flagAlarm.Namespace, flagAlarm.MetricName, flagAlarm.Dimensions, flagAlarm.Statistic, flagAlarm.Period, flagAlarm.Threshold, flagAlarm.ComparisonOperator, flagAlarm.EvaluationPeriods, flagAlarm.TreatMissingData, flagAlarm.AlarmActions],
-    ['Jarvis/Credits', 'CreditFlag', [{ Name: 'Env', Value: 'sandbox' }], 'Sum', 300, 1, 'GreaterThanOrEqualToThreshold', 1, 'notBreaching', [{ Ref: topicId }]],
+    ['Jarvis/Credits', 'CreditFlag', [{ Name: 'Env', Value: 'prod' }], 'Sum', 300, 1, 'GreaterThanOrEqualToThreshold', 1, 'notBreaching', [{ Ref: topicId }]],
   );
   // The alarm watches the metric the code writes: same namespace, name and dimension.
   const log = t.mock.method(console, 'log', () => {});
-  writeCreditFlagMetric({ kind: 'payment_mismatch', ref: 'cs_1' }, 'sandbox');
+  writeCreditFlagMetric({ kind: 'payment_mismatch', ref: 'cs_1' }, 'prod');
   const line = JSON.parse(log.mock.calls[0].arguments[0]);
   log.mock.restore();
   const [directive] = line._aws.CloudWatchMetrics;
   assert.deepEqual([directive.Namespace, directive.Metrics[0].Name, directive.Dimensions, line.Env], [flagAlarm.Namespace, flagAlarm.MetricName, [flagAlarm.Dimensions.map((d: any) => d.Name)], flagAlarm.Dimensions[0].Value]);
 
-  const failed = alarms['jarvis-sandbox-credit-maintenance-errors'];
+  const failed = alarms['jarvis-prod-credit-maintenance-errors'];
   assert.deepEqual([failed.Namespace, failed.MetricName, failed.Dimensions, failed.Threshold, failed.TreatMissingData, failed.AlarmActions],
-    ['AWS/Lambda', 'Errors', [{ Name: 'FunctionName', Value: { Ref: fnId(tpl, 'ai-credit-maintenance') } }], 1, 'notBreaching', [{ Ref: topicId }]]);
+    ['AWS/Lambda', 'Errors', [{ Name: 'FunctionName', Value: { Ref: fnId(tpl, 'ai-credit-maintenance', 'prod') } }], 1, 'notBreaching', [{ Ref: topicId }]]);
   // Without an address the alarms still exist; they just email nobody.
-  const silent = template();
+  const silent = template({}, { envName: 'prod' });
   assert.deepEqual(ofType(silent, 'AWS::SNS::Subscription'), []);
   assert.equal(ofType(silent, 'AWS::CloudWatch::Alarm').filter((a: any) => /credit/.test(a.Properties.AlarmName)).length, 2);
 });

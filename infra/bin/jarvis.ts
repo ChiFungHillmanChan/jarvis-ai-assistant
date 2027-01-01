@@ -43,7 +43,7 @@ const data = new DataStack(app, `Jarvis-${env}-Data`, {
   kmsKey: auth.dataKey,
 });
 
-const observability = new ObservabilityStack(app, `Jarvis-${env}-Observability`, {
+new ObservabilityStack(app, `Jarvis-${env}-Observability`, {
   ...stackProps,
   envName: env,
   billingAlertEmail: ctx.billingAlertEmail,
@@ -63,14 +63,15 @@ const payment = new PaymentStack(app, `Jarvis-${env}-Payment`, {
   aiTables: data.aiTables,
   billingAlertEmail: ctx.billingAlertEmail,
 });
-// The dashboard charts the control-plane HTTP API, found through the Payment stack's ApiBaseUrl export.
-observability.addDependency(payment);
 
-new AuditStack(app, `Jarvis-${env}-Audit`, {
-  ...stackProps,
-  envName: env,
-  kmsKey: auth.dataKey,
-});
+// Prod only: one multi-region trail records the whole account, which every env shares. AWS charges for each further one.
+if (env === 'prod') {
+  new AuditStack(app, `Jarvis-${env}-Audit`, {
+    ...stackProps,
+    envName: env,
+    kmsKey: auth.dataKey,
+  });
+}
 
 // GET /v1/registry is a route on the Payment stack's HTTP API, found through
 // that stack's ApiBaseUrl export. dev and prod only: no registry is published

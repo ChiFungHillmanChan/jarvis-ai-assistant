@@ -179,7 +179,7 @@ test('each env has its own default Bedrock budget: sandbox US$100 as deployed, d
   assert.equal(bedrockBudgetUsd(75, 'staging'), 75);
 });
 
-test('every env alarms on the per-user daily metric and notifies the AI alerts topic', () => {
+test('every env has the AI alerts topic, emailed to the billing address', () => {
   for (const env of ['sandbox', 'dev', 'prod']) {
     const template = proxy(env);
     const topics = ofType(template, 'AWS::SNS::Topic').filter((t: any) => t.Properties.TopicName === `jarvis-${env}-ai-alerts`);
@@ -190,23 +190,10 @@ test('every env alarms on the per-user daily metric and notifies the AI alerts t
     assert.equal(subs[0].Properties.Protocol, 'email');
     assert.equal(subs[0].Properties.Endpoint, 'alerts@example.test');
     assert.deepEqual(subs[0].Properties.TopicArn, { Ref: topicId });
-    const daily = ofType(template, 'AWS::CloudWatch::Alarm').filter((x: any) => x.Properties.AlarmName === `jarvis-${env}-ai-user-daily-high-spend`);
-    assert.equal(daily.length, 1);
-    const a = daily[0].Properties;
-    assert.equal(a.Namespace, 'Jarvis/AiProxy');
-    assert.equal(a.MetricName, 'UserDailyHighSpend');
-    assert.deepEqual(a.Dimensions, [{ Name: 'Env', Value: env }]);
-    assert.equal(a.Statistic, 'Sum');
-    assert.equal(a.Period, 300);
-    assert.equal(a.EvaluationPeriods, 1);
-    assert.equal(a.Threshold, 1);
-    assert.equal(a.ComparisonOperator, 'GreaterThanOrEqualToThreshold');
-    assert.equal(a.TreatMissingData, 'notBreaching');
-    assert.deepEqual(a.AlarmActions, [{ Ref: topicId }]);
   }
 });
 
-test('every env alarms when a served request could not be metered', () => {
+test('every env counts served requests that could not be metered, and prod alarms on them', () => {
   for (const env of ['sandbox', 'dev', 'prod']) {
     const template = proxy(env);
     const idOf = (resource: any) => Object.keys(template.Resources).find(k => template.Resources[k] === resource);
@@ -220,6 +207,7 @@ test('every env alarms when a served request could not be metered', () => {
     // The converse log has no env field, so the env is in the metric name; the filter reads only this env's log group.
     assert.deepEqual(f.MetricTransformations, [{ MetricNamespace: 'Jarvis/AiProxy', MetricName: `MeterFailed-${env}`, MetricValue: '1', Unit: 'Count' }]);
 
+    if (env !== 'prod') continue;
     const topic = ofType(template, 'AWS::SNS::Topic').find((t: any) => t.Properties.TopicName === `jarvis-${env}-ai-alerts`);
     const alarms = ofType(template, 'AWS::CloudWatch::Alarm').filter((a: any) => a.Properties.AlarmName === `jarvis-${env}-ai-meter-failed`);
     assert.equal(alarms.length, 1);
@@ -237,7 +225,7 @@ test('every env alarms when a served request could not be metered', () => {
   }
 });
 
-test('every env alarms on handled errors, which the Lambda Errors alarm cannot see', () => {
+test('every env counts handled errors, which the Lambda Errors alarm cannot see, and prod alarms on them', () => {
   for (const env of ['sandbox', 'dev', 'prod']) {
     const template = proxy(env);
     const idOf = (resource: any) => Object.keys(template.Resources).find(k => template.Resources[k] === resource);
@@ -251,6 +239,7 @@ test('every env alarms on handled errors, which the Lambda Errors alarm cannot s
     assert.ok(f.FilterPattern.includes('($.event = "jwks_unavailable")'), f.FilterPattern);
     assert.deepEqual(f.MetricTransformations, [{ MetricNamespace: 'Jarvis/AiProxy', MetricName: `HandledErrors-${env}`, MetricValue: '1', Unit: 'Count' }]);
 
+    if (env !== 'prod') continue;
     const topic = ofType(template, 'AWS::SNS::Topic').find((t: any) => t.Properties.TopicName === `jarvis-${env}-ai-alerts`);
     const alarms = ofType(template, 'AWS::CloudWatch::Alarm').filter((a: any) => a.Properties.AlarmName === `jarvis-${env}-ai-handled-errors`);
     assert.equal(alarms.length, 1);
@@ -269,8 +258,8 @@ test('every env alarms on handled errors, which the Lambda Errors alarm cannot s
   }
 });
 
-test('every env alarms when the real-time global daily ceiling is reached', () => {
-  for (const env of ['sandbox', 'dev', 'prod']) {
+test('prod alarms when the real-time global daily ceiling is reached', () => {
+  for (const env of ['prod']) {
     const template = proxy(env);
     const topic = ofType(template, 'AWS::SNS::Topic').find((t: any) => t.Properties.TopicName === `jarvis-${env}-ai-alerts`);
     const topicId = Object.keys(template.Resources).find(k => template.Resources[k] === topic);
@@ -304,14 +293,12 @@ test('the proxy role still has no wildcard Bedrock Allow', () => {
   assert.deepEqual(attachedDeny, []);
 });
 
-test('every env alarms on proxy errors, throttles and invocation floods', () => {
+test('prod alarms on an unhandled proxy error', () => {
   const expected = [
     // The handler catches everything, so one unhandled error is already a crash, a timeout or a broken deploy.
     { suffix: 'errors', metric: 'Errors', threshold: 1 },
-    { suffix: 'throttles', metric: 'Throttles', threshold: 1 },
-    { suffix: 'invocations-flood', metric: 'Invocations', threshold: 3000 },
   ];
-  for (const env of ['sandbox', 'dev', 'prod']) {
+  for (const env of ['prod']) {
     const template = proxy(env);
     const topicId = Object.keys(template.Resources).find(k =>
       template.Resources[k].Type === 'AWS::SNS::Topic' && template.Resources[k].Properties.TopicName === `jarvis-${env}-ai-alerts`);

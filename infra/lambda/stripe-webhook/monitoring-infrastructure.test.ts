@@ -34,68 +34,21 @@ const alarm = (template: any, name: string): any => {
 const fires = (a: any) => [a.Statistic, a.Period, a.EvaluationPeriods, a.Threshold, a.ComparisonOperator, a.TreatMissingData];
 const AT = (threshold: number, period = 300) => ['Sum', period, 1, threshold, 'GreaterThanOrEqualToThreshold', 'notBreaching'];
 
-test('GET /me counts created trials, refused trials and its own 5xx answers from its log group', () => {
-  for (const env of ENVS) {
-    const template = payment(env);
-    const me = functionId(template, `jarvis-${env}-me`);
-    // The log group is the one the retention custom resource reports, so each filter is created after the group exists.
-    const [retentionId] = entries(template, 'Custom::LogRetention').find(([, r]) => JSON.stringify(r.Properties.LogGroupName).includes(`"Ref":"${me}"`))!;
-    const filters = Object.fromEntries(ofType(template, 'AWS::Logs::MetricFilter').map((f: any) => [f.Properties.MetricTransformations[0].MetricName, f.Properties]));
-    for (const [name, pattern] of [
-      ['TrialCreated', '{ $.event = "auto_trial_created" }'],
-      ['TrialRefused', '{ $.event = "auto_trial_refused" }'],
-      ['MeFailed', '{ $.event = "me_failed" }'],
-    ]) {
-      const f = filters[`${name}-${env}`];
-      assert.ok(f, `${name}-${env}`);
-      assert.equal(f.FilterPattern, pattern, name);
-      // The same namespace and names as the proxy's filters, so a trial counts once whichever function gave it.
-      assert.deepEqual(f.MetricTransformations, [{ MetricNamespace: 'Jarvis/AiProxy', MetricName: `${name}-${env}`, MetricValue: '1', Unit: 'Count' }], name);
-      assert.ok(JSON.stringify(f.LogGroupName).includes(`"Fn::GetAtt":["${retentionId}","LogGroupName"]`), `${name} reads the /me log group`);
-    }
-    const topic = topicId(template, env);
-    for (const [suffix, metric] of [['me-failed', `MeFailed-${env}`]]) {
-      const a = alarm(template, `jarvis-${env}-${suffix}`);
-      assert.deepEqual([a.Namespace, a.MetricName, a.Dimensions, ...fires(a), a.AlarmActions], ['Jarvis/AiProxy', metric, undefined, ...AT(1), [{ Ref: topic }]], suffix);
-      assert.ok(a.AlarmDescription, suffix);
-    }
-    // Trials are alarmed on by the AI proxy stack only: a second alarm here on the same metric would send every email twice.
-    for (const name of ['TrialCreated', 'TrialRefused']) {
-      assert.deepEqual(ofType(template, 'AWS::CloudWatch::Alarm').filter((a: any) => a.Properties.MetricName === `${name}-${env}`), [], name);
-    }
-  }
-});
-
-test('an unhandled error in any function behind the API raises an alarm', () => {
-  for (const env of ENVS) {
-    const template = payment(env);
-    const topic = topicId(template, env);
-    for (const name of ['me', 'stripe-webhook', 'stripe-checkout', 'stripe-topup', 'stripe-portal', 'ai-access-request', 'ai-history']) {
-      const a = alarm(template, `jarvis-${env}-${name}-errors`);
-      assert.deepEqual(
-        [a.Namespace, a.MetricName, a.Dimensions, ...fires(a), a.AlarmActions],
-        ['AWS/Lambda', 'Errors', [{ Name: 'FunctionName', Value: { Ref: functionId(template, `jarvis-${env}-${name}`) } }], ...AT(1), [{ Ref: topic }]],
-        name,
-      );
-    }
-  }
-});
-
-test('a billing failure and a webhook with a bad signature raise an alarm from the metrics the functions write', () => {
-  for (const env of ENVS) {
+test('in prod a billing failure and a webhook with a bad signature raise an alarm from the metrics the functions write', () => {
+  for (const env of ['prod']) {
     const template = payment(env);
     const topic = topicId(template, env);
     for (const [suffix, metric] of [['billing-failure', 'BillingFailure'], ['webhook-invalid-signature', 'WebhookInvalidSignature']]) {
       const a = alarm(template, `jarvis-${env}-${suffix}`);
-      // Env only: the functions also write BillingFailure per function, which is for the dashboard.
+      // Env only: the functions also write BillingFailure per function.
       assert.deepEqual([a.Namespace, a.MetricName, a.Dimensions, ...fires(a), a.AlarmActions], ['Jarvis/Billing', metric, [{ Name: 'Env', Value: env }], ...AT(1), [{ Ref: topic }]], suffix);
       assert.ok(a.AlarmDescription, suffix);
     }
   }
 });
 
-test('a 5xx answer from the HTTP API raises an alarm', () => {
-  for (const env of ENVS) {
+test('in prod a 5xx answer from the HTTP API raises an alarm', () => {
+  for (const env of ['prod']) {
     const template = payment(env);
     const [[apiId]] = entries(template, 'AWS::ApiGatewayV2::Api');
     const a = alarm(template, `jarvis-${env}-api-5xx`);
@@ -125,21 +78,6 @@ test('the API stage writes an access log that identifies nobody, kept 30 days', 
     // No source IP, no user agent, no authorizer claim, no path or query string: nothing about the caller.
     assert.deepEqual(format.match(/\$context\.[A-Za-z.]+/g).sort(), ['$context.integrationStatus', '$context.requestId', '$context.responseLatency', '$context.routeKey', '$context.status']);
     assert.ok(!/identity|sourceIp|userAgent|authorizer|path|domain|\$request/i.test(format), format);
-  }
-});
-
-test('requests refused by a throttle are counted from the access log and alarm at 20 in five minutes', () => {
-  for (const env of ENVS) {
-    const template = payment(env);
-    const [[groupId]] = entries(template, 'AWS::Logs::LogGroup');
-    const filters = ofType(template, 'AWS::Logs::MetricFilter').filter((f: any) => f.Properties.MetricTransformations[0].MetricName === `ApiThrottled-${env}`);
-    assert.equal(filters.length, 1);
-    assert.deepEqual(filters[0].Properties.LogGroupName, { Ref: groupId });
-    // The access log writes status as a string (see the format above).
-    assert.equal(filters[0].Properties.FilterPattern, '{ $.status = "429" }');
-    assert.deepEqual(filters[0].Properties.MetricTransformations, [{ MetricNamespace: 'Jarvis/Billing', MetricName: `ApiThrottled-${env}`, MetricValue: '1', Unit: 'Count' }]);
-    const a = alarm(template, `jarvis-${env}-api-throttled`);
-    assert.deepEqual([a.Namespace, a.MetricName, a.Dimensions, ...fires(a), a.AlarmActions], ['Jarvis/Billing', `ApiThrottled-${env}`, undefined, ...AT(20), [{ Ref: topicId(template, env) }]]);
   }
 });
 

@@ -6,7 +6,8 @@ Cloud control plane for JARVIS. Deploys to account `759626151650` in `ap-southea
 
 - `Jarvis-<env>-Auth` -- Cognito user pool (managed login, Google IdP, account-link trigger) + KMS CMK
 - `Jarvis-<env>-Data` -- S3 sync bucket + DynamoDB user meta + plugin registry + JARVIS AI tables (usage, period, grants, config, credits)
-- `Jarvis-<env>-Observability` -- CloudWatch dashboard + budget alarms + SNS
+- `Jarvis-<env>-Observability` -- AWS Budgets emails + SNS + daily digest
+- `Jarvis-prod-Audit` -- CloudTrail trail and its log bucket (prod only: one trail records the whole account)
 - `Jarvis-<env>-Payment` -- control-plane HTTP API: Stripe webhook, JWT-authorised `/checkout`, `/portal`, `/me`, `/topup`, `/usage` and `/billing/history`; scheduled credit maintenance and its alarms
 - `Jarvis-<env>-Registry` -- signed model registry: private S3 bucket, GitHub OIDC publisher role, public `GET /v1/registry` on the Payment stack's HTTP API (dev and prod only)
 - `Jarvis-<env>-AiProxy` -- JARVIS AI: streaming Lambda Function URL (`POST /v1/converse`) that relays to Bedrock, with the limits table, alarms, and that env's own Bedrock budget and kill switch
@@ -46,8 +47,8 @@ npx cdk deploy --context env=sandbox --profile jarvis-deploy Jarvis-sandbox-Paym
 | DynamoDB pay-per-request (low traffic) | <$1 |
 | Cognito (free tier 50k MAU) | $0 |
 | SNS + budgets | $0 |
-| CloudWatch dashboard | $3 |
-| **Total** | **~$5/mo per env** |
+| Secrets Manager ($0.40 per secret) | $0.80 |
+| **Total** | **~$2/mo per env** |
 
 Activate credits cover this 100x.
 
@@ -398,7 +399,7 @@ Lambda 本身的並行上限（50）用盡時，Function URL 會直接回應 429
 - 授權列的 `grantId` 固定是 `auto-trial`，以「列不存在才寫入」的條件寫入，所以每名用戶一生只會成功一次；同時到達的請求只會建立一筆。列內記有 `createdBy: "auto-trial"`。
 - 額度、有效期及每日名額在設定列（見下文「JARVIS AI 營運」）的 `autoTrialCreditMicros`（預設 0，即關閉；最多 20000000）、`autoTrialDays`（預設 30，最多 366）及 `autoTrialMaxPerDay`（預設 100，最多 1000；2026-12-24 之前預設 5）。`autoTrialCreditMicros` 或 `autoTrialMaxPerDay` 設為 0 即關閉自動試用。
 - 預設值只在**設定列不存在**時使用。設定列一旦存在，必須三個欄位齊備才有自動試用；缺少任何一個，自動試用即視為關閉（其他服務照常）。任何一個欄位超出範圍時，整個設定列無效，等同全域暫停。
-- 每日名額：每個香港日（00:00 起計）最多建立 `autoTrialMaxPerDay` 筆自動試用，所有用戶合計。伺服器在寫入試用之前，先對授權表內保留的計數列（`userId` 為 `#auto-trial-day`、`grantId` 為香港日期，內容是當日已計算的用戶 id）作一次條件式更新。已有任何授權列的用戶不會佔用名額；同一用戶同時到達的多個請求只佔一個名額。名額已滿時不寫入試用列，用戶得到 402 `not_entitled`（附 `detail: "trial_daily_limit"`），並寫入一行 `auto_trial_refused`，警報 `jarvis-<env>-ai-trial-refused` 會發電郵。計數列不會自動刪除，每日一列。
+- 每日名額：每個香港日（00:00 起計）最多建立 `autoTrialMaxPerDay` 筆自動試用，所有用戶合計。伺服器在寫入試用之前，先對授權表內保留的計數列（`userId` 為 `#auto-trial-day`、`grantId` 為香港日期，內容是當日已計算的用戶 id）作一次條件式更新。已有任何授權列的用戶不會佔用名額；同一用戶同時到達的多個請求只佔一個名額。名額已滿時不寫入試用列，用戶得到 402 `not_entitled`（附 `detail: "trial_daily_limit"`），並寫入一行 `auto_trial_refused`，每日摘要會列出被拒的數目。計數列不會自動刪除，每日一列。
 - 建立試用及因名額已滿而拒絕時，各記錄一行日誌（`auto_trial_created`、`auto_trial_refused`），內容只有用戶 id 的雜湊及香港日期，沒有電郵或任何內容。
 - sandbox、dev 及 prod 的 `/me` 及代理都可以寫入自動試用，但只在該環境的設定列開啟自動試用時才會寫入；預設（沒有設定列）不會。
 - 如在設定列開啟，任何能登入的人都會得到試用：user pool 開放自行註冊，伺服器沒有測試者名單。全域每日上限及月度預算是總額的限制。
@@ -823,7 +824,6 @@ sandbox 沒有設定列，所以使用 `config/jarvis-ai.json` 的新預設值�
 - Pro 的月度額度改為 HK$100（12820512 微美元）並成為硬性上限；sandbox 的 `subscriptionAccess` 是 `false`，所以實際上沒有影響。
 - 2026-12-04 其後：Pro 額度改為 HK$50（6410256 微美元），`subscriptionAccess` 預設改為 `true`。sandbox 部署後，`active` 的 Pro 訂閱（sandbox 的舊 Stripe 帳戶）每期得到 HK$50 的用量。
 - 使用權申請（`POST /me/ai-access-request`）新記下時，經 `jarvis-sandbox-credit-alerts` 發電郵（含申請人電郵地址）；申請人已有有效授權時不發。該函式新增環境變數 `ENV_NAME`、`USER_POOL_ID`、`ACCESS_ALERT_TOPIC_ARN`、`AI_GRANTS_TABLE`，新增權限：該 topic 的 `sns:Publish`、user pool 的 `cognito-idp:AdminGetUser`、grants 表的 `dynamodb:Query`（及資料金鑰的 `kms:Decrypt`）。
-- 新增警報 `jarvis-sandbox-access-request-alert-failed`。
 
 AiProxy、Auth、Data、Observability 及 Audit 的 template 除 Lambda 程式外沒有改變。
 
@@ -905,7 +905,7 @@ out Jarvis-prod-AiProxy AiProxyUrl; out Jarvis-prod-Registry RegistryUrl
 
 `scripts/release.sh` 以 `set -a` 載入 `.env`，`.env` 內同名的變數會蓋過執行前在指令行匯出的值。所以這些值必須寫在 `.env`，或先從 `.env` 刪除同名的變數；只有 `JARVIS_REGISTRY_URL` 必須只在指令行設定（見 `registry/README.md`）。腳本在確認前會列出三個主機名稱，核對它們是 prod 的主機（不是 sandbox 或 dev）才輸入確認。
 
-## 監察、警報及每日摘要（2026-12-24）
+## 監察、警報及每日摘要（2026-12-24，2027-01-01 精簡）
 
 私隱規則適用於以下每一行日誌及每一個指標：只有代碼、錯誤名稱、id、數量及金額；沒有提示或回覆內容、電郵地址、姓名或錯誤訊息。用戶只以 `userHash`（用戶 id 的 16 位雜湊）出現。所有 Lambda 日誌保留 30 日（私隱政策的承諾；以往只有 AI proxy 設定了保留期）。
 
@@ -925,35 +925,33 @@ out Jarvis-prod-AiProxy AiProxyUrl; out Jarvis-prod-Registry RegistryUrl
 
 ### 指標
 
-- 由 Lambda 直接寫入（EMF，維度 `Env`）：`Jarvis/AiProxy` 的 `GlobalDailyHalfReached`、`GlobalDaily80Reached`、`GlobalDailyCeilingReached`（當日全體收費合計到達每日上限的 50%、80%、100%）及 `UserDailyHighSpend`（單一用戶當日收費到達每日上限的四分之一，取代 `UserDailyBilledOver20`）；`Jarvis/Billing` 的 `BillingFailure`（狀態 500 或以上，`paused` 除外；另有維度 `Env`＋`Function`）及 `WebhookInvalidSignature`。
-- 由 metric filter 從日誌計算（環境在指標**名稱**內，例如 `Served-prod`）：`Jarvis/AiProxy` 的 `Served`、`Denied`、`DeniedByCode`（維度 `Code`）、`HandledErrors`、`MeterFailed`、`BilledMicros`（數值是微美元，一小時的總和即該小時的收費）、`Fallback`、`EdgeRejected`（維度 `Code`）、`ConfigInvalid`、`TrialCreated`、`TrialRefused`、`MeFailed`；`Jarvis/Billing` 的 `ApiThrottled`。名稱集中在 `lib/metric-names.ts`，測試核對儀表板的每個自訂指標都有堆疊發布。
+- 由 Lambda 直接寫入（EMF，維度 `Env`）：`Jarvis/AiProxy` 的 `GlobalDailyHalfReached`、`GlobalDaily80Reached`、`GlobalDailyCeilingReached`（當日全體收費合計到達每日上限的 50%、80%、100%）及 `UserDailyHighSpend`（單一用戶當日收費到達每日上限的四分之一）；`Jarvis/Billing` 的 `BillingFailure`（狀態 500 或以上，`paused` 除外；另有維度 `Env`＋`Function`）及 `WebhookInvalidSignature`；`Jarvis/Credits` 的 `CreditFlag`。這些指標只在事件發生時才有資料。
+- 由 metric filter 從日誌計算（環境在指標**名稱**內，例如 `MeterFailed-prod`）：`Jarvis/AiProxy` 的 `HandledErrors` 及 `MeterFailed`。用量監察程式（watchdog）亦讀取 `MeterFailed`，不可刪除。
 
-### 警報（prod 共 31 個，全部發電郵）
+其他數字（請求、拒絕代碼、試用、後備、收費）不設指標：每日摘要直接從日誌計算，日誌保留 30 日。
 
-AI proxy 堆疊的警報經 `jarvis-<env>-ai-alerts`，Payment 堆疊的經 `jarvis-<env>-credit-alerts`，每日摘要的經 `jarvis-<env>-alerts`。門檻是「一個時段內的總和」。
+### 警報（只有 prod，共 10 個，全部發電郵）
 
-| 警報（`jarvis-<env>-` 之後） | 門檻 | 意思及處理 |
+三個環境在同一個 AWS 帳戶，CloudWatch 每月免費 10 個警報，其後每個 US$0.10。所以只有 prod 有警報，而且剛好 10 個；測試（`lambda/ai-proxy/monitoring-cost-infrastructure.test.ts`）會擋住第 11 個。要新增一個，先刪走一個。
+
+AI proxy 堆疊的警報經 `jarvis-prod-ai-alerts`，Payment 堆疊的經 `jarvis-prod-credit-alerts`，每日摘要的經 `jarvis-prod-alerts`。門檻是「一個時段內的總和」。
+
+| 警報（`jarvis-prod-` 之後） | 門檻 | 意思及處理 |
 | --- | --- | --- |
-| `ai-global-daily-half`、`ai-global-daily-80` | 1 次／5 分鐘 | 當日 AI 收費合計到達每日上限的 50%、80%。到 100%（`ai-global-daily-ceiling`）所有請求會暫停至翌日香港時間。先看每日摘要的「Highest billed accounts」；如屬正常增長，按下文設定列程序以 `CAP` 提高上限 |
-| `ai-user-daily-high-spend` | 1 次／5 分鐘 | 一名用戶一日內收費到達每日上限的四分之一。行內有 `userHash`；按「濫用處理」核對 |
-| `ai-denied` | 5 次／15 分鐘 | 被拒絕的請求。在儀表板「Refusals by code」看是哪個代碼：`not_entitled` 多是試用結束（轉化機會），`rate_limited` 可能是濫用或 App 錯誤，`paused` 即服務已暫停 |
-| `ai-fallback` | 3 次／15 分鐘 | 主模型開啟失敗、由後備模型完成。日誌的 `fallbackReason` 說明原因（例如 `ThrottlingException`） |
-| `ai-handled-errors`、`ai-proxy-errors`、`ai-edge-internal-error` | 2、1、1 次／5 分鐘 | 請求失敗、Lambda 未處理的錯誤（崩潰、逾時或部署損壞）、進入 converse 前的內部錯誤 |
-| `ai-config-invalid` | 1 次／5 分鐘 | 設定列無效，**所有請求已暫停**。立即按設定列程序修正；程序會先以 `parseConfig` 驗證才寫入 |
-| `ai-trial-refused`、`ai-trial-created-surge` | 1 次／5 分鐘、25 次／小時 | 自動試用被拒（當日名額已滿）；一小時內大量新試用，可能是批量註冊 |
-| `ai-meter-failed`、`ai-proxy-throttles`、`ai-proxy-invocations-flood` | 既有 | 不變 |
-| `me-failed`、`me-errors`、`api-5xx` | 1 次／5 分鐘 | `GET /me` 回應 5xx、函數未處理的錯誤、控制面 API 回應 5xx：已登入的用戶載入不到帳戶 |
+| `ai-global-daily-ceiling` | 1 次／5 分鐘 | 當日 AI 收費合計到達每日上限，所有請求暫停至翌日香港時間。如屬正常增長，按下文設定列程序以 `CAP` 提高上限 |
+| `ai-handled-errors` | 2 次／5 分鐘 | 代理以自己的錯誤回應了請求（Bedrock、IAM、KMS 或 JWKS 故障） |
+| `ai-proxy-errors` | 1 次／5 分鐘 | 代理有未處理的錯誤：崩潰、逾時或部署損壞 |
+| `ai-meter-failed` | 1 次／5 分鐘 | 有請求未能記錄用量，任何上限都不會計算它 |
+| `api-5xx` | 1 次／5 分鐘 | 控制面 API 回應 5xx，包括 `/me`、checkout、top-up、portal、webhook 等函數崩潰或逾時 |
 | `billing-failure` | 1 次／5 分鐘 | checkout、top-up、portal 或 webhook 回應 5xx。看該函數日誌的 `billing_failed` 行（`stripeType`、`stripeCode`） |
 | `webhook-invalid-signature` | 1 次／5 分鐘 | webhook 簽署不符：signing secret 錯誤（輪換後或新 endpoint），或有人呼叫該網址。付款不會入帳，須立即處理 |
-| `stripe-*-errors`、`ai-access-request-errors`、`ai-history-errors` | 1 次／5 分鐘 | 該函數未處理的錯誤 |
-| `api-throttled` | 20 次／5 分鐘 | 路由節流拒絕了請求（HTTP 429）。各路由現有獨立配額：讀取類 50／秒，呼叫 Stripe 的 10／秒，webhook 50／秒 |
+| `credit-flag` | 1 次／5 分鐘 | 帳本有需要人手處理的事件（見「增值額度」的標記種類） |
+| `credit-maintenance-errors` | 1 次／15 分鐘 | 額度到期或逾時預留的排程失敗 |
 | `ops-digest-errors` | 1 次／5 分鐘 | 每日摘要未能寄出 |
 
-門檻是為現時的用量（每日數十個請求）而設。用量增長後 `ai-denied` 及 `ai-handled-errors` 會變得頻密，屆時應提高門檻，不要習慣忽略電郵。
+2027-01-01 移除的 prod 警報（每日上限 50% 及 80%、單一用戶高用量、拒絕、後備、試用、節流、設定列無效、各函數錯誤）改由每日摘要、`api-5xx` 及 watchdog 覆蓋。代價：設定列無效、大量新試用及單一用戶高用量，最遲要到翌日 00:05 的摘要才會知道。修改設定列後，須自行送出一則訊息確認服務正常。
 
-### 儀表板
-
-CloudWatch 儀表板 `jarvis-<env>`：AI 請求及拒絕代碼；自動試用、邊緣拒絕、模型後備；每小時收費、每日支出水平、proxy 延遲及並行數；各函數的錯誤與節流及控制面 API；帳單失敗、webhook 簽署、`GET /me` 失敗；Bedrock（東京區）呼叫及節流；prod 另有安裝檔及更新的下載量（`jarvis-releases`，ap-east-1）。
+沒有 CloudWatch 儀表板：超過 50 個指標的儀表板每月 US$3。需要圖表時，在 console 的 Metrics 或 Logs Insights 直接查看。
 
 ### 每日摘要
 
@@ -975,15 +973,15 @@ aws lambda invoke --profile jarvis-deploy --region ap-southeast-1 --function-nam
 1. 由警報或每日摘要取得 `userHash`，在 proxy 日誌查看該帳戶的請求（`filter userHash = "<hash>"`）。日誌沒有電郵；要對應到帳戶，須在用量表或授權表以用戶 id 查核。
 2. 停止一個帳戶的試用：`node scripts/grant.ts list <電郵或用戶 id> --env prod`，然後 `node scripts/grant.ts revoke <電郵或用戶 id> <grantId> --env prod`（見上文「創辦人授權指令」）。被撤銷的帳戶不會再得到第二次試用，App 會顯示試用已結束。
 3. 停止所有人：按下文設定列程序設 `PAUSE=true`；Bedrock 預算的 kill switch 是最後防線。
-4. 大量新帳戶（`ai-trial-created-surge`）：以 `TRIAL_SLOTS=<數目>` 降低每日名額，或 `TRIALS=off` 暫停自動試用。
+4. 大量新帳戶（每日摘要的新試用數目）：以 `TRIAL_SLOTS=<數目>` 降低每日名額，或 `TRIALS=off` 暫停自動試用。
 
 ### 成本
 
-每個環境新增約 21 個警報（每個每月 US$0.10）及約 20 個自訂指標（只在有資料的小時計費）；儀表板超過 50 個指標，每月 US$3。prod 每月約增加 US$5 至 8，沒有流量的環境約 US$2。
+監察本身每月約 US$0：prod 的 10 個警報在免費額度內，沒有儀表板，兩個 metric filter 只在有錯誤時才有資料。AWS Budgets 的電郵通知免費；自動動作（kill switch）頭兩個免費，即 prod 及 sandbox。**dev 的 `Jarvis-dev-AiProxy` 已於 2027-01-01 拆除**，它的 kill switch 是第三個，每日 US$0.10；要在 dev 測試 AI 時才部署，測試後再拆除。
 
 ### 部署次序（先 sandbox，後 prod）
 
-每個 cdk 指令都須先匯出三個 Stripe id（見「Stripe id 與合成」）。Observability 現在依賴 Payment 的匯出值，須在 Payment 之後部署。
+每個 cdk 指令都須先匯出三個 Stripe id（見「Stripe id 與合成」）。
 
 ```bash
 # 每一步先 diff 後 deploy，一律加 --exclusively；<env> 先 sandbox 後 prod
@@ -1073,13 +1071,13 @@ aws dynamodb put-item --profile jarvis-deploy --region ap-southeast-1 \
 
 **預算計算的是整個帳戶的 Bedrock 花費**（三個環境合計）。三個環境每日都到達上限時，合計每日成本 US$17.50：dev 的 kill switch 在第 2 日觸發（30 ÷ 17.5 ≈ 1.7，只停用 dev），prod 的在第 18 日觸發（300 ÷ 17.5 ≈ 17.1）。
 
-上限計算該環境所有用戶的合計，包括已付款的增值用戶，到達後**所有**請求回 503 `paused`，直至香港時間翌日。prod 的 US$20 已收費等於四個自動試用帳戶（每個 US$5）在同一日用完全部試用額度；所以這是上線初期的保守值。2026-12-24 起，合計到達上限的 50% 及 80% 時各有一個警報，單一用戶到達上限的四分之一（prod 即 US$5）時亦有警報，可在暫停發生前處理。付費用戶增加、或有用戶回報 `paused` 時，以設定列提高（例如 `CAP=50000000`：每日成本 US$25，kill switch 最快第 12 日觸發），提高前先按上表重新計算日數。
+上限計算該環境所有用戶的合計，包括已付款的增值用戶，到達後**所有**請求回 503 `paused`，直至香港時間翌日。prod 的 US$20 已收費等於四個自動試用帳戶（每個 US$5）在同一日用完全部試用額度；所以這是上線初期的保守值。每日摘要列出當日收費佔上限的百分比及收費最高的五個帳戶；到達上限時有警報。付費用戶增加、或有用戶回報 `paused` 時，以設定列提高（例如 `CAP=50000000`：每日成本 US$25，kill switch 最快第 12 日觸發），提高前先按上表重新計算日數。
 
 免費額度由創辦人逐個批准（每人 US$20 已收費、30 日，即最多約 US$10 成本），所以送出多少由批准的人數決定；增值用戶則已預付，並按 2 倍收費。**真正的硬性限制是月度預算的 kill switch**，觸發後該環境**所有**用戶（包括已付款的增值用戶）停用至人手卸下為止。同一個月內獲批准而又全數用完的用戶如超過約 30 人（30 × US$10 = US$300），單是免費額度已足以觸發 prod 的 kill switch；批准人數接近這個數目之前，先提高 prod 的預算，並留意 50%、80% 的預算提示電郵。
 
 **批准用戶的免費額度（推廣：US$20、30 日）。** 自動試用預設關閉，新用戶沒有任何免費額度，對話得到 402 `not_entitled`；他們有兩個選擇：申請免費測試額度（由創辦人批准），或購買增值額度。亦可使用自己的 API key。
 
-**申請通知。** 用戶以 `POST /me/ai-access-request` 申請時，伺服器在 `user-meta` 記下時間（每名用戶每 24 小時最多一次）。只有新記下的申請會經該環境的 SNS topic `jarvis-<env>-credit-alerts` 發一封電郵給 `billingAlertEmail`；24 小時內重複的申請不會再發；申請人已有有效授權時，申請照樣記下，但不發電郵（讀取授權失敗時照發）。電郵內容只有：環境、申請時間、Cognito user id、**申請人的電郵地址**，以及批准指令。**這封電郵含有申請人的電郵地址**，不要轉寄或貼到公開地方。讀不到申請人的電郵時，電郵照發，該欄寫「（未能讀取）」。發送失敗或太慢不影響申請（用戶仍得到 200，申請已記下）：Cognito 及 SNS 每次呼叫最多試 2 次，每次 1.5 秒沒有回應即放棄，整個通知最多等 3 秒。失敗時記錄一行日誌 `access_request_alert_failed`（環境、用戶 id 的雜湊、步驟 `email`、`publish` 或 `deadline`、錯誤名稱；沒有電郵地址），同一行以 EMF 計入指標 `Jarvis/AccessRequests` 的 `AlertFailed`，警報 `jarvis-<env>-access-request-alert-failed`（5 分鐘內有 1 次即觸發）經同一 topic 通知。SNS 本身故障時這個警報亦可能送不到，所以收不到電郵時，以下面的 `pending` 查看。
+**申請通知。** 用戶以 `POST /me/ai-access-request` 申請時，伺服器在 `user-meta` 記下時間（每名用戶每 24 小時最多一次）。只有新記下的申請會經該環境的 SNS topic `jarvis-<env>-credit-alerts` 發一封電郵給 `billingAlertEmail`；24 小時內重複的申請不會再發；申請人已有有效授權時，申請照樣記下，但不發電郵（讀取授權失敗時照發）。電郵內容只有：環境、申請時間、Cognito user id、**申請人的電郵地址**，以及批准指令。**這封電郵含有申請人的電郵地址**，不要轉寄或貼到公開地方。讀不到申請人的電郵時，電郵照發，該欄寫「（未能讀取）」。發送失敗或太慢不影響申請（用戶仍得到 200，申請已記下）：Cognito 及 SNS 每次呼叫最多試 2 次，每次 1.5 秒沒有回應即放棄，整個通知最多等 3 秒。失敗時記錄一行日誌 `access_request_alert_failed`（環境、用戶 id 的雜湊、步驟 `email`、`publish` 或 `deadline`、錯誤名稱；沒有電郵地址），同一行以 EMF 計入指標 `Jarvis/AccessRequests` 的 `AlertFailed`（沒有警報）。收不到電郵時，以下面的 `pending` 查看。
 
 **批准步驟。** 用戶須先登入一次（令 user pool 內有該帳戶），然後：
 

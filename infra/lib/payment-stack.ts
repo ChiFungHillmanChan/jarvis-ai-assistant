@@ -18,8 +18,8 @@ import { HttpJwtAuthorizer } from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
 import { Construct } from 'constructs';
 import * as path from 'path';
 import type { AiTables } from './data-stack';
-import { AI_PROXY_NAMESPACE, BILLING_NAMESPACE, logMetric } from './metric-names';
-import type { BillingEmbeddedMetric, LogMetric } from './metric-names';
+import { BILLING_NAMESPACE } from './metric-names';
+import type { BillingEmbeddedMetric } from './metric-names';
 
 export interface PaymentStackProps extends cdk.StackProps {
   envName: string;
@@ -367,32 +367,27 @@ export class PaymentStack extends cdk.Stack {
       displayName: `JARVIS ${props.envName} credit alerts`,
     });
     if (props.billingAlertEmail) creditAlerts.addSubscription(new snsSubs.EmailSubscription(props.billingAlertEmail));
+    // An alarm that emails the topic when its metric, summed over one period, reaches 1. Prod only: the account has
+    // 10 free alarms and prod uses all of them (README, 警報).
+    const alarm = (id: string, name: string, alarmDescription: string, metric: cw.IMetric): void => {
+      if (props.envName !== 'prod') return;
+      new cw.Alarm(this, id, {
+        alarmName: `jarvis-${props.envName}-${name}`,
+        alarmDescription,
+        metric,
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cw.TreatMissingData.NOT_BREACHING,
+      }).addAlarmAction(new cwActions.SnsAction(creditAlerts));
+    };
+    const fiveMinutes = { statistic: 'Sum', period: cdk.Duration.minutes(5) };
     // Every function that touches the ledger writes this metric when something needs the founder: a dispute, a
     // debt, a payment that matches no pack, a hold charged by estimate (lambda/ai-proxy/log.ts, kinds in credits.ts).
-    new cw.Alarm(this, 'CreditFlagAlarm', {
-      alarmName: `jarvis-${props.envName}-credit-flag`,
-      alarmDescription: 'A top-up credit event needs a person to look: see the #flag rows of the ai-credits table.',
-      metric: new cw.Metric({
-        namespace: 'Jarvis/Credits',
-        metricName: 'CreditFlag',
-        dimensionsMap: { Env: props.envName },
-        statistic: 'Sum',
-        period: cdk.Duration.minutes(5),
-      }),
-      threshold: 1,
-      evaluationPeriods: 1,
-      comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-      treatMissingData: cw.TreatMissingData.NOT_BREACHING,
-    }).addAlarmAction(new cwActions.SnsAction(creditAlerts));
-    new cw.Alarm(this, 'CreditMaintenanceErrorsAlarm', {
-      alarmName: `jarvis-${props.envName}-credit-maintenance-errors`,
-      alarmDescription: 'The credit expiry or stale-hold job failed or left work undone.',
-      metric: maintenanceFn.metricErrors({ statistic: 'Sum', period: cdk.Duration.minutes(15) }),
-      threshold: 1,
-      evaluationPeriods: 1,
-      comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-      treatMissingData: cw.TreatMissingData.NOT_BREACHING,
-    }).addAlarmAction(new cwActions.SnsAction(creditAlerts));
+    alarm('CreditFlagAlarm', 'credit-flag', 'A top-up credit event needs a person to look: see the #flag rows of the ai-credits table.',
+      new cw.Metric({ namespace: 'Jarvis/Credits', metricName: 'CreditFlag', dimensionsMap: { Env: props.envName }, ...fiveMinutes }));
+    alarm('CreditMaintenanceErrorsAlarm', 'credit-maintenance-errors', 'The credit expiry or stale-hold job failed or left work undone.',
+      maintenanceFn.metricErrors({ statistic: 'Sum', period: cdk.Duration.minutes(15) }));
 
     const accessRequestFn = new nodejs.NodejsFunction(this, 'AiAccessRequestFn', {
       functionName: `jarvis-${props.envName}-ai-access-request`,
@@ -417,22 +412,6 @@ export class PaymentStack extends cdk.Stack {
     // A user who already has an active grant is not announced again: one Query of the user's grants, nothing else.
     props.aiTables.grants.grant(accessRequestFn, 'dynamodb:Query');
     props.aiTables.grants.encryptionKey?.grant(accessRequestFn, 'kms:Decrypt');
-    // An alert that could not be sent (failed or too slow) is counted from its log line (EMF), so it is not lost silently.
-    new cw.Alarm(this, 'AccessRequestAlertFailedAlarm', {
-      alarmName: `jarvis-${props.envName}-access-request-alert-failed`,
-      alarmDescription: 'An access request was recorded but its email to the founder failed: run grant.ts pending.',
-      metric: new cw.Metric({
-        namespace: 'Jarvis/AccessRequests',
-        metricName: 'AlertFailed',
-        dimensionsMap: { Env: props.envName },
-        statistic: 'Sum',
-        period: cdk.Duration.minutes(5),
-      }),
-      threshold: 1,
-      evaluationPeriods: 1,
-      comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-      treatMissingData: cw.TreatMissingData.NOT_BREACHING,
-    }).addAlarmAction(new cwActions.SnsAction(creditAlerts));
 
     // These look up the signed-in user's email; the access token does not carry it.
     const adminGetUser = new iam.PolicyStatement({
@@ -540,7 +519,7 @@ export class PaymentStack extends cdk.Stack {
 
     // The access log says which route was called, what it answered and how long it took, and nothing that
     // identifies a person: no source IP, no user agent, no authorizer claim. Every value is quoted because a
-    // variable with no value prints as "-", and the line must stay valid JSON for the metric filter below.
+    // variable with no value prints as "-", and the line must stay valid JSON.
     const accessLogs = new logs.LogGroup(this, 'PaymentApiAccessLogs', {
       logGroupName: `/aws/vendedlogs/apigateway/jarvis-${props.envName}-payments`,
       retention: logRetention,
@@ -557,35 +536,11 @@ export class PaymentStack extends cdk.Stack {
       }),
     };
 
-    // Every alarm below emails the credit-alerts topic above, whose subscription is already confirmed. Each fires
-    // when its metric, summed over five minutes, reaches the threshold.
-    const fiveMinutes = { statistic: 'Sum', period: cdk.Duration.minutes(5) };
-    const alarm = (id: string, name: string, alarmDescription: string, metric: cw.IMetric, threshold = 1) =>
-      new cw.Alarm(this, id, {
-        alarmName: `jarvis-${props.envName}-${name}`,
-        alarmDescription,
-        metric,
-        threshold,
-        evaluationPeriods: 1,
-        comparisonOperator: cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-        treatMissingData: cw.TreatMissingData.NOT_BREACHING,
-      }).addAlarmAction(new cwActions.SnsAction(creditAlerts));
-
-    for (const [id, name, fn] of [
-      ['Me', 'me', meFn],
-      ['StripeWebhook', 'stripe-webhook', webhookFn],
-      ['StripeCheckout', 'stripe-checkout', checkoutFn],
-      ['StripeTopUp', 'stripe-topup', topUpFn],
-      ['StripePortal', 'stripe-portal', portalFn],
-      ['AiAccessRequest', 'ai-access-request', accessRequestFn],
-      ['AiHistory', 'ai-history', historyFn],
-    ] as const) {
-      alarm(`${id}ErrorsAlarm`, `${name}-errors`, `An invocation of jarvis-${props.envName}-${name} ended in an unhandled error: a crash or a timeout.`, fn.metricErrors(fiveMinutes));
-    }
+    // A function behind the API that crashes or times out is answered with 5xx too, so this covers all of them.
     alarm('Api5xxAlarm', 'api-5xx', 'The control-plane HTTP API answered a request with 5xx.', httpApi.metricServerError(fiveMinutes));
 
     // The billing functions write these two as embedded metrics: BillingFailure for an answer of 500 or above
-    // (also per function, which the dashboard charts), WebhookInvalidSignature for a webhook call that Stripe did
+    // (also per function), WebhookInvalidSignature for a webhook call that Stripe did
     // not sign with the secret this env holds.
     const billing = (metricName: BillingEmbeddedMetric) =>
       new cw.Metric({ namespace: BILLING_NAMESPACE, metricName, dimensionsMap: { Env: props.envName }, ...fiveMinutes });
@@ -593,27 +548,6 @@ export class PaymentStack extends cdk.Stack {
     alarm('WebhookInvalidSignatureAlarm', 'webhook-invalid-signature',
       'A call to the Stripe webhook had an invalid signature: the signing secret is wrong (after a rotation or a new endpoint), or someone else is calling the URL.',
       billing('WebhookInvalidSignature'));
-
-    const counted = (id: string, name: LogMetric, namespace: string, logGroup: logs.ILogGroup, field: string, value: string) =>
-      new logs.MetricFilter(this, id, {
-        logGroup,
-        filterPattern: logs.FilterPattern.stringValue(field, '=', value),
-        metricNamespace: namespace,
-        metricName: logMetric(name, props.envName),
-        metricValue: '1',
-        unit: cw.Unit.COUNT,
-      });
-    // A request that a route throttle refused never reaches a function, so it is counted from the access log.
-    alarm('ApiThrottledAlarm', 'api-throttled', '20 or more requests were refused by a route throttle (HTTP 429) in 5 minutes.',
-      counted('ApiThrottledFilter', 'ApiThrottled', BILLING_NAMESPACE, accessLogs, '$.status', '429').metric(fiveMinutes), 20);
-    // GET /me gives automatic trials as the proxy does and writes the same two log lines, so they count into the
-    // proxy's metrics. The AI proxy stack alarms on both metrics, and so on the lines counted here: a second alarm
-    // in this stack would send every email twice. meFn.logGroup comes from the retention custom resource, so each
-    // filter is created after the log group exists.
-    counted('MeTrialCreatedFilter', 'TrialCreated', AI_PROXY_NAMESPACE, meFn.logGroup, '$.event', 'auto_trial_created');
-    counted('MeTrialRefusedFilter', 'TrialRefused', AI_PROXY_NAMESPACE, meFn.logGroup, '$.event', 'auto_trial_refused');
-    alarm('MeFailedAlarm', 'me-failed', 'GET /me answered 5xx: the app cannot load the account of a signed-in user.',
-      counted('MeFailedFilter', 'MeFailed', AI_PROXY_NAMESPACE, meFn.logGroup, '$.event', 'me_failed').metric(fiveMinutes));
 
     this.webhookUrl = `${httpApi.apiEndpoint}/stripe/webhook`;
     const checkoutUrl = `${httpApi.apiEndpoint}/checkout`;

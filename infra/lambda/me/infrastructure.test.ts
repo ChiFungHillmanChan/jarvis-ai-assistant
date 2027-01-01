@@ -40,12 +40,6 @@ test('a new access request may publish to its env\'s credit-alerts topic only, a
   const onGrants = statements.filter((st: any) => JSON.stringify(st.Resource) === JSON.stringify([grantsArn]) || JSON.stringify(st.Resource) === JSON.stringify(grantsArn));
   assert.ok(onGrants.length > 0);
   assert.deepEqual(onGrants.flatMap((st: any) => [].concat(st.Action)), ['dynamodb:Query']);
-  // A failed or late alert is counted from its EMF log line and alarms on the same topic.
-  const alarms = ofType(template, 'AWS::CloudWatch::Alarm').filter((al: any) => al.Properties.AlarmName === 'jarvis-sandbox-access-request-alert-failed');
-  assert.equal(alarms.length, 1);
-  const al = alarms[0].Properties;
-  assert.deepEqual([al.Namespace, al.MetricName, al.Dimensions, al.Statistic, al.Period, al.Threshold, al.ComparisonOperator, al.EvaluationPeriods, al.TreatMissingData, al.AlarmActions],
-    ['Jarvis/AccessRequests', 'AlertFailed', [{ Name: 'Env', Value: 'sandbox' }], 'Sum', 300, 1, 'GreaterThanOrEqualToThreshold', 1, 'notBreaching', [{ Ref: topicId }]]);
   // The topic emails the founder, who is its only subscriber when billingAlertEmail is set.
   const subs = ofType(template, 'AWS::SNS::Subscription').filter((sub: any) => sub.Properties.TopicArn?.Ref === topicId);
   assert.ok(subs.every((sub: any) => sub.Properties.Protocol === 'email'));
